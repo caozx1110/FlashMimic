@@ -2070,6 +2070,7 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
             win_inf_s = 0.0
             win_n = 0
             prev_loop_wall: float | None = None
+            train_start_perf: float | None = None
             wc_targets = self.single_process_cfg.wall_clock_checkpoint_secs
             wc_next_idx = 0
             wc_saved_records: list[dict[str, Any]] = []
@@ -2091,6 +2092,7 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     prev_loop_wall = iteration_start
                 if iteration == start_iteration:
                     train_start_wall = logger.start_training_timer()
+                    train_start_perf = iteration_start
                 will_log_backend = (
                     True
                     if not loop_trim
@@ -2554,18 +2556,20 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     )
                     if saved_path is not None:
                         ckpt_path = saved_path
+                        assert train_start_perf is not None
                         ckpt_wall_records.append(
                             {
                                 "iteration": int(iteration),
                                 "elapsed_train_sec": round(
-                                    float(time.perf_counter() - train_start_wall), 3
+                                    float(time.perf_counter() - train_start_perf), 3
                                 ),
                                 "path": str(saved_path),
                             }
                         )
 
                 if wc_next_idx < len(wc_targets):
-                    _wc_elapsed = float(time.perf_counter() - train_start_wall)
+                    assert train_start_perf is not None
+                    _wc_elapsed = float(time.perf_counter() - train_start_perf)
                     while wc_next_idx < len(wc_targets) and _wc_elapsed >= wc_targets[wc_next_idx]:
                         _wc_target = float(wc_targets[wc_next_idx])
                         _wc_idx = wc_next_idx + 1
