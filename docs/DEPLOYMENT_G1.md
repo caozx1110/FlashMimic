@@ -1,0 +1,59 @@
+# Unitree G1 29-DoF Deployment & Sim2Sim Guide
+
+FlashMimic deploys directly to the **29-DoF Unitree G1** at **50 Hz** using **pure onboard proprioception** (pelvis IMU + 29 joint encoders, zero motion capture / external localization).
+
+---
+
+## 1. Export Static ONNX & `deploy.yaml` (Gate 1 Parity)
+
+```bash
+flashmimic-export \
+  --checkpoint /path/to/flashmimic_w120.pt \
+  --output-dir bundles/w120_g1
+```
+
+This produces:
+- `exported/policy.onnx`: static `obs: float32[1, 1749] -> actions: float32[1, 29]` with the frozen Welford observation normalizer fused inside ONNX (static batch=1 is required by `unitree_rl_lab`'s `OrtRunner`).
+- `exported/policy_with_decoder.onnx`: optional graph embedding the exact `reference_residual + soft-knee + VFF + clip(±20) + SDK target` action decoder.
+- `params/deploy.yaml`: drop-in `unitree_rl_lab` G1 29-DoF config with exact model-12 `kp`/`kd`, action scales, `joint_ids_map`, and `flashmimic_decoder` parameters.
+- `export_report.json`: immediate **Gate 1** PyTorch↔ONNX numerical parity receipt (asserts `max_abs < 1e-5` across 128 samples).
+
+---
+
+## 2. Zero-Trust CPU MuJoCo Sim2Sim Verification (Gates 3 & 4)
+
+`flashmimic-sim2sim` (wrapping [`deploy/sim2sim_mujoco.py`](../deploy/sim2sim_mujoco.py)) enforces a strict zero-trust import boundary: it **never** imports `torch`, `unilab`, `unisim`, or `mjwarp`. It executes ONLY native CPU `mujoco` + `onnxruntime` + `numpy`, mirroring the real C++ onboard controller 1:1:
+
+```bash
+flashmimic-sim2sim \
+  --policy-dir bundles/w120_g1 \
+  --motion-dir bundles/motions \
+  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
+  --output-dir bundles/w120_g1/sim2sim_report
+```
+
+Verification gates checked automatically:
+1. **Nominal & 45 s Continuous Medley Clips**: full-clip completion at `dt=0.005 × 4` substeps (`50 Hz`), joint RMSE, IMU roll/pitch RMSE, peak torque margin (both model-12 and standard G1 88 Nm hip-pitch rating).
+2. **Yaw Alignment Invariance (`+73°`)**: validates onboard IMU `t=0` heading alignment (`q_align = yaw(q_imu_0) * conj(yaw(q_ref_0))`) with zero mocap.
+3. **3-Direction Push Recovery (`+X`, `-X`, `+Y`)**: instantaneous pelvis velocity impulse (`0.50 m/s` at `t=2.0 s`) recovery time and peak tilt error.
+4. **Single-Thread CPU ONNX Latency**: verifies P99 inference time is well below the 20 ms (50 Hz) real-time budget.
+
+---
+
+## 3. Telemetry & Spectral PSD Analysis
+
+Analyze 50 Hz CSV logs from either `flashmimic-sim2sim` or real Unitree G1 hardware (`State_FlashMimic`):
+
+```bash
+python deploy/analyze_real_g1_log.py \
+  --csv bundles/w120_g1/sim2sim_report/telemetry/01_walk_turn_steady.csv \
+  --output bundles/w120_g1/sim2sim_report/analysis.json
+```
+
+Reports joint tracking RMSE, IMU tilt, peak torque utilization (`%` of model-12 and 88 Nm G1 hardware limits), joint-limit margins, and Hann-windowed FFT Power Spectral Density (`<5 Hz`, `5–10 Hz`, `>10 Hz`) for joint acceleration, action acceleration, and estimated motor torque.
+
+---
+
+## 4. C++17 `unitree_rl_lab` Onboard Adapter
+
+See [`deploy/unitree_rl_lab/INTEGRATION.md`](../deploy/unitree_rl_lab/INTEGRATION.md) for the drop-in file mapping into `unitreerobotics/unitree_rl_lab`, FSM YAML configuration, hardware safety guardrails, and `make cpp-test` standalone verification.

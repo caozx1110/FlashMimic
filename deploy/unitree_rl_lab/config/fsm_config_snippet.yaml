@@ -1,0 +1,52 @@
+# Merge into unitree_rl_lab/deploy/robots/g1_29dof/config/config.yaml under FSM:
+# Keep Passive (LT + B) as the unconditional emergency stop from every FlashMimic state.
+
+FSM:
+  _:
+    FlashMimic_Walk:
+      id: 201
+      type: FlashMimic
+    FlashMimic_Dance:
+      id: 202
+      type: FlashMimic
+    FlashMimic_Medley45s:
+      id: 203
+      type: FlashMimic
+
+  FixStand:
+    transitions:
+      Passive: LT + B.on_pressed
+      Velocity: RB + X.on_pressed
+      FlashMimic_Walk: LT(2s) + down.on_pressed
+      FlashMimic_Dance: LT(2s) + left.on_pressed
+      FlashMimic_Medley45s: LT(2s) + right.on_pressed
+
+  FlashMimic_Walk:
+    transitions:
+      Passive: LT + B.on_pressed
+      FixStand: RB + Y.on_pressed
+    policy_dir: config/policy/flashmimic/w120/
+    motion_file: config/policy/flashmimic/motions/01_walk_turn_steady.bin
+    lead_in_duration_s: 1.5
+    finish_state: FixStand
+    log_output_dir: logs/flashmimic
+
+  FlashMimic_Dance:
+    transitions:
+      Passive: LT + B.on_pressed
+      FixStand: RB + Y.on_pressed
+    policy_dir: config/policy/flashmimic/w120/
+    motion_file: config/policy/flashmimic/motions/05_dance_wholebody_coord.bin
+    lead_in_duration_s: 1.5
+    finish_state: FixStand
+    log_output_dir: logs/flashmimic
+
+  FlashMimic_Medley45s:
+    transitions:
+      Passive: LT + B.on_pressed
+      FixStand: RB + Y.on_pressed
+    policy_dir: config/policy/flashmimic/w120/
+    motion_file: config/policy/flashmimic/motions/08_medley_45s_continuous.bin
+    lead_in_duration_s: 1.5
+    finish_state: FixStand
+    log_output_dir: logs/flashmimic

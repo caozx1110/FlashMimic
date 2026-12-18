@@ -1,0 +1,80 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flashmimic"
+version = "0.1.0"
+description = "Fast single-GPU model-free whole-body humanoid motion tracking and Unitree G1 deployment"
+readme = "README.md"
+requires-python = ">=3.10,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
+keywords = ["humanoid", "motion-tracking", "reinforcement-learning", "unitree-g1", "mujoco", "sim2real"]
+dependencies = [
+  "unilab==1.5.10",
+  "unisim-core==2.7.1",
+  "torch>=2.9,<2.15",
+  "numpy>=1.26",
+  "numba>=0.67",
+  "hydra-core>=1.3",
+  "omegaconf>=2.3",
+  "pyyaml>=6.0",
+  "mujoco==3.11.0",
+  "onnx>=1.16",
+  "onnxruntime>=1.19",
+]
+
+[project.optional-dependencies]
+mjwarp = ["unilab[mjwarp]==1.5.10"]
+video = ["imageio", "imageio-ffmpeg", "pillow"]
+viewer = ["viser>=1.1,<2"]
+
+[project.scripts]
+flashmimic-train = "flashmimic.cli.train:main"
+flashmimic-eval = "flashmimic.cli.evaluate:main"
+flashmimic-export = "flashmimic.cli.export:main"
+flashmimic-sim2sim = "flashmimic.cli.sim2sim:main"
+flashmimic-prepare-data = "flashmimic.cli.prepare_data:main"
+flashmimic-download-weights = "flashmimic.cli.download_weights:main"
+
+[project.entry-points."unilab.tasks"]
+flashmimic = "flashmimic.registration"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11", "build"]
+
+[tool.uv.sources]
+unilab = { git = "https://github.com/Cudrix-dev/UniLab.git", rev = "ba848d034a7f9c5d9334a6a5929b72348c430661" }
+unisim-core = { git = "https://github.com/Cudrix-dev/unisim.git", branch = "sonic/unisim-2.7.1-issue278-ground-support" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/flashmimic"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/src",
+  "/configs",
+  "/deploy",
+  "/docs",
+  "/tests",
+  "/weights",
+  "/README.md",
+  "/LICENSE",
+  "/THIRD_PARTY_LICENSES.md",
+  "/Makefile",
+  "/pyproject.toml",
+  "/.env.example",
+  "/.gitignore",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "cuda: requires an available CUDA GPU",
+  "integration: requires external motion data or simulator assets",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local environment & secrets
+.env
+.env.*
+!.env.example
+
+# Training / evaluation / export outputs
+outputs/
+runs/
+logs/
+wandb/
+multirun/
+*.log
+
+# Model weights, binaries, media, and datasets (never commit)
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.safetensors
+*.npz
+*.npy
+*.bin
+*.mp4
+*.mov
+*.gif
+*.pdf
+
+# C++ build artifacts
+deploy/unitree_rl_lab/build/
+*.o
+*.so
+*.dylib
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
