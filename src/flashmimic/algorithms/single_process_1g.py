@@ -107,6 +107,7 @@ class SingleProcess1GConfig:
     prefetch_stream: bool = False
     infer_amp: bool = False
     overlap_streams: bool = False
+    wall_clock_checkpoint_secs: tuple[float, ...] = ()
 
     def manifest(self) -> dict[str, Any]:
         return {
@@ -116,6 +117,7 @@ class SingleProcess1GConfig:
             "prefetch_stream": self.prefetch_stream,
             "infer_amp": self.infer_amp,
             "overlap_streams": self.overlap_streams,
+            "wall_clock_checkpoint_secs": [float(x) for x in self.wall_clock_checkpoint_secs],
         }
 
 
@@ -194,6 +196,19 @@ def parse_single_process_1g_config(
     else:
         overlap_streams = bool(raw.get("overlap_streams", True))
 
+    raw_wc = raw.get("wall_clock_checkpoint_secs")
+    wc_secs: tuple[float, ...] = ()
+    if raw_wc is not None:
+        if isinstance(raw_wc, (int, float)):
+            wc_list = [float(raw_wc)]
+        elif isinstance(raw_wc, str):
+            wc_list = [float(tok.strip()) for tok in raw_wc.split(",") if tok.strip()]
+        else:
+            wc_list = [float(x) for x in raw_wc]
+        if any(x <= 0.0 for x in wc_list):
+            raise ValueError(f"wall_clock_checkpoint_secs must all be > 0, got {wc_list}")
+        wc_secs = tuple(sorted(wc_list))
+
     return SingleProcess1GConfig(
         enabled=True,
         inference_cudagraph=inference_cudagraph,
@@ -201,6 +216,7 @@ def parse_single_process_1g_config(
         prefetch_stream=prefetch_stream,
         infer_amp=infer_amp,
         overlap_streams=overlap_streams,
+        wall_clock_checkpoint_secs=wc_secs,
     )
 
 
@@ -2054,6 +2070,10 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
             win_inf_s = 0.0
             win_n = 0
             prev_loop_wall: float | None = None
+            wc_targets = self.single_process_cfg.wall_clock_checkpoint_secs
+            wc_next_idx = 0
+            wc_saved_records: list[dict[str, Any]] = []
+            ckpt_wall_records: list[dict[str, Any]] = []
 
             # --- Phase 2: Single-Process Zero-MPS Full-Static-Graph Training Loop ---
             for iteration in range(start_iteration, max_iterations + 1):
@@ -2534,10 +2554,60 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     )
                     if saved_path is not None:
                         ckpt_path = saved_path
+                        ckpt_wall_records.append(
+                            {
+                                "iteration": int(iteration),
+                                "elapsed_train_sec": round(
+                                    float(time.perf_counter() - train_start_wall), 3
+                                ),
+                                "path": str(saved_path),
+                            }
+                        )
+
+                if wc_next_idx < len(wc_targets):
+                    _wc_elapsed = float(time.perf_counter() - train_start_wall)
+                    while wc_next_idx < len(wc_targets) and _wc_elapsed >= wc_targets[wc_next_idx]:
+                        _wc_target = float(wc_targets[wc_next_idx])
+                        _wc_idx = wc_next_idx + 1
+                        wc_next_idx += 1
+                        if dev.type == "cuda":
+                            torch.cuda.synchronize(dev)
+                        _wc_path = os.path.join(log_dir, f"model_wc_{_wc_idx}_{iteration}.pt")
+                        _wc_state = dict(self.learner.get_state_dict())
+                        if self._async_checkpoint_enabled:
+                            from .async_checkpoint import AsyncCheckpoint
+
+                            if self._checkpoint_writer is None:
+                                self._checkpoint_writer = AsyncCheckpoint()
+                            self._checkpoint_writer.save(_wc_state, _wc_path, logger)
+                        else:
+                            _wc_tmp = f"{_wc_path}.{os.getpid()}.tmp"
+                            try:
+                                torch.save(_wc_state, _wc_tmp)
+                                os.replace(_wc_tmp, _wc_path)
+                            finally:
+                                if os.path.exists(_wc_tmp):
+                                    os.unlink(_wc_tmp)
+                        wc_saved_records.append(
+                            {
+                                "index": int(_wc_idx),
+                                "target_sec": round(_wc_target, 3),
+                                "actual_sec": round(_wc_elapsed, 3),
+                                "iteration": int(iteration),
+                                "path": str(_wc_path),
+                            }
+                        )
+                        print(
+                            f"[WallClockCkpt] idx={_wc_idx}/{len(wc_targets)} iter={iteration} "
+                            f"target={_wc_target:.1f}s actual={_wc_elapsed:.2f}s path={_wc_path}",
+                            flush=True,
+                        )
 
             # --- Finalize ---
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
+            if getattr(self, "_checkpoint_writer", None) is not None:
+                self._checkpoint_writer.wait()
             _flush_collector_metrics(final=True)
             if reward_history:
                 last_mean_reward = float(reward_history[-1])
@@ -2598,6 +2668,10 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     "FLASHMIMIC-ASYNC-CPU-TO " + json.dumps(_to_manifest, allow_nan=False),
                     flush=True,
                 )
+            if ckpt_wall_records:
+                self.runtime_manifest["checkpoint_wall_times"] = ckpt_wall_records
+            if wc_saved_records:
+                self.runtime_manifest["wall_clock_checkpoints"] = wc_saved_records
             self.runtime_manifest["cuda_graph"] = self._cuda_graph_runtime_manifest()
 
             self._shutdown_collector()

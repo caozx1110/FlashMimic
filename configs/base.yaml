@@ -293,6 +293,7 @@ training:
     prefetch_stream: false
     infer_amp: true
     overlap_streams: true
+    wall_clock_checkpoint_secs: []
   lifecycle:
     checkpoint_iterations: [182000, 184000, 186000, 188000, 190000]
   torch_threads:
@@ -903,6 +904,7 @@ async_cpu_to:
   min_prior_size: 512
   prior_ratio: 0.05
   prior_ratio_end: null
+  prior_ratio_anneal_start: 0
   prior_ratio_anneal_steps: 0
   solver:
     horizon_steps: 24

@@ -886,3 +886,213 @@ def test_prior_ring_cuda_graph_zero_recaptures() -> None:
     assert recaptures == 0
     assert float(static_out[:-3].abs().max().item()) == 0.0
     assert float(static_out[-3:].min().item()) > 3.0
+
+
+def test_async_cpu_to_w30_ablation_preset_and_wall_clock_ckpt_config() -> None:
+    from flashmimic.algorithms.single_process_1g import parse_single_process_1g_config
+
+    base_cfg = load_config("base.yaml")
+    assert parse_async_cpu_to_config(base_cfg).enabled is False
+    assert parse_single_process_1g_config(base_cfg).wall_clock_checkpoint_secs == ()
+
+    w30_to = load_config("configs/ablations/async_cpu_to_w30.yaml")
+    assert w30_to["algo"]["max_iterations"] == 50000
+    parsed = parse_async_cpu_to_config(w30_to)
+    assert parsed.enabled is True
+    assert parsed.num_workers == 16
+    assert parsed.monitored_envs == 128
+    assert parsed.replay_env_slots == 8
+    assert parsed.weight_sync_interval == 2000
+    assert parsed.solver.horizon_steps == 20
+    assert parsed.solver.num_knots == 5
+    assert math.isclose(parsed.max_prior_ratio, 0.05)
+    assert math.isclose(parsed.prior_ratio_for_iteration(0), 0.05)
+    assert math.isclose(parsed.prior_ratio_for_iteration(35000), 0.05)
+    assert math.isclose(parsed.prior_ratio_for_iteration(42500), 0.035, abs_tol=1e-6)
+    assert math.isclose(parsed.prior_ratio_for_iteration(50000), 0.02, abs_tol=1e-6)
+
+    sp_cfg = parse_single_process_1g_config(
+        {"training": {"single_process_1g": {"enabled": True, "wall_clock_checkpoint_secs": [1400.0, 1200.5]}}}
+    )
+    assert sp_cfg.wall_clock_checkpoint_secs == (1200.5, 1400.0)
+
+    parser = build_train_parser()
+    args = parser.parse_args(["--output-dir", "/tmp/fm_out", "--wall-clock-checkpoint-secs", "1200,1400.5"])
+    assert args.wall_clock_checkpoint_secs == "1200,1400.5"
+
+
+def test_g1_adapter_self_contained_ref_packets_exact_parity(tmp_path: Path) -> None:
+    """Verify zero-corpus-RAM G1TrackingCpuAdapter(manifest_path=None) matches LazyCpuMotionLibrary bit-for-bit."""
+    mesh_dir_env = os.environ.get("FLASHMIMIC_G1_MESH_DIR")
+    if not mesh_dir_env or not Path(mesh_dir_env).is_dir():
+        pytest.skip("FLASHMIMIC_G1_MESH_DIR not set for live G1 MJCF ref-packet parity test")
+
+    import json
+
+    from flashmimic.plugins.async_cpu_to.g1_tracking_adapter import (
+        G1TrackingCpuAdapter,
+        REF_PACKET_WIDTH,
+        SUPERMIMIC_GOAL_FRAMES,
+        clip_from_ref_packets,
+    )
+    from flashmimic.tasks.constants import SONIC_JOINT_ORDER, TRACKED_BODY_ORDER
+
+    t_frames = 45
+    rng = np.random.default_rng(77)
+    q = (rng.standard_normal((t_frames, 29)) * 0.05).astype(np.float32)
+    dq = (rng.standard_normal((t_frames, 29)) * 0.1).astype(np.float32)
+    bp = np.zeros((t_frames, 14, 3), dtype=np.float32)
+    bp[:, :, 2] = 0.78
+    bq = np.zeros((t_frames, 14, 4), dtype=np.float32)
+    bq[:, :, 0] = 1.0
+    bv = np.zeros((t_frames, 14, 3), dtype=np.float32)
+    bw = np.zeros((t_frames, 14, 3), dtype=np.float32)
+
+    clips_dir = tmp_path / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    np.savez(
+        clips_dir / "000000.npz",
+        joint_pos=q,
+        joint_vel=dq,
+        body_pos_w=bp,
+        body_quat_w=bq,
+        body_lin_vel_w=bv,
+        body_ang_vel_w=bw,
+    )
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema": "unilab.sonic.motion",
+                "version": 1,
+                "joint_order": list(SONIC_JOINT_ORDER),
+                "body_order": list(TRACKED_BODY_ORDER),
+                "clips": [{"id": "synth_0", "path": "clips/000000.npz", "num_frames": t_frames, "fps": 50}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    full_table = np.concatenate(
+        [q, dq, bp.reshape(t_frames, -1), bq.reshape(t_frames, -1), bv.reshape(t_frames, -1), bw.reshape(t_frames, -1)],
+        axis=1,
+    )
+    assert full_table.shape == (t_frames, REF_PACKET_WIDTH)
+
+    adapter_lib = G1TrackingCpuAdapter(manifest_path=manifest_path, mesh_dir=mesh_dir_env)
+    adapter_win = G1TrackingCpuAdapter(manifest_path=None, mesh_dir=mesh_dir_env)
+    assert adapter_win.library is None
+
+    horizon = 12
+    win_len = horizon + SUPERMIMIC_GOAL_FRAMES + 2
+    action_seqs = rng.uniform(-0.2, 0.2, size=(3, horizon, 29)).astype(np.float32)
+
+    def _zero_policy(_obs: np.ndarray) -> np.ndarray:
+        return np.zeros((29,), dtype=np.float32)
+
+    # Test BOTH mid-clip (start=5, remaining=40 > win_len) AND near clip-end (start=38, remaining=7 < horizon)
+    for start_f in (5, 38):
+        snap_lib = adapter_lib.make_clip_snapshot(0, start_f)
+        end_f = t_frames - 1
+        win_idx = np.minimum(start_f + np.arange(win_len, dtype=np.int64), end_f)
+        valid_len = min(win_len, max(1, end_f - start_f + 1))
+        payload_win = dict(snap_lib.state_payload)
+        payload_win.pop("clip_idx", None)
+        payload_win.pop("local_frame", None)
+        payload_win["ref_packets"] = full_table[win_idx].copy()
+        payload_win["ref_valid_frames"] = valid_len
+        snap_win = TaskStateSnapshot(
+            task_id=snap_lib.task_id,
+            state_payload=payload_win,
+            obs=snap_lib.obs.copy() if snap_lib.obs is not None else None,
+        )
+
+        # Verify unpacked ClipMotionData matches slice
+        unpacked = clip_from_ref_packets(payload_win["ref_packets"], valid_frames=valid_len)
+        assert unpacked.num_frames == valid_len
+
+        pr_lib = adapter_lib.rollout_policy(snap_lib, _zero_policy, horizon=horizon)
+        pr_win = adapter_win.rollout_policy(snap_win, _zero_policy, horizon=horizon)
+        assert pr_lib.survival_steps == pr_win.survival_steps
+        assert pr_lib.terminated == pr_win.terminated
+        assert pr_lib.completed == pr_win.completed
+        assert abs(pr_lib.total_return - pr_win.total_return) < 1e-6
+
+        br_lib = adapter_lib.rollout_batch(snap_lib, action_seqs)
+        br_win = adapter_win.rollout_batch(snap_win, action_seqs)
+        assert np.array_equal(br_lib.survival_steps, br_win.survival_steps)
+        assert np.array_equal(br_lib.done_flags, br_win.done_flags)
+        assert np.allclose(br_lib.returns, br_win.returns, atol=1e-6)
+
+
+@pytest.mark.cuda
+def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda")
+    b, u, obs_dim, act_dim = 100, 2, 16, 4
+    ring = PriorRing(
+        capacity=128,
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        critic_dim=0,
+        n_step=3,
+        vec_reward_dim=0,
+        storage_dtype="float16",
+        device=device,
+        seed=13,
+    )
+    for _ in range(4):
+        ring.add_trajectory(
+            torch.full((20, obs_dim), 7.0, device=device),
+            torch.zeros((20, act_dim), device=device),
+            torch.ones((20,), device=device),
+            torch.full((20, obs_dim), 7.0, device=device),
+            torch.zeros((20,), device=device),
+            torch.zeros((20,), device=device),
+        )
+    target = {
+        "obs": torch.zeros((u * b, obs_dim), device=device),
+        "next_obs": torch.zeros((u * b, obs_dim), device=device),
+        "critic": torch.zeros((u * b, obs_dim), device=device),
+        "next_critic": torch.zeros((u * b, obs_dim), device=device),
+        "actions": torch.zeros((u * b, act_dim), device=device),
+        "rewards": torch.zeros((u * b,), device=device),
+        "dones": torch.zeros((u * b,), device=device),
+        "truncated": torch.zeros((u * b,), device=device),
+        "nstep_rewards": torch.zeros((u * b, 3), device=device),
+        "nstep_active": torch.ones((u * b, 3), device=device),
+        "nstep_dones": torch.zeros((u * b,), device=device),
+        "nstep_truncated": torch.zeros((u * b,), device=device),
+        "nstep_next_obs": torch.zeros((u * b, obs_dim), device=device),
+        "nstep_mid_obs": torch.zeros((u * b, 2 * obs_dim), device=device),
+        "c51_per_is_weights": torch.full((u * b,), 2.5, device=device),
+    }
+
+    # Anneal continuously from 0.10 (10 rows) down to 0.02 (2 rows) with fixed max_prior_ratio=0.10
+    for ratio in [0.10, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02]:
+        target["obs"].zero_()
+        target["c51_per_is_weights"].fill_(2.5)
+        active = ring.mix_into_batch(
+            target,
+            batch_size=b,
+            updates_per_step=u,
+            prior_ratio=ratio,
+            max_prior_ratio=0.10,
+            min_prior_size=32,
+        )
+        expected = int(round(b * ratio))
+        assert active == expected
+        obs_u = target["obs"].unflatten(0, (u, b))
+        is_u = target["c51_per_is_weights"].unflatten(0, (u, b))
+        # Untouched main-ring prefix rows must remain exact 0.0 / 2.5
+        assert float(obs_u[:, : b - expected].abs().max().item()) == 0.0
+        assert float((is_u[:, : b - expected] - 2.5).abs().max().item()) == 0.0
+        # Overwritten PriorRing tail rows must equal 7.0 / 1.0
+        assert float((obs_u[:, b - expected :] - 7.0).abs().max().item()) < 1e-3
+        assert float((is_u[:, b - expected :] - 1.0).abs().max().item()) == 0.0
+
+    m = ring.manifest()
+    assert m["mix_graph_captures"] == 1
+    assert m["mix_graph_recaptures"] == 0
+    assert m["mix_graph_replays"] == 9

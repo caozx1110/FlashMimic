@@ -28,16 +28,20 @@ from typing import Any
 import numpy as np
 import torch
 
+from flashmimic.tasks.constants import TRACKED_BODY_ORDER
+
 from .adapter import TaskStateSnapshot
 from .config import AsyncCpuToConfig
 from .g1_tracking_adapter import (
     G1ActionDecoderParams,
+    REF_PACKET_WIDTH,
     SLICE_ACTIONS,
     SLICE_BASE_ANG_VEL,
     SLICE_GRAVITY_DIR,
     SLICE_JOINT_POS,
     SLICE_JOINT_VEL,
     SLICE_ROOT_ROTATION,
+    SUPERMIMIC_GOAL_FRAMES,
     make_g1_policy_runner,
     make_g1_tracking_adapter,
 )
@@ -302,6 +306,45 @@ class AsyncCpuToGpuBridge:
         self._host_snap_obs = torch.zeros(
             (k_sub, self.obs_dim), dtype=torch.float32, pin_memory=self._is_cuda
         )
+        # Self-contained reference-window slicing: pack (H + 12) frames (~30 KB) into each
+        # snapshot so 16 spawned CPU workers need ZERO manifest/mmap/corpus RAM (critical for
+        # 45+ GB BONES-129k on 200 GiB nodes) and ZERO disk I/O contention.
+        motion_table = getattr(self._command, "_motion_features", None)
+        body_names = tuple(getattr(self._command.cfg, "body_names", ()))
+        if (
+            isinstance(motion_table, torch.Tensor)
+            and motion_table.ndim == 2
+            and int(motion_table.shape[1]) == REF_PACKET_WIDTH
+            and body_names == TRACKED_BODY_ORDER
+        ):
+            self._self_contained_ref = True
+            self._ref_win_len = int(self.horizon) + int(SUPERMIMIC_GOAL_FRAMES) + 2
+            self._motion_table_on_cpu = motion_table.device.type == "cpu"
+            self._ref_win_offsets_np = np.arange(self._ref_win_len, dtype=np.int64)
+            self._ref_win_offsets_gpu: torch.Tensor | None = (
+                None
+                if self._motion_table_on_cpu
+                else torch.arange(self._ref_win_len, dtype=torch.int64, device=self.device)
+            )
+            self._host_snap_ref_packets: torch.Tensor | None = (
+                None
+                if self._motion_table_on_cpu
+                else torch.zeros(
+                    (k_sub, self._ref_win_len, REF_PACKET_WIDTH),
+                    dtype=torch.float32,
+                    pin_memory=self._is_cuda,
+                )
+            )
+            self._ref_fps = int(getattr(self._command.motion, "fps", 50))
+        else:
+            self._self_contained_ref = False
+            self._ref_win_len = 0
+            self._motion_table_on_cpu = False
+            self._ref_win_offsets_np = np.zeros((0,), dtype=np.int64)
+            self._ref_win_offsets_gpu = None
+            self._host_snap_ref_packets = None
+            self._ref_fps = 50
+
         self._harvest_stage = "idle"  # "idle" | "flag_copy" | "snap_copy"
         self._harvest_count = 0
         self._harvest_iter = 0
@@ -323,8 +366,8 @@ class AsyncCpuToGpuBridge:
             plain_cfg = full_cfg
 
         motion_params = plain_cfg["env"]["commands"]["motion"]["params"]
-        manifest_path = str(motion_params["motion_file"])
-        mmap_sidecar = motion_params.get("global_mmap_sidecar")
+        manifest_path = None if self._self_contained_ref else str(motion_params["motion_file"])
+        mmap_sidecar = None if self._self_contained_ref else motion_params.get("global_mmap_sidecar")
         scene_xml_path = str(self._backend.get_scene_model_file())
         decoder_params = G1ActionDecoderParams.from_config(plain_cfg)
 
@@ -789,18 +832,44 @@ class AsyncCpuToGpuBridge:
                 frame_np = self._host_snap_frame[:count].numpy()
                 end_np = self._host_snap_end[:count].numpy()
                 obs_np = self._host_snap_obs[:count].numpy()
+                ref_np_all = (
+                    self._host_snap_ref_packets[:count].numpy()
+                    if (self._self_contained_ref and self._host_snap_ref_packets is not None)
+                    else None
+                )
+                cpu_table = (
+                    self._command._motion_features
+                    if (self._self_contained_ref and self._motion_table_on_cpu)
+                    else None
+                )
                 snapshots: list[TaskStateSnapshot] = []
                 for k in range(count):
                     self._snap_seq += 1
+                    gf = int(frame_np[k])
+                    ge = int(end_np[k])
+                    payload: dict[str, Any] = {
+                        "global_frame": gf,
+                        "clip_end_frame": ge,
+                        "qpos": qpos_np[k].copy(),
+                        "qvel": qvel_np[k].copy(),
+                    }
+                    if self._self_contained_ref:
+                        valid_len = min(self._ref_win_len, max(1, ge - gf + 1))
+                        if cpu_table is not None:
+                            win_idx = np.minimum(gf + self._ref_win_offsets_np, ge)
+                            ref_pkt = cpu_table.index_select(
+                                0, torch.from_numpy(win_idx)
+                            ).numpy().copy()
+                        else:
+                            assert ref_np_all is not None
+                            ref_pkt = ref_np_all[k].copy()
+                        payload["ref_packets"] = ref_pkt
+                        payload["ref_valid_frames"] = int(valid_len)
+                        payload["fps"] = int(self._ref_fps)
                     snapshots.append(
                         TaskStateSnapshot(
                             task_id=f"iter{self._harvest_iter:06d}_s{self._snap_seq:06d}",
-                            state_payload={
-                                "global_frame": int(frame_np[k]),
-                                "clip_end_frame": int(end_np[k]),
-                                "qpos": qpos_np[k].copy(),
-                                "qvel": qvel_np[k].copy(),
-                            },
+                            state_payload=payload,
                             obs=obs_np[k].copy(),
                             metadata={
                                 "iteration": int(self._harvest_iter),
@@ -837,15 +906,27 @@ class AsyncCpuToGpuBridge:
                     self._host_snap_qvel[:k].copy_(
                         self._mon_qvel[slots_t, rows_t], non_blocking=self._is_cuda
                     )
-                    self._host_snap_frame[:k].copy_(
-                        self._mon_frame[slots_t, rows_t], non_blocking=self._is_cuda
-                    )
-                    self._host_snap_end[:k].copy_(
-                        self._mon_clip_end[slots_t, rows_t], non_blocking=self._is_cuda
-                    )
+                    start_f = self._mon_frame[slots_t, rows_t]
+                    end_f = self._mon_clip_end[slots_t, rows_t]
+                    self._host_snap_frame[:k].copy_(start_f, non_blocking=self._is_cuda)
+                    self._host_snap_end[:k].copy_(end_f, non_blocking=self._is_cuda)
                     self._host_snap_obs[:k].copy_(
                         self._mon_obs[slots_t, rows_t], non_blocking=self._is_cuda
                     )
+                    if (
+                        self._self_contained_ref
+                        and not self._motion_table_on_cpu
+                        and self._ref_win_offsets_gpu is not None
+                        and self._host_snap_ref_packets is not None
+                    ):
+                        win_frames = torch.minimum(
+                            start_f[:, None] + self._ref_win_offsets_gpu[None, :],
+                            end_f[:, None],
+                        )
+                        ref_pkts = self._command._motion_packet(win_frames.reshape(-1)).view(
+                            k, self._ref_win_len, REF_PACKET_WIDTH
+                        )
+                        self._host_snap_ref_packets[:k].copy_(ref_pkts, non_blocking=self._is_cuda)
                     self._mon_failed_flag.zero_()
                     if self._harvest_event is not None and cur_stream is not None:
                         self._harvest_event.record(cur_stream)
@@ -877,12 +958,18 @@ class AsyncCpuToGpuBridge:
     ) -> int:
         """Mix RLPD fraction from static ``PriorRing`` into ``target_batch`` in place (0 recaptures)."""
         ratio = self.cfg.prior_ratio_for_iteration(iteration)
+        max_ratio = (
+            self.cfg.max_prior_ratio
+            if (self.cfg.prior_ratio_end is not None and self.cfg.prior_ratio_anneal_steps > 0)
+            else None
+        )
         mixed = self.prior_ring.mix_into_batch(
             target_batch,
             batch_size=self.batch_size,
             updates_per_step=self.updates_per_step,
             prior_ratio=ratio,
             min_prior_size=self.cfg.min_prior_size,
+            max_prior_ratio=max_ratio,
             replay_batch_transform=self._replay_batch_transform,
         )
         self._last_prior_per_update = mixed
@@ -931,6 +1018,9 @@ class AsyncCpuToGpuBridge:
             "paired_gpu_baseline_active": bool(self.paired_gpu_baseline),
             "num_lanes": int(self.num_lanes),
             "monitored_envs_active": int(self._mon_count),
+            "self_contained_ref_window": bool(self._self_contained_ref),
+            "ref_window_frames": int(self._ref_win_len),
+            "motion_table_on_cpu": bool(self._motion_table_on_cpu),
             "snapshots_harvested": int(self.snapshots_harvested),
             "gpu_verifications_attempted": int(self.gpu_verifications_attempted),
             "gpu_verifications_passed": int(self.gpu_verifications_passed),

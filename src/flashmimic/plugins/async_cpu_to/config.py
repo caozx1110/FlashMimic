@@ -124,6 +124,7 @@ class AsyncCpuToConfig:
     min_prior_size: int = 512
     prior_ratio: float = 0.05
     prior_ratio_end: float | None = None
+    prior_ratio_anneal_start: int = 0
     prior_ratio_anneal_steps: int = 0
     # Generic DIAL-MPC solver parameters
     solver: DialMppiConfig = DialMppiConfig()
@@ -188,16 +189,28 @@ class AsyncCpuToConfig:
             raise ValueError(
                 f"async_cpu_to.prior_ratio_end must be in [0, 1), got {self.prior_ratio_end}"
             )
+        if self.prior_ratio_anneal_start < 0:
+            raise ValueError(
+                f"async_cpu_to.prior_ratio_anneal_start must be >= 0, got {self.prior_ratio_anneal_start}"
+            )
         if self.prior_ratio_anneal_steps < 0:
             raise ValueError(
                 f"async_cpu_to.prior_ratio_anneal_steps must be >= 0, got {self.prior_ratio_anneal_steps}"
             )
 
+    @property
+    def max_prior_ratio(self) -> float:
+        """Maximum possible RLPD prior ratio across the schedule (for static CUDA-Graph sizing)."""
+        if self.prior_ratio_end is None or self.prior_ratio_anneal_steps <= 0:
+            return float(self.prior_ratio)
+        return float(max(self.prior_ratio, self.prior_ratio_end))
+
     def prior_ratio_for_iteration(self, iteration: int) -> float:
         """Return optionally annealed RLPD prior mixing ratio in [0, 1)."""
         if self.prior_ratio_end is None or self.prior_ratio_anneal_steps <= 0:
             return float(self.prior_ratio)
-        frac = min(1.0, max(0.0, float(iteration) / float(self.prior_ratio_anneal_steps)))
+        rel = float(int(iteration) - int(self.prior_ratio_anneal_start))
+        frac = min(1.0, max(0.0, rel / float(self.prior_ratio_anneal_steps)))
         return float(self.prior_ratio + frac * (self.prior_ratio_end - self.prior_ratio))
 
     def manifest(self) -> dict[str, Any]:
@@ -221,6 +234,7 @@ class AsyncCpuToConfig:
             "min_prior_size": int(self.min_prior_size),
             "prior_ratio": float(self.prior_ratio),
             "prior_ratio_end": None if self.prior_ratio_end is None else float(self.prior_ratio_end),
+            "prior_ratio_anneal_start": int(self.prior_ratio_anneal_start),
             "prior_ratio_anneal_steps": int(self.prior_ratio_anneal_steps),
             "solver": self.solver.to_dict(),
         }
@@ -319,6 +333,7 @@ def parse_async_cpu_to_config(cfg: Any) -> AsyncCpuToConfig:
         min_prior_size=int(data.get("min_prior_size", 512)),
         prior_ratio=float(data.get("prior_ratio", 0.05)),
         prior_ratio_end=None if prior_ratio_end_raw is None else float(prior_ratio_end_raw),
+        prior_ratio_anneal_start=int(data.get("prior_ratio_anneal_start", 0)),
         prior_ratio_anneal_steps=int(data.get("prior_ratio_anneal_steps", 0)),
         solver=solver_cfg,
     )

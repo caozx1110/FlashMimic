@@ -98,6 +98,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override async_cpu_to.prior_ratio RLPD mixing fraction",
     )
+    p.add_argument(
+        "--wall-clock-checkpoint-secs",
+        type=str,
+        default=None,
+        help="Optional comma-separated training wall-clock seconds for extra equal-wall-time checkpoints",
+    )
     return p
 
 
@@ -133,6 +139,12 @@ def main(argv: list[str] | None = None) -> int:
             to_block["num_workers"] = int(args.async_cpu_to_workers)
         if args.async_cpu_to_prior_ratio is not None:
             to_block["prior_ratio"] = float(args.async_cpu_to_prior_ratio)
+
+    if args.wall_clock_checkpoint_secs is not None:
+        wc_vals = [float(tok.strip()) for tok in str(args.wall_clock_checkpoint_secs).split(",") if tok.strip()]
+        cfg_dict.setdefault("training", {}).setdefault("single_process_1g", {})[
+            "wall_clock_checkpoint_secs"
+        ] = wc_vals
 
     motion_file = cfg_dict["env"]["commands"]["motion"]["params"].get("motion_file")
     if not motion_file:

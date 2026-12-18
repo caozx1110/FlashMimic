@@ -147,6 +147,12 @@ class PriorRing:
         self._mix_graph_replays = 0
         self._mix_graph_captures = 0
         self._mix_graph_recaptures = 0
+        # GPU-resident active prior count & tail arange so prior_ratio annealing causes 0 recaptures
+        self._active_prior_k_gpu = torch.zeros((1,), dtype=torch.int64, device=self._device)
+        self._active_prior_k_int = -1
+        self._slot_arange_max_p = 0
+        self._slot_arange_gpu: torch.Tensor | None = None
+        self._one_f32_gpu = torch.ones((1,), dtype=torch.float32, device=self._device)
 
         self._rng = torch.Generator(device=self._device)
         self._rng.manual_seed(int(seed) + 771123)
@@ -511,48 +517,88 @@ class PriorRing:
         updates_per_step: int,
         prior_ratio: float,
         min_prior_size: int,
+        max_prior_ratio: float | None = None,
         replay_batch_transform: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
     ) -> int:
         """RLPD in-place tail-slice mix into a fixed-address learner batch (zero recaptures).
 
         When ``self.size < min_prior_size`` or ``prior_ratio <= 0``, leaves ``target_batch``
         completely untouched (100% main-ring fallback) and returns ``0``.
-        Otherwise overwrites the last ``prior_per_update`` rows of each update slice in place
-        without changing any tensor shape, stride, or ``data_ptr()``, and returns
-        ``prior_per_update``.
+        Otherwise overwrites the last ``active_prior_per_update`` rows of each update slice
+        in place without changing any tensor shape, stride, or ``data_ptr()``. When
+        ``max_prior_ratio`` is specified (e.g. during linear annealing ``0.05 -> 0.02``),
+        the static CUDA Graph keeps fixed shape ``max_prior_per_update`` and masks writes
+        with a GPU-resident threshold so continuous annealing incurs ZERO recaptures.
         """
         if self._size_int < int(min_prior_size) or prior_ratio <= 0.0:
             return 0
         b = int(batch_size)
         u = int(updates_per_step)
-        prior_per_update = min(b - 1, max(1, int(round(b * float(prior_ratio)))))
-        if prior_per_update <= 0:
+        eff_max_ratio = (
+            float(prior_ratio)
+            if max_prior_ratio is None
+            else max(float(max_prior_ratio), float(prior_ratio))
+        )
+        max_p = min(b - 1, max(1, int(round(b * eff_max_ratio))))
+        active_p = min(max_p, max(1, int(round(b * float(prior_ratio)))))
+        if active_p <= 0:
             return 0
 
-        total_prior = prior_per_update * u
+        if self._slot_arange_max_p != max_p or self._slot_arange_gpu is None:
+            self._slot_arange_gpu = torch.arange(max_p, dtype=torch.int64, device=self._device).view(
+                1, max_p
+            )
+            self._slot_arange_max_p = max_p
+        if self._active_prior_k_int != active_p:
+            self._active_prior_k_gpu.fill_(active_p)
+            self._active_prior_k_int = active_p
+
+        use_masked_anneal = max_prior_ratio is not None and float(max_prior_ratio) > 0.0
+        total_prior_cap = max_p * u
 
         def _mix_body() -> None:
-            prior_batch = self.sample_batch(total_prior)
+            prior_batch = self.sample_batch(total_prior_cap)
             if replay_batch_transform is not None:
                 prior_batch = replay_batch_transform(prior_batch)
 
-            for key, dst in target_batch.items():
-                if key == "c51_per_is_weights":
-                    dst.unflatten(0, (u, b))[:, b - prior_per_update :].fill_(1.0)
-                    continue
-                src = prior_batch.get(key)
-                if src is None:
-                    continue
-                dst.unflatten(0, (u, b))[:, b - prior_per_update :].copy_(
-                    src.unflatten(0, (u, prior_per_update))
-                )
+            if use_masked_anneal:
+                assert self._slot_arange_gpu is not None
+                keep_mask = self._slot_arange_gpu >= (max_p - self._active_prior_k_gpu)
+                for key, dst in target_batch.items():
+                    tail_dst = dst.unflatten(0, (u, b))[:, b - max_p :]
+                    if key == "c51_per_is_weights":
+                        one = (
+                            self._one_f32_gpu
+                            if dst.dtype == torch.float32
+                            else self._one_f32_gpu.to(dst.dtype)
+                        )
+                        torch.where(keep_mask, one, tail_dst, out=tail_dst)
+                        continue
+                    src = prior_batch.get(key)
+                    if src is None:
+                        continue
+                    src_u = src.unflatten(0, (u, max_p))
+                    m = keep_mask.view(1, max_p, *([1] * (tail_dst.ndim - 2)))
+                    torch.where(m, src_u, tail_dst, out=tail_dst)
+            else:
+                for key, dst in target_batch.items():
+                    if key == "c51_per_is_weights":
+                        dst.unflatten(0, (u, b))[:, b - max_p :].fill_(1.0)
+                        continue
+                    src = prior_batch.get(key)
+                    if src is None:
+                        continue
+                    dst.unflatten(0, (u, b))[:, b - max_p :].copy_(
+                        src.unflatten(0, (u, max_p))
+                    )
 
         # Fast static CUDA-Graph path on CUDA (0 host dispatch overhead, 0 recaptures)
         if self._device.type == "cuda" and not torch.cuda.is_current_stream_capturing():
             key = (
                 b,
                 u,
-                prior_per_update,
+                max_p,
+                use_masked_anneal,
                 id(replay_batch_transform),
                 tuple((k, int(v.data_ptr())) for k, v in target_batch.items()),
             )
@@ -589,8 +635,8 @@ class PriorRing:
             _mix_body()
 
         self.mix_calls += 1
-        self.mixed_rows_total += total_prior
-        return prior_per_update
+        self.mixed_rows_total += active_p * u
+        return active_p
 
     def manifest(self) -> dict[str, Any]:
         return {

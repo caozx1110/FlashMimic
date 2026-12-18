@@ -1,0 +1,78 @@
+# Opt-in W30 ablation preset enabling asynchronous CPU DIAL-MPC + GPU-DR PriorRing
+# on a single 20-core 1xH200 node (4 cores reserved for GPU loop + 16 pinned TO workers).
+# Exact FlashMimic W30 anchor (50,000 iters, 3072 envs / 12288 batch) + self-contained
+# per-snapshot reference windows (~30 KB/task, zero worker table RAM).
+base_config: base.yaml
+
+algo:
+  max_iterations: 50000
+  save_interval: 50000
+  algo_params:
+    actor_ema_half_lives: [3000]
+    learning_rate_decay_steps: 50000
+    learning_rate_end: 3.0e-05
+    temperature_lr: 0.0006
+    temperature_lr_end: 0.0001
+    gamma_ramp:
+      start_iteration: 25000
+      end_iteration: 50000
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 21000
+      end: 47000
+      final: -20.3384
+    c51_audit_iteration: 50000
+    c51_per:
+      beta_anneal_steps: 50000
+      audit_interval: 5000
+    residual_action_acc_ramp:
+      start: 37500
+      end: 50000
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+
+training:
+  lifecycle:
+    checkpoint_iterations: [42000, 44000, 46000, 48000, 50000]
+
+async_cpu_to:
+  enabled: true
+  num_workers: 16
+  worker_cpu_ids: null
+  reserve_main_cpus: 4
+  task_queue_capacity: 64
+  result_queue_capacity: 128
+  weight_sync_interval: 2000
+  monitored_envs: 128
+  pre_failure_lead_steps: 12
+  snapshot_poll_interval: 4
+  max_submit_per_poll: 8
+  replay_env_slots: 8
+  paired_gpu_baseline: true
+  min_verified_steps: 10
+  gpu_min_return_gain: 0.0
+  prior_capacity: 65536
+  min_prior_size: 512
+  prior_ratio: 0.05
+  prior_ratio_end: 0.02
+  prior_ratio_anneal_start: 35000
+  prior_ratio_anneal_steps: 15000
+  solver:
+    horizon_steps: 20
+    num_samples: 24
+    num_diffuse_steps: 3
+    num_knots: 5
+    knot_interp: cubic
+    noise_scale: 0.35
+    traj_beta: 1.0
+    horizon_beta: 2.0
+    temperature: 0.2
+    discount: 0.96
+    early_termination_penalty: 2.0
+    survival_bonus_per_step: 0.0
+    min_survival_gain: 1
+    min_return_gain: 0.05
+    keep_mean_candidate: true
+    seed: 42

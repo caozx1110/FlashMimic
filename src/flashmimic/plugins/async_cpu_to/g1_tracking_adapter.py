@@ -45,6 +45,10 @@ HISTORY_LENGTH = 10
 SUPERMIMIC_GOAL_FRAMES = 10
 SUPERMIMIC_GOAL_FRAME_DIM = 73
 SUPERMIMIC_GOAL_DIM = SUPERMIMIC_GOAL_FRAMES * SUPERMIMIC_GOAL_FRAME_DIM  # 730
+# Canonical single-frame motion packet layout matching SonicTensorMotionCommand._motion_features:
+#   joint_pos (29) + joint_vel (29) + body_pos_w (14*3) + body_quat_w (14*4)
+#   + body_lin_vel_w (14*3) + body_ang_vel_w (14*3) = 240 float32 values (~960 bytes/frame).
+REF_PACKET_WIDTH = 29 + 29 + 14 * (3 + 4 + 3 + 3)  # 240
 
 SLICE_BASE_ANG_VEL = slice(0, 30)
 SLICE_JOINT_POS = slice(30, 320)
@@ -234,6 +238,50 @@ class ClipMotionData:
     body_quat_w: np.ndarray  # (T, 14, 4) wxyz
     body_lin_vel_w: np.ndarray  # (T, 14, 3)
     body_ang_vel_w: np.ndarray  # (T, 14, 3)
+
+
+def clip_from_ref_packets(
+    ref_packets: np.ndarray,
+    *,
+    clip_id: str = "window",
+    valid_frames: int | None = None,
+    fps: int = 50,
+) -> ClipMotionData:
+    """Unpack a self-contained ``(W, 240)`` reference packet window into ``ClipMotionData``.
+
+    Allows spawned CPU TO workers to roll out G1 tracking windows with ZERO motion-table
+    RAM allocation and ZERO filesystem/manifest reads (critical for large corpora such as
+    45+ GB BONES-129k on 200 GiB nodes).
+    """
+    arr = np.asarray(ref_packets, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[1] != REF_PACKET_WIDTH or arr.shape[0] < 1:
+        raise ValueError(
+            f"Expected ref_packets shape (W >= 1, {REF_PACKET_WIDTH}), got {arr.shape}"
+        )
+    if valid_frames is not None:
+        n = max(1, min(int(valid_frames), int(arr.shape[0])))
+        arr = arr[:n]
+    n = int(arr.shape[0])
+    q = np.ascontiguousarray(arr[:, 0:29])
+    dq = np.ascontiguousarray(arr[:, 29:58])
+    bp = np.ascontiguousarray(arr[:, 58:100].reshape(n, 14, 3))
+    bq = np.ascontiguousarray(arr[:, 100:156].reshape(n, 14, 4))
+    bv = np.ascontiguousarray(arr[:, 156:198].reshape(n, 14, 3))
+    bw = np.ascontiguousarray(arr[:, 198:240].reshape(n, 14, 3))
+    return ClipMotionData(
+        clip_idx=-1,
+        clip_id=str(clip_id),
+        num_frames=n,
+        fps=int(fps),
+        joint_pos=q,
+        joint_vel=dq,
+        joint_pos_policy=np.ascontiguousarray(q[:, POLICY_TO_JOINT_ARR]),
+        joint_vel_policy=np.ascontiguousarray(dq[:, POLICY_TO_JOINT_ARR]),
+        body_pos_w=bp,
+        body_quat_w=bq,
+        body_lin_vel_w=bv,
+        body_ang_vel_w=bw,
+    )
 
 
 class LazyCpuMotionLibrary:
@@ -676,7 +724,7 @@ class G1TrackingCpuAdapter:
     def __init__(
         self,
         *,
-        manifest_path: str | Path,
+        manifest_path: str | Path | None = None,
         mmap_sidecar: str | Path | None = None,
         scene_xml_path: str | Path | None = None,
         mesh_dir: str | Path | None = None,
@@ -785,10 +833,14 @@ class G1TrackingCpuAdapter:
         self._action_high = np.full(SONIC_ACTION_DIM, 1.0, dtype=np.float32)
         self._down = np.asarray([0.0, 0.0, -1.0], dtype=np.float32)
 
-        self.library = LazyCpuMotionLibrary(
-            manifest_path,
-            mmap_sidecar=mmap_sidecar,
-            cache_max_clips=cache_max_clips,
+        self.library: LazyCpuMotionLibrary | None = (
+            LazyCpuMotionLibrary(
+                manifest_path,
+                mmap_sidecar=mmap_sidecar,
+                cache_max_clips=cache_max_clips,
+            )
+            if manifest_path is not None and str(manifest_path).strip()
+            else None
         )
 
     @property
@@ -894,6 +946,8 @@ class G1TrackingCpuAdapter:
         metadata: Mapping[str, Any] | None = None,
     ) -> TaskStateSnapshot:
         """Build a clean snapshot initialized directly on reference frame ``local_frame`` of ``clip_idx``."""
+        if self.library is None:
+            raise RuntimeError("make_clip_snapshot requires manifest_path (LazyCpuMotionLibrary)")
         clip = self.library.get_clip(clip_idx)
         lf = max(0, min(int(local_frame), clip.num_frames - 1))
         a = self._anchor_idx
@@ -1100,15 +1154,35 @@ class G1TrackingCpuAdapter:
         self, snapshot: TaskStateSnapshot
     ) -> tuple[ClipMotionData, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
         p = snapshot.state_payload
-        if "clip_idx" in p and "local_frame" in p:
-            clip_idx = int(p["clip_idx"])
-            local_frame = int(p["local_frame"])
-        elif "global_frame" in p:
-            clip_idx, local_frame = self.library.global_frame_to_clip(int(p["global_frame"]))
+        if "ref_packets" in p and p["ref_packets"] is not None:
+            valid_frames = p.get("ref_valid_frames")
+            if valid_frames is None and "global_frame" in p and "clip_end_frame" in p:
+                valid_frames = max(1, int(p["clip_end_frame"]) - int(p["global_frame"]) + 1)
+            clip = clip_from_ref_packets(
+                p["ref_packets"],
+                clip_id=snapshot.task_id,
+                valid_frames=None if valid_frames is None else int(valid_frames),
+                fps=int(p.get("fps", 50)),
+            )
+            local_frame = 0
         else:
-            raise KeyError("G1 snapshot state_payload must specify (clip_idx, local_frame) or global_frame")
-        clip = self.library.get_clip(clip_idx)
-        local_frame = max(0, min(local_frame, clip.num_frames - 1))
+            if self.library is None:
+                raise RuntimeError(
+                    "G1TrackingCpuAdapter initialized without manifest_path requires "
+                    "self-contained 'ref_packets' inside TaskStateSnapshot.state_payload"
+                )
+            if "clip_idx" in p and "local_frame" in p:
+                clip_idx = int(p["clip_idx"])
+                local_frame = int(p["local_frame"])
+            elif "global_frame" in p:
+                clip_idx, local_frame = self.library.global_frame_to_clip(int(p["global_frame"]))
+            else:
+                raise KeyError(
+                    "G1 snapshot state_payload must specify ref_packets, "
+                    "(clip_idx, local_frame), or global_frame"
+                )
+            clip = self.library.get_clip(clip_idx)
+            local_frame = max(0, min(local_frame, clip.num_frames - 1))
         qpos = np.asarray(p["qpos"], dtype=np.float64)
         qvel = np.asarray(p["qvel"], dtype=np.float64)
         prev_res = np.asarray(p.get("prev_residual", np.zeros(29, dtype=np.float32)), dtype=np.float32)
@@ -1436,7 +1510,9 @@ __all__ = [
     "G1TrackingCpuAdapter",
     "LazyCpuMotionLibrary",
     "OnnxCpuPolicyRunner",
+    "REF_PACKET_WIDTH",
     "TorchCpuPolicyRunner",
+    "clip_from_ref_packets",
     "compute_supermimic_goal_at_frame",
     "decode_g1_normalized_action",
     "make_g1_policy_runner",
