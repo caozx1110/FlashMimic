@@ -1,0 +1,281 @@
+"""Configuration loading, deep merging, and backward-compatible target normalization."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from collections.abc import Mapping, MutableMapping
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from flashmimic.tasks.constants import GROUND_GEOM_NAMES, GROUND_SUPPORT_BODY_NAMES
+
+# Canonical module remapping for backward-compatible loading of legacy configs/checkpoints
+# by trailing module/symbol suffix (no hardcoded private package names required).
+_MODULE_REMAP: dict[str, str] = {
+    "tasks.tensor_observations": "flashmimic.tasks.tensor_observations",
+    "tasks.tensor_terms": "flashmimic.tasks.tensor_terms",
+    "tasks.tensor_actions": "flashmimic.tasks.tensor_actions",
+    "tasks.tensor_command": "flashmimic.tasks.tensor_command",
+    "tasks.critic_support": "flashmimic.tasks.critic_support",
+    "tasks.official_events": "flashmimic.tasks.domain_randomization",
+    "tasks.official_physics": "flashmimic.tasks.domain_randomization",
+    "tasks.parity_friction": "flashmimic.tasks.domain_randomization",
+    "tasks.domain_randomization": "flashmimic.tasks.domain_randomization",
+    "supermimic_evaluation": "flashmimic.evaluation.protocols",
+    "evaluation.protocols": "flashmimic.evaluation.protocols",
+}
+
+_SYMBOL_ALIASES: dict[str, str] = {
+    "SonicTensorJointPositionActionCfg": "FlashMimicJointPositionActionCfg",
+    "SonicTensorMotionCommandCfg": "FlashMimicMotionCommandCfg",
+    "SonicTensorMotionParamsCfg": "FlashMimicMotionParamsCfg",
+}
+
+_BUILDER_REMAP: dict[str, str] = {
+    "build_resrms_actor": "flashmimic.algorithms.actors:build_resrms_actor",
+    "build_actor": "flashmimic.algorithms.actors:build_actor",
+    "ReplayMirrorTransform": "flashmimic.algorithms.mirror:ReplayMirrorTransform",
+}
+
+
+def default_configs_dir() -> Path:
+    """Locate the repository ``configs/`` directory."""
+    # Editable / source checkout layout: <repo>/src/flashmimic/config.py -> <repo>/configs
+    candidate = Path(__file__).resolve().parents[2] / "configs"
+    if candidate.is_dir():
+        return candidate
+    cwd_candidate = Path.cwd() / "configs"
+    if cwd_candidate.is_dir():
+        return cwd_candidate
+    raise FileNotFoundError("Could not locate FlashMimic configs/ directory")
+
+
+def normalize_target_string(value: str) -> str:
+    """Rewrite legacy dotted target / callable / builder strings into ``flashmimic.*``."""
+    if not isinstance(value, str):
+        return value
+    if value == "sonic://scene_sonic.xml":
+        return "flashmimic://scene_flashmimic.xml"
+    if value == "SonicTorchFlashSACG1Tracking":
+        return "FlashMimicG1Tracking"
+
+    # Builder syntax: ``pkg.mod:fn``
+    if ":" in value:
+        _mod, fn_name = value.rsplit(":", 1)
+        if fn_name in _BUILDER_REMAP:
+            return _BUILDER_REMAP[fn_name]
+        return value
+
+    # Never touch external framework targets (e.g., unilab.*).
+    if value.startswith(("unilab.", "unisim.", "torch.", "flashmimic.")):
+        return value
+
+    parts = value.split(".")
+    if len(parts) >= 3:
+        symbol = _SYMBOL_ALIASES.get(parts[-1], parts[-1])
+        # Match 2-segment suffix (e.g. tasks.tensor_observations) or 1-segment suffix
+        for suffix_len in (2, 1):
+            if len(parts) > suffix_len + 1:
+                mod_suffix = ".".join(parts[-(suffix_len + 1) : -1])
+                if mod_suffix in _MODULE_REMAP:
+                    return f"{_MODULE_REMAP[mod_suffix]}.{symbol}"
+    return value
+
+
+def normalize_config_targets(obj: Any) -> Any:
+    """Recursively normalize legacy target strings in a config tree (non-destructive copy)."""
+    if isinstance(obj, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in ("func", "_target_", "builder", "target", "model_file", "task_name") and isinstance(
+                v, str
+            ):
+                out[k] = normalize_target_string(v)
+            else:
+                out[k] = normalize_config_targets(v)
+        return out
+    if isinstance(obj, list):
+        return [normalize_config_targets(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(normalize_config_targets(v) for v in obj)
+    if isinstance(obj, str):
+        return normalize_target_string(obj)
+    return obj
+
+
+def _deep_merge(base: MutableMapping[str, Any], patch: Mapping[str, Any]) -> MutableMapping[str, Any]:
+    for key, val in patch.items():
+        if isinstance(val, Mapping) and isinstance(base.get(key), MutableMapping):
+            _deep_merge(base[key], val)
+        else:
+            base[key] = copy.deepcopy(val)
+    return base
+
+
+def _set_dotted(root: MutableMapping[str, Any], dotted_key: str, value: Any) -> None:
+    parts = dotted_key.split(".")
+    cur: Any = root
+    for part in parts[:-1]:
+        if part not in cur or not isinstance(cur[part], MutableMapping):
+            cur[part] = {}
+        cur = cur[part]
+    cur[parts[-1]] = copy.deepcopy(value)
+
+
+def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply flagship/ablation YAML sections cleanly onto a resolved base config."""
+    for section in ("algo", "training", "env", "reward", "runtime"):
+        if section in recipe and isinstance(recipe[section], Mapping):
+            if section not in cfg or not isinstance(cfg[section], dict):
+                cfg[section] = {}
+            _deep_merge(cfg[section], recipe[section])
+
+    # Optional structured override blocks (matching flagship/ablation config format)
+    for override_block in ("action_overrides", "env_overrides", "reward_overrides"):
+        block = recipe.get(override_block)
+        if not isinstance(block, Mapping):
+            continue
+        for key, value in block.items():
+            if value is None and override_block == "reward_overrides":
+                # Setting a reward term to null removes it cleanly.
+                parts = key.split(".")
+                if len(parts) == 2 and parts[0] == "reward":
+                    cfg.get("reward", {}).pop(parts[1], None)
+                    continue
+            _set_dotted(cfg, key, value)
+
+    # Optional critic_observations block (e.g., body_support CSH)
+    critic_obs = recipe.get("critic_observations")
+    if isinstance(critic_obs, Mapping) and "robot_body_support" in critic_obs:
+        spec = critic_obs["robot_body_support"]
+        terms = cfg["env"]["observations"]["critic"]["terms"]
+        if spec is None:
+            terms.pop("body_support", None)
+        else:
+            params = dict(spec.get("params") or {})
+            params.setdefault("body_names", list(GROUND_SUPPORT_BODY_NAMES))
+            params.setdefault("command_name", "motion")
+            params.setdefault("threshold", 1.0)
+            params.setdefault("force_history", 4)
+            params.setdefault("ground_geom_names", list(GROUND_GEOM_NAMES))
+            params.setdefault("include_log_force", True)
+            params.setdefault("sensor_cfg", {"name": "contact_forces"})
+            terms["body_support"] = {
+                "func": "flashmimic.tasks.critic_support.robot_body_support",
+                "params": params,
+                "history_length": int(spec.get("history_length", 4)),
+            }
+
+    # Sync mirror support metadata if replay_batch_transform is configured.
+    mirror_cfg = cfg.get("algo", {}).get("algo_params", {}).get("replay_batch_transform")
+    if isinstance(mirror_cfg, dict):
+        kwargs = mirror_cfg.setdefault("kwargs", {})
+        body_support = cfg["env"]["observations"]["critic"]["terms"].get("body_support")
+        if body_support is not None:
+            bs_params = body_support.get("params", {})
+            kwargs.setdefault("support_body_names", list(bs_params.get("body_names", GROUND_SUPPORT_BODY_NAMES)))
+            kwargs.setdefault("support_include_log_force", bool(bs_params.get("include_log_force", True)))
+
+    # Keep lifecycle checkpoint_iterations within algo.max_iterations when present.
+    if "max_iterations" in cfg.get("algo", {}):
+        max_it = int(cfg["algo"]["max_iterations"])
+        cfg["algo"]["save_interval"] = min(int(cfg["algo"].get("save_interval", max_it)), max_it)
+        lifecycle = cfg.get("training", {}).get("lifecycle")
+        if isinstance(lifecycle, dict):
+            lifecycle.pop("max_iterations", None)
+            ckpts = lifecycle.get("checkpoint_iterations")
+            if isinstance(ckpts, list):
+                lifecycle["checkpoint_iterations"] = [int(x) for x in ckpts if int(x) <= max_it]
+
+    return normalize_config_targets(cfg)
+
+
+def load_yaml_or_json(path: Path | str) -> dict[str, Any]:
+    p = Path(path)
+    text = p.read_text(encoding="utf-8")
+    if p.suffix.lower() == ".json":
+        data = json.loads(text)
+    else:
+        data = yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected mapping in config file {p}, got {type(data).__name__}")
+    return data
+
+
+def load_config(
+    config_path: Path | str | None = None,
+    *,
+    base_config_path: Path | str | None = None,
+    motion_manifest: Path | str | None = None,
+    mmap_sidecar: Path | str | None = None,
+    seed: int | None = None,
+    max_iterations: int | None = None,
+    num_envs: int | None = None,
+    output_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Load and resolve a complete FlashMimic training/evaluation config.
+
+    Accepts:
+      - A flagship/ablation overlay YAML (merged onto ``configs/base.yaml``)
+      - A full resolved config YAML or ``run_config.json`` (including ``{"config": ...}``)
+      - ``None`` (defaults to ``configs/flashmimic_w120.yaml``)
+    """
+    cfg_dir = default_configs_dir()
+    base_path = Path(base_config_path) if base_config_path is not None else cfg_dir / "base.yaml"
+
+    if config_path is None:
+        config_path = cfg_dir / "flashmimic_w120.yaml"
+    else:
+        p = Path(config_path)
+        if not p.exists() and (cfg_dir / config_path).exists():
+            config_path = cfg_dir / config_path
+
+    raw = load_yaml_or_json(config_path)
+    if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
+        # Full run_config.json document
+        cfg = normalize_config_targets(copy.deepcopy(raw["config"]))
+    elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
+        # Standalone full YAML config
+        cfg = normalize_config_targets(copy.deepcopy(raw))
+    else:
+        # Overlay recipe merged onto base.yaml
+        base = load_yaml_or_json(base_path)
+        cfg = _apply_recipe_overlays(base, raw)
+
+    # Apply runtime CLI/env data path bindings (never hardcoded in repo).
+    manifest_val = motion_manifest or os.environ.get("FLASHMIMIC_MOTION_MANIFEST")
+    if manifest_val is not None:
+        cfg["env"]["commands"]["motion"]["params"]["motion_file"] = str(
+            Path(manifest_val).expanduser().resolve()
+        )
+
+    mmap_val = mmap_sidecar or os.environ.get("FLASHMIMIC_GLOBAL_MMAP_SIDECAR")
+    if mmap_val is not None:
+        cfg["env"]["commands"]["motion"]["params"]["global_mmap_sidecar"] = str(
+            Path(mmap_val).expanduser().resolve()
+        )
+
+    if seed is not None:
+        cfg["algo"]["seed"] = int(seed)
+        cfg["env"]["seed"] = int(seed)
+
+    if num_envs is not None:
+        cfg["algo"]["num_envs"] = int(num_envs)
+
+    if max_iterations is not None:
+        max_it = int(max_iterations)
+        cfg["algo"]["max_iterations"] = max_it
+        cfg["algo"]["save_interval"] = min(int(cfg["algo"].get("save_interval", max_it)), max_it)
+        lifecycle = cfg.get("training", {}).get("lifecycle")
+        if isinstance(lifecycle, dict):
+            lifecycle.pop("max_iterations", None)
+            lifecycle["checkpoint_iterations"] = [max_it]
+
+    if output_dir is not None:
+        cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
+
+    return cfg

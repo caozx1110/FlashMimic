@@ -1,0 +1,396 @@
+// Drop-in unitree_rl_lab FSM state implementation for FlashMimic on Unitree G1 29-DoF.
+// Place in: unitree_rl_lab/deploy/robots/g1_29dof/src/State_FlashMimic.cpp
+
+#include "State_FlashMimic.h"
+
+#include <chrono>
+#include <cmath>
+#include <ctime>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+
+#include <spdlog/spdlog.h>
+#include <yaml-cpp/yaml.h>
+
+namespace
+{
+
+template <size_t N>
+std::array<float, N> yaml_to_array(const YAML::Node& node, const std::array<float, N>& fallback)
+{
+    if (!node || !node.IsSequence() || node.size() != N) {
+        return fallback;
+    }
+    std::array<float, N> out{};
+    for (size_t i = 0; i < N; ++i) {
+        out[i] = node[i].as<float>();
+    }
+    return out;
+}
+
+std::string make_timestamp_slug()
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+    localtime_r(&tt, &tm_buf);
+    std::ostringstream oss;
+    oss << std::put_time(&tm_buf, "%Y%m%d_%H%M%S");
+    return oss.str();
+}
+
+}  // namespace
+
+State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
+    : FSMState(state_mode, state_string), state_name_(state_string)
+{
+    auto cfg = param::config["FSM"][state_string];
+    auto policy_dir = param::parser_policy_dir(cfg["policy_dir"].as<std::string>());
+
+    std::filesystem::path motion_bin = cfg["motion_file"].as<std::string>();
+    if (!motion_bin.is_absolute()) {
+        motion_bin = param::proj_dir / motion_bin;
+    }
+    std::string err;
+    if (!motion_pack_.load(motion_bin.string(), &err)) {
+        throw std::runtime_error("State_FlashMimic failed to load motion pack: " + err);
+    }
+
+    const YAML::Node deploy_cfg = YAML::LoadFile((policy_dir / "params" / "deploy.yaml").string());
+    load_decoder_params_from_yaml(deploy_cfg);
+
+    if (cfg["lead_in_duration_s"]) {
+        lead_in_duration_s_ = std::max(0.0f, cfg["lead_in_duration_s"].as<float>());
+    } else {
+        lead_in_duration_s_ = static_cast<float>(motion_pack_.safe_lead_in_frames()) * step_dt_;
+    }
+
+    if (cfg["log_output_dir"]) {
+        log_output_dir_ = cfg["log_output_dir"].as<std::string>();
+        if (!log_output_dir_.is_absolute()) {
+            log_output_dir_ = param::proj_dir / log_output_dir_;
+        }
+    } else {
+        log_output_dir_ = param::proj_dir / "logs" / "flashmimic";
+    }
+
+    init_onnx_session(policy_dir / "exported" / "policy.onnx");
+    controller_ = std::make_unique<flashmimic::FlashMimicControllerCore>(decoder_params_);
+    target_q_sdk_ = decoder_params_.default_joint_pos_sdk;
+
+    spdlog::info(
+        "[State_FlashMimic:{}] Loaded {} ({} frames @ {:.1f} Hz, {:.2f}s), lead_in={:.2f}s",
+        state_name_, motion_bin.filename().string(),
+        motion_pack_.num_frames(), motion_pack_.fps(), motion_pack_.duration_s(), lead_in_duration_s_);
+
+    // Automatic transition back to FixStand / Velocity upon clean clip completion.
+    const std::string finish_state =
+        cfg["finish_state"] ? cfg["finish_state"].as<std::string>() : std::string("FixStand");
+    if (FSMStringMap.right.find(finish_state) != FSMStringMap.right.end()) {
+        this->registered_checks.emplace_back(
+            [this]() -> bool { return motion_finished_.load(std::memory_order_acquire); },
+            FSMStringMap.right.at(finish_state));
+    }
+
+    // Immediate Passive damped stop on bad orientation, NaN, or safety fault.
+    this->registered_checks.emplace_back(
+        [this]() -> bool { return fault_triggered_.load(std::memory_order_acquire); },
+        FSMStringMap.right.at("Passive"));
+}
+
+void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cfg)
+{
+    step_dt_ = deploy_cfg["step_dt"] ? deploy_cfg["step_dt"].as<float>() : 0.02f;
+
+    decoder_params_.kp_sdk = yaml_to_array(deploy_cfg["stiffness"], flashmimic::kSonicKpSdk);
+    decoder_params_.kd_sdk = yaml_to_array(deploy_cfg["damping"], flashmimic::kSonicKdSdk);
+
+    // default_joint_pos in deploy.yaml is in policy order (matching unitree_rl_lab).
+    if (deploy_cfg["default_joint_pos"] && deploy_cfg["default_joint_pos"].size() == flashmimic::kNumJoints) {
+        std::array<float, flashmimic::kNumJoints> def_pol{};
+        for (size_t i = 0; i < flashmimic::kNumJoints; ++i) {
+            def_pol[i] = deploy_cfg["default_joint_pos"][i].as<float>();
+        }
+        for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+            decoder_params_.default_joint_pos_sdk[j] = def_pol[flashmimic::kJointToPolicy[j]];
+        }
+    }
+
+    if (deploy_cfg["actions"] && deploy_cfg["actions"]["JointPositionAction"] &&
+        deploy_cfg["actions"]["JointPositionAction"]["scale"]) {
+        decoder_params_.action_scale_policy = yaml_to_array(
+            deploy_cfg["actions"]["JointPositionAction"]["scale"],
+            flashmimic::kSonicActionScalePolicy);
+    }
+
+    if (const YAML::Node dec = deploy_cfg["flashmimic_decoder"]) {
+        if (dec["normalized_action_mode"]) {
+            decoder_params_.reference_residual_mode =
+                (dec["normalized_action_mode"].as<std::string>() == "reference_residual");
+        }
+        if (dec["normalized_action_gain"]) {
+            decoder_params_.gain_g0 = dec["normalized_action_gain"].as<float>();
+        }
+        if (dec["normalized_action_gain_max"] && !dec["normalized_action_gain_max"].IsNull()) {
+            decoder_params_.has_gain_max = true;
+            decoder_params_.gain_max_g1 = dec["normalized_action_gain_max"].as<float>();
+        } else {
+            decoder_params_.has_gain_max = false;
+        }
+        if (dec["normalized_action_atanh_bound"] && !dec["normalized_action_atanh_bound"].IsNull()) {
+            decoder_params_.has_atanh_bound = true;
+            decoder_params_.atanh_bound = dec["normalized_action_atanh_bound"].as<float>();
+        } else {
+            decoder_params_.has_atanh_bound = false;
+        }
+        if (dec["normalized_action_gain_max_gate"] && !dec["normalized_action_gain_max_gate"].IsNull()) {
+            decoder_params_.tracking_error_gate =
+                (dec["normalized_action_gain_max_gate"].as<std::string>() == "tracking_error");
+        }
+        if (dec["reference_velocity_feedforward"]) {
+            decoder_params_.vff_tau = dec["reference_velocity_feedforward"].as<float>();
+        }
+        if (dec["action_clip_value"]) {
+            decoder_params_.action_clip_value = dec["action_clip_value"].as<float>();
+        }
+        if (const YAML::Node safe = dec["safety"]) {
+            if (safe["enable_joint_limit_clamp"]) {
+                decoder_params_.enable_joint_limit_clamp = safe["enable_joint_limit_clamp"].as<bool>();
+            }
+            if (safe["joint_limit_margin_rad"]) {
+                decoder_params_.joint_limit_margin_rad = safe["joint_limit_margin_rad"].as<float>();
+            }
+            if (safe["enable_torque_guard"]) {
+                decoder_params_.enable_torque_guard = safe["enable_torque_guard"].as<bool>();
+            }
+            if (safe["torque_guard_ratio"]) {
+                decoder_params_.torque_guard_ratio = safe["torque_guard_ratio"].as<float>();
+            }
+            if (safe["use_hw_88nm_hip_pitch_limit"]) {
+                decoder_params_.use_hw_88nm_hip_pitch_limit = safe["use_hw_88nm_hip_pitch_limit"].as<bool>();
+            }
+            if (safe["bad_orientation_limit_rad"]) {
+                decoder_params_.bad_orientation_limit_rad = safe["bad_orientation_limit_rad"].as<float>();
+            }
+        }
+    }
+}
+
+void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
+{
+    ort_opts_.SetIntraOpNumThreads(1);
+    ort_opts_.SetInterOpNumThreads(1);
+    ort_opts_.SetGraphOptimizationLevel(ORT_ENABLE_EXTENDED);
+
+    ort_session_ = std::make_unique<Ort::Session>(ort_env_, onnx_path.c_str(), ort_opts_);
+    if (ort_session_->GetInputCount() != 1 || ort_session_->GetOutputCount() < 1) {
+        throw std::runtime_error("State_FlashMimic policy.onnx must have 1 input and >=1 output");
+    }
+
+    Ort::AllocatorWithDefaultOptions alloc;
+    input_name_ = ort_session_->GetInputNameAllocated(0, alloc).get();
+    output_name_ = ort_session_->GetOutputNameAllocated(0, alloc).get();
+
+    const auto in_shape = ort_session_->GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    const auto out_shape = ort_session_->GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape();
+    if (in_shape.size() != 2 || in_shape[0] != 1 || in_shape[1] != static_cast<int64_t>(flashmimic::kActorObsDim)) {
+        throw std::runtime_error("State_FlashMimic policy.onnx input shape must be static [1, 1749]");
+    }
+    if (out_shape.size() != 2 || out_shape[0] != 1 || out_shape[1] != static_cast<int64_t>(flashmimic::kNumJoints)) {
+        throw std::runtime_error("State_FlashMimic policy.onnx output shape must be static [1, 29]");
+    }
+}
+
+std::array<float, flashmimic::kNumJoints> State_FlashMimic::run_onnx_inference(
+    const std::array<float, flashmimic::kActorObsDim>& obs,
+    float& out_infer_ms)
+{
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+
+    static const std::array<int64_t, 2> kInShape = {1, static_cast<int64_t>(flashmimic::kActorObsDim)};
+    auto mem_info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeCPU);
+    std::array<float, flashmimic::kActorObsDim> obs_buf = obs;
+    Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
+        mem_info, obs_buf.data(), obs_buf.size(), kInShape.data(), kInShape.size());
+
+    const char* in_names[1] = {input_name_.c_str()};
+    const char* out_names[1] = {output_name_.c_str()};
+    auto outputs = ort_session_->Run(Ort::RunOptions{nullptr}, in_names, &input_tensor, 1, out_names, 1);
+
+    const float* out_ptr = outputs[0].GetTensorData<float>();
+    std::array<float, flashmimic::kNumJoints> action{};
+    std::copy(out_ptr, out_ptr + flashmimic::kNumJoints, action.begin());
+
+    const auto t1 = clock::now();
+    out_infer_ms = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    return action;
+}
+
+void State_FlashMimic::enter()
+{
+    // Program exact SONIC model-12 PD gains in SDK order (0..28).
+    for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+        lowcmd->msg_.motor_cmd()[j].kp() = decoder_params_.kp_sdk[j];
+        lowcmd->msg_.motor_cmd()[j].kd() = decoder_params_.kd_sdk[j];
+        lowcmd->msg_.motor_cmd()[j].dq() = 0.0f;
+        lowcmd->msg_.motor_cmd()[j].tau() = 0.0f;
+    }
+
+    motion_finished_.store(false, std::memory_order_release);
+    fault_triggered_.store(false, std::memory_order_release);
+
+    const uint32_t lead_in_steps = static_cast<uint32_t>(std::round(lead_in_duration_s_ / step_dt_));
+    telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + lead_in_steps + 64);
+
+    policy_thread_running_.store(true, std::memory_order_release);
+    policy_thread_ = std::thread([this, lead_in_steps]() {
+        using clock = std::chrono::steady_clock;
+        const auto dt = std::chrono::duration_cast<clock::duration>(
+            std::chrono::duration<double>(step_dt_));
+        auto next_tick = clock::now() + dt;
+
+        auto read_state = [&](std::array<float, 4>& quat_wxyz,
+                              std::array<float, 3>& gyro_b,
+                              std::array<float, flashmimic::kNumJoints>& q_sdk,
+                              std::array<float, flashmimic::kNumJoints>& dq_sdk) {
+            std::lock_guard<std::mutex> lock(lowstate->mutex_);
+            const auto& imu = lowstate->msg_.imu_state();
+            quat_wxyz = {
+                imu.quaternion()[0], imu.quaternion()[1], imu.quaternion()[2], imu.quaternion()[3]};
+            gyro_b = {imu.gyroscope()[0], imu.gyroscope()[1], imu.gyroscope()[2]};
+            for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+                q_sdk[j] = lowstate->msg_.motor_state()[j].q();
+                dq_sdk[j] = lowstate->msg_.motor_state()[j].dq();
+            }
+        };
+
+        std::array<float, 4> quat_wxyz{};
+        std::array<float, 3> gyro_b{};
+        std::array<float, flashmimic::kNumJoints> q_sdk{};
+        std::array<float, flashmimic::kNumJoints> dq_sdk{};
+        read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
+
+        // Phase A: Cosine-eased lead-in from current posture to motion frame 0 (safe neutral transition).
+        const auto frame0 = motion_pack_.frame(0);
+        std::array<float, flashmimic::kNumJoints> q0_start = q_sdk;
+        std::array<float, flashmimic::kNumJoints> q0_ref_sdk{};
+        for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+            q0_ref_sdk[j] = frame0.q_ref_policy[flashmimic::kJointToPolicy[j]];
+        }
+        for (uint32_t s = 0; s < lead_in_steps && policy_thread_running_.load(std::memory_order_acquire); ++s) {
+            const float u = static_cast<float>(s + 1) / static_cast<float>(lead_in_steps);
+            const float alpha = 0.5f * (1.0f - std::cos(static_cast<float>(M_PI) * u));
+            std::array<float, flashmimic::kNumJoints> q_blend{};
+            for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+                q_blend[j] = (1.0f - alpha) * q0_start[j] + alpha * q0_ref_sdk[j];
+            }
+            {
+                std::lock_guard<std::mutex> lock(cmd_mtx_);
+                target_q_sdk_ = q_blend;
+            }
+            std::this_thread::sleep_until(next_tick);
+            next_tick += dt;
+        }
+        if (!policy_thread_running_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // Phase B: Reset controller (locks onboard IMU t=0 yaw alignment & backfills 10-frame history).
+        read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
+        std::array<float, flashmimic::kActorObsDim> obs{};
+        controller_->reset(quat_wxyz, gyro_b, q_sdk, dq_sdk, frame0, obs);
+
+        // Phase C: 50 Hz closed-loop RL execution.
+        for (uint32_t step_idx = 0;
+             step_idx < motion_pack_.num_frames() && policy_thread_running_.load(std::memory_order_acquire);
+             ++step_idx) {
+            const auto ref_frame = motion_pack_.frame(step_idx);
+            if (step_idx > 0) {
+                read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
+                controller_->build_observation(quat_wxyz, gyro_b, q_sdk, dq_sdk, ref_frame, obs);
+            }
+
+            if (controller_->bad_orientation()) {
+                spdlog::error("[State_FlashMimic:{}] Bad orientation detected at step {}; entering Passive.",
+                              state_name_, step_idx);
+                fault_triggered_.store(true, std::memory_order_release);
+                break;
+            }
+
+            float infer_ms = 0.0f;
+            const auto norm_action = run_onnx_inference(obs, infer_ms);
+            const auto decoded = controller_->decode_action(norm_action, obs, q_sdk, dq_sdk);
+            if (!decoded.finite_ok) {
+                spdlog::error("[State_FlashMimic:{}] Non-finite policy output at step {}; entering Passive.",
+                              state_name_, step_idx);
+                fault_triggered_.store(true, std::memory_order_release);
+                break;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(cmd_mtx_);
+                target_q_sdk_ = decoded.joint_pos_target_sdk;
+            }
+
+            // Record 50 Hz telemetry in pre-allocated RAM buffer (zero disk I/O in RT thread).
+            flashmimic::TelemetryRow row{};
+            row.t = static_cast<double>(step_idx) * static_cast<double>(step_dt_);
+            row.q = q_sdk;
+            row.dq = dq_sdk;
+            for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+                const int pol_id = flashmimic::kJointToPolicy[j];
+                row.q_ref[j] = ref_frame.q_ref_policy[pol_id];
+                row.dq_ref[j] = ref_frame.dq_ref_policy[pol_id];
+            }
+            row.tau_est = decoded.estimated_torque_sdk;
+            row.imu_rpy = flashmimic::quat_to_rpy_xyz(quat_wxyz);
+            row.imu_gyro = gyro_b;
+            row.action = norm_action;
+            row.infer_ms = infer_ms;
+            telemetry_.append(row);
+
+            std::this_thread::sleep_until(next_tick);
+            next_tick += dt;
+        }
+
+        if (!fault_triggered_.load(std::memory_order_acquire) &&
+            policy_thread_running_.load(std::memory_order_acquire)) {
+            motion_finished_.store(true, std::memory_order_release);
+        }
+    });
+}
+
+void State_FlashMimic::run()
+{
+    std::array<float, flashmimic::kNumJoints> q_cmd{};
+    {
+        std::lock_guard<std::mutex> lock(cmd_mtx_);
+        q_cmd = target_q_sdk_;
+    }
+    for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+        lowcmd->msg_.motor_cmd()[j].q() = q_cmd[j];
+    }
+}
+
+void State_FlashMimic::exit()
+{
+    policy_thread_running_.store(false, std::memory_order_release);
+    if (policy_thread_.joinable()) {
+        policy_thread_.join();
+    }
+
+    if (telemetry_.size() > 0) {
+        std::error_code ec;
+        std::filesystem::create_directories(log_output_dir_, ec);
+        const auto log_path = log_output_dir_ / (state_name_ + "_" + make_timestamp_slug() + ".csv");
+        if (telemetry_.flush_csv(log_path.string())) {
+            spdlog::info("[State_FlashMimic:{}] Saved {} telemetry frames to {}",
+                         state_name_, telemetry_.size(), log_path.string());
+        } else {
+            spdlog::warn("[State_FlashMimic:{}] Failed to write telemetry CSV to {}",
+                         state_name_, log_path.string());
+        }
+    }
+}

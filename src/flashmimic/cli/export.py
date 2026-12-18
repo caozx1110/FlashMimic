@@ -1,0 +1,32 @@
+"""ONNX & Unitree G1 deployment bundle exporter CLI: ``flashmimic-export``."""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+
+def _load_deploy_script(filename: str):
+    deploy_dir = Path(__file__).resolve().parents[3] / "deploy"
+    if not deploy_dir.is_dir():
+        deploy_dir = Path.cwd() / "deploy"
+    script_path = deploy_dir / filename
+    if not script_path.is_file():
+        raise FileNotFoundError(f"Could not locate deploy script {script_path}")
+    if str(deploy_dir) not in sys.path:
+        sys.path.insert(0, str(deploy_dir))
+    spec = importlib.util.spec_from_file_location(f"_flashmimic_deploy_{script_path.stem}", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def main(argv: list[str] | None = None) -> int:
+    mod = _load_deploy_script("export_onnx.py")
+    return int(mod.main(argv))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

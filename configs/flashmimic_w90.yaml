@@ -1,0 +1,37 @@
+# FlashMimic W90 (90-minute single-GPU budget, 145,000 iterations on 1xH200 / UniLab 1.5.10).
+# Anchor configuration for the Table II single-variable ablation suite.
+# Verified 3-seed BONES-129k: Nat 93.98 +/- 0.24% (EMA) / 94.06 +/- 0.16% (SWA), MPJPE-L 20.63 mm (SWA).
+base_config: base.yaml
+
+algo:
+  max_iterations: 145000
+  save_interval: 145000
+  algo_params:
+    actor_ema_half_lives: [6000]
+    learning_rate_decay_steps: 145000
+    learning_rate_end: 2.5e-05
+    temperature_lr: 0.0006
+    temperature_lr_end: 5.0e-05
+    gamma_ramp:
+      start_iteration: 72500
+      end_iteration: 145000
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 79750
+      end: 136300
+      final: -20.3384
+    c51_audit_iteration: 145000
+    c51_per:
+      beta_anneal_steps: 145000
+      audit_interval: 10000
+    residual_action_acc_ramp:
+      start: 108750
+      end: 145000
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+
+training:
+  lifecycle:
+    checkpoint_iterations: [137000, 139000, 141000, 143000, 145000]

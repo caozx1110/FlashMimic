@@ -1,0 +1,40 @@
+# FlashMimic W180 (3-hour single-GPU ceiling configuration: 350,000 iterations).
+# On 1xH200 with optional MJWarp 4.0.1 (UniLab 1.6.1): ~3.06 h pure training (~31.5 ms/it);
+# on default pinned UniLab 1.5.10 / MJWarp 3.11.0: ~3.35 h pure training (~34.5 ms/it).
+# Verified 2-seed BONES-129k (frozen v1510 eval):
+#   EMA: Uni 99.83%, Nat 95.14 +/- 0.07%, MPJPE-L 19.22 +/- 0.12 mm, Drift 54.2 mm
+#   SWA: Nat 95.16 +/- 0.05%, Drift 52.5 mm, LAFAN-862 Strict 454.7 / SM 781.2, Jerk30 219.9 m/s^3.
+base_config: base.yaml
+
+algo:
+  max_iterations: 350000
+  save_interval: 350000
+  algo_params:
+    actor_ema_half_lives: [15000]
+    learning_rate_decay_steps: 350000
+    learning_rate_end: 2.5e-05
+    temperature_lr: 0.0006
+    temperature_lr_end: 5.0e-05
+    gamma_ramp:
+      start_iteration: 175000
+      end_iteration: 350000
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 192500
+      end: 329000
+      final: -20.3384
+    c51_audit_iteration: 350000
+    c51_per:
+      beta_anneal_steps: 350000
+      audit_interval: 10000
+    residual_action_acc_ramp:
+      start: 262500
+      end: 350000
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+
+training:
+  lifecycle:
+    checkpoint_iterations: [342000, 344000, 346000, 348000, 350000]

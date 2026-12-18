@@ -1,0 +1,880 @@
+# Canonical FlashMimic Unitree G1 29-DoF whole-body motion tracking base configuration.
+# Single-GPU FlashMimic v0.1 architecture:
+#   - 1749D pure proprioceptive Actor (zero mocap / linear velocity / root height)
+#   - 2043D asymmetric Contact-Shock History (CSH) Critic
+#   - SimBaV2 hyperspherical ResRMS-1024x3 Actor & ResRMS-1024 Critic
+#   - 4-channel Vector-C51 distributional critic + SIR-PER importance-sampled replay
+#   - Constant gamma=0.96, FastTempLR, FusedMirror, 3-step Triton gather, Late-Window Delta2a
+#   - Single-process 1-GPU zero-MPS dual-stream overlap + lossless FastLearner ops (ON by default)
+#
+# Motion data paths are supplied at runtime via `--motion-manifest` (or FLASHMIMIC_MOTION_MANIFEST)
+# and optional `--mmap-sidecar` (or FLASHMIMIC_GLOBAL_MMAP_SIDECAR).
+
+algo:
+  algo: flashsac
+  algo_log_name: flash_sac
+  load_run: null
+  resume: false
+  seed: 42
+  num_envs: 3072
+  batch_size: 12288
+  replay_buffer_n: 512
+  updates_per_step: 1
+  learning_starts: 98
+  policy_frequency: 1
+  policy_before_critic: false
+  max_iterations: 190000
+  save_interval: 190000
+  gamma: 0.96
+  tau: 0.02
+  actor_lr: 0.0003
+  critic_lr: 0.0003
+  actor_hidden_dim: 128
+  critic_hidden_dim: 1024
+  critic_expansion: 2
+  num_atoms: 201
+  obs_normalization: true
+  use_layer_norm: false
+  algo_params:
+    normalize_reward: true
+    normalized_g_max: 5.0
+    actor_num_blocks: 2
+    critic_num_blocks: 2
+    actor_bc_alpha: 0.0
+    actor_noise_zeta_mu: 2.0
+    actor_noise_zeta_max: 16
+    actor_config:
+      builder: flashmimic.algorithms.actors:build_resrms_actor
+      kwargs:
+        goal_dim: 730
+        hidden_dim: 1024
+        num_blocks: 3
+        alpha_init: 0.2
+        noise_zeta_mu: 2.0
+        noise_zeta_max: 16
+        goal_bottleneck: false
+        temporal_smoothness_weight: 0.015
+        hyperspherical_norm: true
+        hs_eps: 1.0e-06
+        hs_lerp_init: 0.2
+    actor_update_every: 1
+    actor_ema_half_lives:
+      - 8000
+    critic_min_v: -5.0
+    critic_max_v: 15.0
+    temp_initial_value: 0.01
+    temp_target_sigma: 0.25
+    temp_target_entropy: null
+    learning_rate_init: 0.0001
+    learning_rate_peak: 0.0003
+    learning_rate_end: 2.5e-05
+    learning_rate_warmup_steps: 2000
+    learning_rate_decay_steps: 190000
+    temperature_lr: 0.0006
+    temperature_lr_end: 5.0e-05
+    n_step: 3
+    n_step_replay_triton: true
+    amp_dtype: auto
+    use_compile: true
+    compile_full_objectives: true
+    compile_native_batch_norm: false
+    compile_in_graph_batch_norm: false
+    single_path_actor_next_obs: true
+    use_learner_cuda_graph: true
+    use_whole_cycle_cuda_graph: false
+    dp_whole_cycle_cuda_graph: false
+    compile_actor_inference: true
+    compile_actor_inference_cudagraph: true
+    compile_options:
+      triton.cudagraphs: false
+      max_autotune: true
+      fallback_random: true
+      emulate_precision_casts: true
+      max_autotune_gemm_backends: ATEN,TRITON
+    reward_denominator_fixed: 1.58
+    critic_target_reduction: mean
+    q_audit: true
+    gamma_ramp:
+      start_iteration: 95000
+      end_iteration: 190000
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 104500
+      end: 178600
+      final: -20.3384
+    c51_audit_iteration: 190000
+    vector_c51:
+      enabled: true
+      vector_reward_channels: true
+      num_channels: 4
+      causal_mask: false
+      foot_arm_start: 1.0
+      root_arm_start: 1.0
+      mask_start_step: 0
+      mask_end_step: 45000
+      entropy_channel_weights: [0.0, 1.0, 0.0, 0.0]
+      channel_v_bounds:
+        - [-5.0, 10.0]
+        - [-12.0, 12.0]
+        - [-8.0, 6.0]
+        - [-10.0, 6.0]
+      loss_reduction: mean
+    c51_per:
+      enabled: true
+      k_cand: 4
+      alpha: 0.6
+      beta_start: 0.4
+      beta_end: 1.0
+      beta_anneal_steps: 190000
+      eps: 1.0e-06
+      init_priority: 1.0
+      max_priority_clip: 10000.0
+      max_priority_decay: 0.999
+      dedup_candidates: true
+      is_log_weight_clip: 12.0
+      audit_interval: 10000
+    residual_action_acc_ramp:
+      start: 142500
+      end: 190000
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+    replay_batch_transform:
+      builder: flashmimic.algorithms.mirror:ReplayMirrorTransform
+      kwargs:
+        probability: 0.5
+        fused_cuda: true
+        future_frames: 10
+        seed: 147009
+        support_include_log_force: true
+        actor_terms:
+          - [flashmimic.tasks.tensor_observations.sonic_base_ang_vel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_joint_pos_rel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_joint_vel_rel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_last_action, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_projected_gravity, 10]
+          - [flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation, 10]
+          - [flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos, 1]
+          - [flashmimic.tasks.tensor_observations.supermimic_goal, 1]
+        critic_terms:
+          - [flashmimic.tasks.tensor_observations.supermimic_goal, 1]
+          - [flashmimic.tasks.tensor_observations.motion_anchor_pos_b, 1]
+          - [flashmimic.tasks.tensor_observations.motion_anchor_ori_b, 1]
+          - [flashmimic.tasks.tensor_observations.robot_body_pos_b, 1]
+          - [flashmimic.tasks.tensor_observations.robot_body_ori_b, 1]
+          - [flashmimic.tasks.tensor_observations.sonic_base_lin_vel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_base_ang_vel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_joint_pos_rel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_joint_vel_rel, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_last_action, 10]
+          - [flashmimic.tasks.tensor_observations.sonic_projected_gravity, 10]
+          - [flashmimic.tasks.tensor_terms.motion_anchor_displacement_error, 1]
+          - [flashmimic.tasks.critic_support.robot_body_support, 4]
+        joint_names:
+          - left_hip_pitch_joint
+          - right_hip_pitch_joint
+          - waist_yaw_joint
+          - left_hip_roll_joint
+          - right_hip_roll_joint
+          - waist_roll_joint
+          - left_hip_yaw_joint
+          - right_hip_yaw_joint
+          - waist_pitch_joint
+          - left_knee_joint
+          - right_knee_joint
+          - left_shoulder_pitch_joint
+          - right_shoulder_pitch_joint
+          - left_ankle_pitch_joint
+          - right_ankle_pitch_joint
+          - left_shoulder_roll_joint
+          - right_shoulder_roll_joint
+          - left_ankle_roll_joint
+          - right_ankle_roll_joint
+          - left_shoulder_yaw_joint
+          - right_shoulder_yaw_joint
+          - left_elbow_joint
+          - right_elbow_joint
+          - left_wrist_roll_joint
+          - right_wrist_roll_joint
+          - left_wrist_pitch_joint
+          - right_wrist_pitch_joint
+          - left_wrist_yaw_joint
+          - right_wrist_yaw_joint
+        body_names:
+          - pelvis
+          - left_hip_roll_link
+          - left_knee_link
+          - left_ankle_roll_link
+          - right_hip_roll_link
+          - right_knee_link
+          - right_ankle_roll_link
+          - torso_link
+          - left_shoulder_roll_link
+          - left_elbow_link
+          - left_wrist_yaw_link
+          - right_shoulder_roll_link
+          - right_elbow_link
+          - right_wrist_yaw_link
+        support_body_names:
+          - pelvis
+          - left_hip_roll_link
+          - left_hip_yaw_link
+          - left_knee_link
+          - left_ankle_roll_link
+          - right_hip_roll_link
+          - right_hip_yaw_link
+          - right_knee_link
+          - right_ankle_roll_link
+          - torso_link
+          - left_shoulder_yaw_link
+          - left_elbow_link
+          - left_wrist_pitch_link
+          - left_wrist_yaw_link
+          - right_shoulder_yaw_link
+          - right_elbow_link
+          - right_wrist_pitch_link
+          - right_wrist_yaw_link
+
+training:
+  task_name: FlashMimicG1Tracking
+  dp_collector_cpu_ids: null
+  logger: tensorboard
+  log_interval: 20
+  wandb_project: flashmimic
+  wandb_entity: null
+  wandb_group: null
+  wandb_job_type: null
+  wandb_name: null
+  wandb_tags: []
+  wandb_notes: null
+  wandb_mode: null
+  sim_backend: mjwarp
+  collector_tensor_device: auto
+  cuda_process_sharing: null
+  dp_gradient_wire_dtype: float32
+  nan_guard:
+    enabled: true
+    buffer_size: 100
+    max_envs_to_dump: 5
+    output_dir: null
+    defer_validation: true
+    check_interval: 32
+    capture_interval: 32
+  use_amp: true
+  play_only: false
+  no_play: true
+  sim2sim_strict: true
+  play_render_mode: auto
+  export_onnx: false
+  play_env_num: 16
+  play_steps: 800
+  cam_distance: 6.0
+  cam_elevation: -20.0
+  cam_azimuth: 90.0
+  log_root: null
+  log_dir: null
+  env_steps_per_sync: 1
+  inference_slot_capacity: 1
+  collector_metrics_interval: 1
+  replay_ingress_depth: 2
+  replay_ingress_slot_rows: null
+  trace_enabled: false
+  trace_output_dir: null
+  trace_thread_time: false
+  trace_cuda_events: true
+  nvtx_profile_ranges: false
+  replay_prefetch_mode: one_tick
+  async_checkpoint: true
+  replay_storage_dtype: float16
+  single_process_1g:
+    enabled: true
+    inference_cudagraph: true
+    pacing_mode: event_lag1
+    prefetch_stream: false
+    infer_amp: true
+    overlap_streams: true
+  lifecycle:
+    checkpoint_iterations: [182000, 184000, 186000, 188000, 190000]
+  torch_threads:
+    enabled: true
+    learner_num_threads: 2
+    collector_num_threads: 2
+    learner_num_interop_threads: 1
+    collector_num_interop_threads: 1
+    compile_threads: 2
+    set_env_vars: true
+
+runtime:
+  obs_graph: true
+  step_graph: true
+  skip_unused_tokenizer: true
+  loop_trim: true
+  skip_fixed_reward_stats: true
+  fast_param_ops: true
+  single_process_1g: true
+  single_process_1g_overlap: true
+  single_process_1g_infer_amp: true
+  fuse_replay_mirror: true
+  mjwarp_overflow_audit: true
+  fast_learner: true
+
+env:
+  sim_dt: 0.005
+  ctrl_dt: 0.02
+  max_episode_seconds: 10.0
+  policy_observation_group: actor
+  critic_observation_group: critic
+  mjwarp_nconmax: 64
+  mjwarp_njmax: 384
+  seed: 42
+  scene:
+    model_file: flashmimic://scene_flashmimic.xml
+    default_keyframe_name: stand
+    entities:
+      robot:
+        root_body_name: pelvis
+        joint_names:
+          - left_hip_pitch_joint
+          - left_hip_roll_joint
+          - left_hip_yaw_joint
+          - left_knee_joint
+          - left_ankle_pitch_joint
+          - left_ankle_roll_joint
+          - right_hip_pitch_joint
+          - right_hip_roll_joint
+          - right_hip_yaw_joint
+          - right_knee_joint
+          - right_ankle_pitch_joint
+          - right_ankle_roll_joint
+          - waist_yaw_joint
+          - waist_roll_joint
+          - waist_pitch_joint
+          - left_shoulder_pitch_joint
+          - left_shoulder_roll_joint
+          - left_shoulder_yaw_joint
+          - left_elbow_joint
+          - left_wrist_roll_joint
+          - left_wrist_pitch_joint
+          - left_wrist_yaw_joint
+          - right_shoulder_pitch_joint
+          - right_shoulder_roll_joint
+          - right_shoulder_yaw_joint
+          - right_elbow_joint
+          - right_wrist_roll_joint
+          - right_wrist_pitch_joint
+          - right_wrist_yaw_joint
+        actuator_names:
+          - left_hip_pitch_joint
+          - left_hip_roll_joint
+          - left_hip_yaw_joint
+          - left_knee_joint
+          - left_ankle_pitch_joint
+          - left_ankle_roll_joint
+          - right_hip_pitch_joint
+          - right_hip_roll_joint
+          - right_hip_yaw_joint
+          - right_knee_joint
+          - right_ankle_pitch_joint
+          - right_ankle_roll_joint
+          - waist_yaw_joint
+          - waist_roll_joint
+          - waist_pitch_joint
+          - left_shoulder_pitch_joint
+          - left_shoulder_roll_joint
+          - left_shoulder_yaw_joint
+          - left_elbow_joint
+          - left_wrist_roll_joint
+          - left_wrist_pitch_joint
+          - left_wrist_yaw_joint
+          - right_shoulder_pitch_joint
+          - right_shoulder_roll_joint
+          - right_shoulder_yaw_joint
+          - right_elbow_joint
+          - right_wrist_roll_joint
+          - right_wrist_pitch_joint
+          - right_wrist_yaw_joint
+        body_names:
+          - pelvis
+          - left_hip_roll_link
+          - left_knee_link
+          - left_ankle_roll_link
+          - right_hip_roll_link
+          - right_knee_link
+          - right_ankle_roll_link
+          - torso_link
+          - left_shoulder_roll_link
+          - left_elbow_link
+          - left_wrist_yaw_link
+          - right_shoulder_roll_link
+          - right_elbow_link
+          - right_wrist_yaw_link
+        geom_names:
+          - pelvis_collision
+          - left_hip_collision
+          - left_thigh_collision
+          - left_shin_collision
+          - left_linkage_brace_collision
+          - left_foot_contact_0_geom
+          - left_foot_contact_1_geom
+          - left_foot_contact_2_geom
+          - left_foot_contact_3_geom
+          - left_foot1_collision
+          - left_foot2_collision
+          - left_foot3_collision
+          - left_foot4_collision
+          - left_foot5_collision
+          - left_foot6_collision
+          - left_foot7_collision
+          - right_hip_collision
+          - right_thigh_collision
+          - right_shin_collision
+          - right_linkage_brace_collision
+          - right_foot_contact_0_geom
+          - right_foot_contact_1_geom
+          - right_foot_contact_2_geom
+          - right_foot_contact_3_geom
+          - right_foot1_collision
+          - right_foot2_collision
+          - right_foot3_collision
+          - right_foot4_collision
+          - right_foot5_collision
+          - right_foot6_collision
+          - right_foot7_collision
+          - torso_collision
+          - head_collision
+          - left_shoulder_yaw_collision
+          - left_elbow_yaw_collision
+          - left_wrist_collision
+          - left_hand_collision
+          - right_shoulder_yaw_collision
+          - right_elbow_yaw_collision
+          - right_wrist_collision
+          - right_hand_collision
+  terminations:
+    time_out:
+      func: unilab.tasks.motion_tracking.common.manager_terms.motion_clip_end
+      time_out: true
+      params:
+        command_name: motion
+    supermimic_root_z:
+      func: flashmimic.evaluation.protocols.supermimic_root_z
+      params:
+        command_name: motion
+    supermimic_gravity_z:
+      func: flashmimic.evaluation.protocols.supermimic_gravity_z
+      params:
+        command_name: motion
+  observations:
+    actor:
+      enable_corruption: true
+      terms:
+        base_ang_vel:
+          func: flashmimic.tasks.tensor_observations.sonic_base_ang_vel
+          params: {command_name: motion}
+          history_length: 10
+          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.2, n_max: 0.2}
+        joint_pos:
+          func: flashmimic.tasks.tensor_observations.sonic_joint_pos_rel
+          params: {command_name: motion}
+          history_length: 10
+          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.01, n_max: 0.01}
+        joint_vel:
+          func: flashmimic.tasks.tensor_observations.sonic_joint_vel_rel
+          params: {command_name: motion}
+          history_length: 10
+          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.5, n_max: 0.5}
+        actions:
+          func: flashmimic.tasks.tensor_observations.sonic_last_action
+          history_length: 10
+        gravity_dir:
+          func: flashmimic.tasks.tensor_observations.sonic_projected_gravity
+          params: {command_name: motion}
+          history_length: 10
+          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
+        root_rotation:
+          func: flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation
+          params: {command_name: motion}
+          history_length: 10
+          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
+        reference_joint_pos:
+          func: flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos
+          params: {command_name: motion}
+        goal:
+          func: flashmimic.tasks.tensor_observations.supermimic_goal
+          params: {command_name: motion}
+    critic:
+      terms:
+        goal:
+          func: flashmimic.tasks.tensor_observations.supermimic_goal
+          params: {command_name: motion}
+        motion_anchor_pos_b:
+          func: flashmimic.tasks.tensor_observations.motion_anchor_pos_b
+          params: {command_name: motion}
+        motion_anchor_ori_b:
+          func: flashmimic.tasks.tensor_observations.motion_anchor_ori_b
+          params: {command_name: motion}
+        body_pos:
+          func: flashmimic.tasks.tensor_observations.robot_body_pos_b
+          params: {command_name: motion}
+        body_ori:
+          func: flashmimic.tasks.tensor_observations.robot_body_ori_b
+          params: {command_name: motion}
+        base_lin_vel:
+          func: flashmimic.tasks.tensor_observations.sonic_base_lin_vel
+          params: {command_name: motion}
+          history_length: 10
+        base_ang_vel:
+          func: flashmimic.tasks.tensor_observations.sonic_base_ang_vel
+          params: {command_name: motion}
+          history_length: 10
+        joint_pos:
+          func: flashmimic.tasks.tensor_observations.sonic_joint_pos_rel
+          params: {command_name: motion}
+          history_length: 10
+        joint_vel:
+          func: flashmimic.tasks.tensor_observations.sonic_joint_vel_rel
+          params: {command_name: motion}
+          history_length: 10
+        actions:
+          func: flashmimic.tasks.tensor_observations.sonic_last_action
+          history_length: 10
+        gravity_dir:
+          func: flashmimic.tasks.tensor_observations.sonic_projected_gravity
+          params: {command_name: motion}
+          history_length: 10
+        displacement_error:
+          func: flashmimic.tasks.tensor_terms.motion_anchor_displacement_error
+          params: {term_name: motion_anchor_displacement_xy, std: 0.1}
+        body_support:
+          func: flashmimic.tasks.critic_support.robot_body_support
+          history_length: 4
+          params:
+            body_names:
+              - pelvis
+              - left_hip_roll_link
+              - left_hip_yaw_link
+              - left_knee_link
+              - left_ankle_roll_link
+              - right_hip_roll_link
+              - right_hip_yaw_link
+              - right_knee_link
+              - right_ankle_roll_link
+              - torso_link
+              - left_shoulder_yaw_link
+              - left_elbow_link
+              - left_wrist_pitch_link
+              - left_wrist_yaw_link
+              - right_shoulder_yaw_link
+              - right_elbow_link
+              - right_wrist_pitch_link
+              - right_wrist_yaw_link
+            command_name: motion
+            threshold: 1.0
+            force_history: 4
+            ground_geom_names: [floor]
+            include_log_force: true
+            sensor_cfg: {name: contact_forces}
+    tokenizer:
+      terms:
+        tokenizer:
+          func: flashmimic.tasks.tensor_observations.sonic_tokenizer_observation
+          params: {command_name: motion}
+  actions:
+    joint_pos:
+      _target_: flashmimic.tasks.tensor_actions.FlashMimicJointPositionActionCfg
+      entity_name: robot
+      actuator_names:
+        - left_hip_pitch_joint
+        - left_hip_roll_joint
+        - left_hip_yaw_joint
+        - left_knee_joint
+        - left_ankle_pitch_joint
+        - left_ankle_roll_joint
+        - right_hip_pitch_joint
+        - right_hip_roll_joint
+        - right_hip_yaw_joint
+        - right_knee_joint
+        - right_ankle_pitch_joint
+        - right_ankle_roll_joint
+        - waist_yaw_joint
+        - waist_roll_joint
+        - waist_pitch_joint
+        - left_shoulder_pitch_joint
+        - left_shoulder_roll_joint
+        - left_shoulder_yaw_joint
+        - left_elbow_joint
+        - left_wrist_roll_joint
+        - left_wrist_pitch_joint
+        - left_wrist_yaw_joint
+        - right_shoulder_pitch_joint
+        - right_shoulder_roll_joint
+        - right_shoulder_yaw_joint
+        - right_elbow_joint
+        - right_wrist_roll_joint
+        - right_wrist_pitch_joint
+        - right_wrist_yaw_joint
+      scale:
+        left_hip_pitch_joint: 0.3506614565849304
+        left_hip_roll_joint: 0.3506614565849304
+        left_hip_yaw_joint: 0.5475464463233948
+        left_knee_joint: 0.3506614565849304
+        left_ankle_pitch_joint: 0.4385773241519928
+        left_ankle_roll_joint: 0.4385773241519928
+        right_hip_pitch_joint: 0.3506614565849304
+        right_hip_roll_joint: 0.3506614565849304
+        right_hip_yaw_joint: 0.5475464463233948
+        right_knee_joint: 0.3506614565849304
+        right_ankle_pitch_joint: 0.4385773241519928
+        right_ankle_roll_joint: 0.4385773241519928
+        waist_yaw_joint: 0.5475464463233948
+        waist_roll_joint: 0.4385773241519928
+        waist_pitch_joint: 0.4385773241519928
+        left_shoulder_pitch_joint: 0.4385773241519928
+        left_shoulder_roll_joint: 0.4385773241519928
+        left_shoulder_yaw_joint: 0.4385773241519928
+        left_elbow_joint: 0.4385773241519928
+        left_wrist_roll_joint: 0.4385773241519928
+        left_wrist_pitch_joint: 0.07450087368488312
+        left_wrist_yaw_joint: 0.07450087368488312
+        right_shoulder_pitch_joint: 0.4385773241519928
+        right_shoulder_roll_joint: 0.4385773241519928
+        right_shoulder_yaw_joint: 0.4385773241519928
+        right_elbow_joint: 0.4385773241519928
+        right_wrist_roll_joint: 0.4385773241519928
+        right_wrist_pitch_joint: 0.07450087368488312
+        right_wrist_yaw_joint: 0.07450087368488312
+      use_default_offset: true
+      command_name: motion
+      action_clip_value: 20.0
+      simulate_action_latency: false
+      normalized_action_mode: reference_residual
+      normalized_action_gain: 2.25
+      normalized_action_gain_max: 4.5
+      reference_velocity_feedforward: 0.0637
+  commands:
+    motion:
+      _target_: flashmimic.tasks.tensor_command.FlashMimicMotionCommandCfg
+      entity_name: robot
+      resampling_time_range: [1000000000.0, 1000000000.0]
+      params:
+        _target_: flashmimic.tasks.tensor_command.FlashMimicMotionParamsCfg
+        motion_file: null
+        anchor_body_name: pelvis
+        body_names:
+          - pelvis
+          - left_hip_roll_link
+          - left_knee_link
+          - left_ankle_roll_link
+          - right_hip_roll_link
+          - right_knee_link
+          - right_ankle_roll_link
+          - torso_link
+          - left_shoulder_roll_link
+          - left_elbow_link
+          - left_wrist_yaw_link
+          - right_shoulder_roll_link
+          - right_elbow_link
+          - right_wrist_yaw_link
+        sampling_mode: mixed
+        sampling_start_ratio: 0.0
+        truncate_on_clip_end: true
+        num_future_frames: 10
+        dt_future_ref_frames: 0.1
+        smpl_num_future_frames: 10
+        smpl_dt_future_ref_frames: 0.02
+        encoder_sample_probs: [1.0, 1.0, 1.0]
+        teleop_sample_prob_when_smpl: 0.5
+        tokenizer_enable_corruption: true
+        use_numba_observation_assembly: false
+        use_lazy_motion_loader: true
+        motion_cache_size: auto
+        motion_cache_max_size: 128
+        motion_cache_max_bytes: 536870912
+        motion_rank: 0
+        motion_world_size: 1
+        motion_shard_clips: true
+        load_smpl_tables: false
+        motion_table_storage: cuda
+        pose_range:
+          x: [-0.05, 0.05]
+          y: [-0.05, 0.05]
+          z: [-0.01, 0.01]
+          roll: [-0.1, 0.1]
+          pitch: [-0.1, 0.1]
+          yaw: [-0.2, 0.2]
+        velocity_range:
+          x: [-0.5, 0.5]
+          y: [-0.5, 0.5]
+          z: [-0.2, 0.2]
+          roll: [-0.52, 0.52]
+          pitch: [-0.52, 0.52]
+          yaw: [-0.78, 0.78]
+        joint_position_range: [-0.1, 0.1]
+        joint_default_position_range: [0.0, 0.0]
+        tensor_table_max_bytes: 85899345920
+        tensor_upload_chunk_frames: 65536
+        global_mmap_sidecar: null
+        global_mmap_trusted_receipt: null
+        official_failure_sampling: true
+        official_physics_randomization: false
+        coverage_balanced_sampling: 0.5
+  events:
+    official_push:
+      _target_: unilab.managers.EventTermCfg
+      func: flashmimic.tasks.domain_randomization.OfficialVelocityPush
+      mode: step
+      params:
+        sync_free: false
+        fixed_shape_cuda_graph: true
+    official_partial_physics:
+      _target_: unilab.managers.EventTermCfg
+      func: flashmimic.tasks.domain_randomization.OfficialPartialPhysics
+      mode: startup
+      params: {}
+    parity_friction:
+      _target_: unilab.managers.EventTermCfg
+      func: flashmimic.tasks.domain_randomization.ParitySlidingFriction
+      mode: startup
+      params:
+        sliding_range: [0.3, 1.6]
+        num_buckets: 64
+
+reward:
+  motion_global_root_pos:
+    func: unilab.tasks.motion_tracking.common.manager_terms.motion_global_anchor_position_error_exp
+    weight: 1.0
+    params: {command_name: motion, std: 0.3}
+  motion_global_root_ori:
+    func: unilab.tasks.motion_tracking.common.manager_terms.motion_global_anchor_orientation_error_exp
+    weight: 1.0
+    params: {command_name: motion, std: 0.4}
+  motion_body_pos:
+    func: unilab.tasks.motion_tracking.common.manager_terms.MotionRelativeBodyPositionErrorExp
+    weight: 1.0
+    params: {command_name: motion, std: 0.3}
+  motion_body_ori:
+    func: unilab.tasks.motion_tracking.common.manager_terms.MotionRelativeBodyOrientationErrorExp
+    weight: 1.0
+    params: {command_name: motion, std: 0.4}
+  motion_body_lin_vel:
+    func: unilab.tasks.motion_tracking.common.manager_terms.MotionGlobalBodyLinearVelocityErrorExp
+    weight: 1.0
+    params: {command_name: motion, std: 1.0}
+  motion_body_ang_vel:
+    func: unilab.tasks.motion_tracking.common.manager_terms.MotionGlobalBodyAngularVelocityErrorExp
+    weight: 1.0
+    params: {command_name: motion, std: 3.14}
+  tracking_vr_5point:
+    func: flashmimic.tasks.tensor_terms.tracking_wholebody_7point_multiscale_local
+    weight: 2.0
+    params:
+      command_name: motion
+      std: 0.1
+      std_wide: 0.3
+      wide_fraction: 0.3
+      distal_std: 0.075
+  anti_shake:
+    func: flashmimic.tasks.tensor_terms.anti_shake_ang_vel
+    weight: 0.0
+    params:
+      command_name: motion
+      body_names: [left_wrist_yaw_link, right_wrist_yaw_link]
+      threshold: 1.5
+  feet_acc:
+    func: flashmimic.tasks.tensor_terms.sonic_swing_gated_feet_acc_l2
+    weight: -2.5e-06
+    params:
+      asset_cfg:
+        _target_: unilab.managers.SceneEntityCfg
+        name: robot
+        joint_names:
+          - left_ankle_pitch_joint
+          - left_ankle_roll_joint
+          - right_ankle_pitch_joint
+          - right_ankle_roll_joint
+      command_name: motion
+      vel_std: 0.8
+  action_rate_l2:
+    func: flashmimic.tasks.tensor_terms.sonic_residual_action_rate_l2
+    weight: -0.02
+    params: {action_clip_value: 20.0}
+  undesired_contacts:
+    func: flashmimic.tasks.tensor_terms.sonic_undesired_contacts
+    weight: 0.0
+    params:
+      threshold: 1.0
+      history_length: 3
+      body_names:
+        - pelvis
+        - left_hip_pitch_link
+        - left_hip_roll_link
+        - left_hip_yaw_link
+        - left_knee_link
+        - left_ankle_pitch_link
+        - right_hip_pitch_link
+        - right_hip_roll_link
+        - right_hip_yaw_link
+        - right_knee_link
+        - right_ankle_pitch_link
+        - waist_yaw_link
+        - waist_roll_link
+        - torso_link
+        - left_shoulder_pitch_link
+        - left_shoulder_roll_link
+        - left_shoulder_yaw_link
+        - left_wrist_roll_link
+        - left_wrist_pitch_link
+        - right_shoulder_pitch_link
+        - right_shoulder_roll_link
+        - right_shoulder_yaw_link
+        - right_wrist_roll_link
+        - right_wrist_pitch_link
+  joint_limit:
+    func: flashmimic.tasks.tensor_terms.sonic_joint_pos_limits
+    weight: -10.0
+    params:
+      soft_limit_factor: 0.9
+      asset_cfg:
+        _target_: unilab.managers.SceneEntityCfg
+        name: robot
+        joint_names: ".*"
+      reference_aware: true
+      command_name: motion
+      reference_margin: 0.03
+      hard_limit_margin: 0.02
+  motion_anchor_lin_vel_xy:
+    func: flashmimic.tasks.tensor_terms.motion_anchor_lin_vel_xy
+    weight: 1.0
+    params: {command_name: motion, std: 0.25}
+  motion_anchor_displacement_xy:
+    func: flashmimic.tasks.tensor_terms.motion_anchor_displacement_xy
+    weight: 1.0
+    params: {command_name: motion, std: 0.2, window: 25}
+  upright_swing_foot_clearance_penalty:
+    func: flashmimic.tasks.tensor_terms.upright_swing_foot_clearance_penalty
+    weight: -2.5
+    params:
+      command_name: motion
+      body_names: [left_ankle_roll_link, right_ankle_roll_link]
+      upright_anchor_z: 0.55
+      upright_temp: 0.04
+      swing_z_min: 0.12
+      swing_z_span: 0.08
+      clearance_margin: 0.02
+      smooth_l1_beta: 0.1
+      contact_z_threshold: 0.15
+      contact_force_scale: 25.0
+      contact_weight: 1.0
+      force_history: 4
+      z_weight: 0.5
+      ext3d_weight: 0.5
+      ext3d_margin: 0.03
+  limb_segment_direction_cosine:
+    func: flashmimic.tasks.tensor_terms.limb_segment_direction_cosine
+    weight: 1.0
+    params: {command_name: motion}
+  residual_action_acc_l2:
+    func: flashmimic.tasks.tensor_terms.sonic_residual_action_acc_l2
+    weight: -0.025
+    params: {action_clip_value: 20.0}

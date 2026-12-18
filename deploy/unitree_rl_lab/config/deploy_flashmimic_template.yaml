@@ -1,0 +1,113 @@
+# Drop-in deploy.yaml template for unitree_rl_lab/deploy/robots/g1_29dof/config/policy/flashmimic/<run>/params/deploy.yaml
+# Generated automatically by deploy/export_onnx.py.
+# Exact SONIC model-12 29-DoF G1 contract (FlashMimic W120/W180 compatible).
+
+joint_ids_map: [0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10, 16, 23, 5, 11, 17, 24, 18, 25, 19, 26, 20, 27, 21, 28]
+step_dt: 0.02
+
+# SDK motor order 0..28 (SONIC model-12; note hip_pitch [0, 6] uses kp=99.098, kd=6.309)
+stiffness: [
+  99.098, 99.098, 40.179, 99.098, 28.501, 28.501,
+  99.098, 99.098, 40.179, 99.098, 28.501, 28.501,
+  40.179, 28.501, 28.501,
+  14.251, 14.251, 14.251, 14.251, 14.251, 16.778, 16.778,
+  14.251, 14.251, 14.251, 14.251, 14.251, 16.778, 16.778
+]
+damping: [
+  6.309, 6.309, 2.558, 6.309, 1.814, 1.814,
+  6.309, 6.309, 2.558, 6.309, 1.814, 1.814,
+  2.558, 1.814, 1.814,
+  0.907, 0.907, 0.907, 0.907, 0.907, 1.068, 1.068,
+  0.907, 0.907, 0.907, 0.907, 0.907, 1.068, 1.068
+]
+
+# Policy BFS interleaved order (stand keyframe from locomotion_task.xml)
+default_joint_pos: [
+  -0.312, -0.312, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.669, 0.669, 0.2, 0.2,
+  -0.363, -0.363, 0.2, -0.2, 0.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+]
+
+commands: {}
+
+actions:
+  JointPositionAction:
+    clip: null
+    joint_names: [".*"]
+    scale: [
+      0.3506614565849304, 0.3506614565849304, 0.5475464463233948,
+      0.3506614565849304, 0.3506614565849304, 0.4385773241519928,
+      0.5475464463233948, 0.5475464463233948, 0.4385773241519928,
+      0.3506614565849304, 0.3506614565849304, 0.4385773241519928,
+      0.4385773241519928, 0.4385773241519928, 0.4385773241519928,
+      0.4385773241519928, 0.4385773241519928, 0.4385773241519928,
+      0.4385773241519928, 0.4385773241519928, 0.4385773241519928,
+      0.4385773241519928, 0.4385773241519928, 0.4385773241519928,
+      0.4385773241519928, 0.07450087368488312, 0.07450087368488312,
+      0.07450087368488312, 0.07450087368488312
+    ]
+    offset: [
+      -0.312, -0.312, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.669, 0.669, 0.2, 0.2,
+      -0.363, -0.363, 0.2, -0.2, 0.0, 0.0, 0.0, 0.0, 0.6, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    ]
+    joint_ids: null
+
+observations:
+  use_gym_history: false
+  base_ang_vel:
+    params: {}
+    clip: null
+    scale: [1.0, 1.0, 1.0]
+    history_length: 10
+  joint_pos_rel:
+    params: {}
+    clip: null
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 10
+  joint_vel_rel:
+    params: {}
+    clip: null
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 10
+  flashmimic_last_physical_action:
+    params: {action_clip_value: 20.0}
+    clip: null
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 10
+  projected_gravity:
+    params: {}
+    clip: null
+    scale: [1.0, 1.0, 1.0]
+    history_length: 10
+  flashmimic_root_relative_rotation:
+    params: {anchor_body: pelvis, yaw_align_at_reset: true}
+    clip: null
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 10
+  flashmimic_reference_joint_pos:
+    params: {}
+    clip: null
+    scale: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    history_length: 1
+  flashmimic_supermimic_goal:
+    params: {num_future_frames: 10, dt_future_frames: 0.02}
+    clip: null
+    scale: null
+    history_length: 1
+
+flashmimic_decoder:
+  normalized_action_mode: reference_residual
+  normalized_action_gain: 2.25
+  normalized_action_gain_max: 4.5
+  normalized_action_atanh_bound: null
+  normalized_action_gain_max_gate: null
+  reference_velocity_feedforward: 0.0637
+  action_clip_value: 20.0
+  sim_dt: 0.005
+  sim_substeps: 4
+  safety:
+    enable_joint_limit_clamp: true
+    joint_limit_margin_rad: 0.02
+    enable_torque_guard: true
+    torque_guard_ratio: 0.90
+    use_hw_88nm_hip_pitch_limit: true   # Set false only if lab G1 has 139 Nm hip-pitch motors
+    bad_orientation_limit_rad: 1.0
