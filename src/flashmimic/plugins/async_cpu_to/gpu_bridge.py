@@ -255,7 +255,9 @@ class AsyncCpuToGpuBridge:
         self._batch_active_count = 0
         self._batch_wins: list[WinningTrajectory] = []
         self._batch_clip_rem: list[int] = []
-        self._pending_wins: deque[WinningTrajectory] = deque(maxlen=max(32, cfg.result_queue_capacity))
+        self._pending_wins: deque[WinningTrajectory] = deque(
+            maxlen=max(16, self.num_lanes * 2)
+        )
         self._ring_order_cache: dict[tuple[int, int], torch.Tensor] = {}
 
         # 4. Monitored pre-failure snapshot history ring (first M non-replay envs)
@@ -596,7 +598,9 @@ class AsyncCpuToGpuBridge:
     ) -> None:
         """Fast pre-infer check: launches a new replay batch ONLY when lanes are idle (0 ops 19/20 steps)."""
         if self.num_lanes > 0 and self._batch_state == "idle":
-            wins = self.pool.poll_winning_sequences(max_items=self.num_lanes * 2)
+            wins = self.pool.poll_winning_sequences(
+                max_items=max(self.num_lanes * 2, self.cfg.result_queue_capacity)
+            )
             for w in wins:
                 if int(w.action_seq.shape[0]) >= 2:
                     self._pending_wins.append(w)
@@ -604,12 +608,16 @@ class AsyncCpuToGpuBridge:
             if self._pending_wins:
                 batch_wins: list[WinningTrajectory] = []
                 while self._pending_wins and len(batch_wins) < self.num_lanes:
-                    batch_wins.append(self._pending_wins.popleft())
+                    # Prefer freshest rescues so paired GPU baseline matches worker policy version
+                    batch_wins.append(self._pending_wins.pop())
                 if batch_wins:
                     self._launch_replay_batch(batch_wins, obs_t, prev_dones_t)
 
-        # Low-frequency async policy weight sync (once every ~1,000 iters)
-        if iteration > 0 and iteration % self.cfg.weight_sync_interval == 0:
+        # Low-frequency async policy weight sync (plus one early warm-up sync at iter 250)
+        if iteration > 0 and (
+            iteration % self.cfg.weight_sync_interval == 0
+            or (iteration == 250 and self.cfg.weight_sync_interval > 250)
+        ):
             self.pool.try_update_policy_weights(extract_cpu_policy_weights(self.learner))
             self.weight_syncs += 1
 

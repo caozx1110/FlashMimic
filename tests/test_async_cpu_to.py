@@ -901,8 +901,8 @@ def test_async_cpu_to_w30_ablation_preset_and_wall_clock_ckpt_config() -> None:
     assert parsed.enabled is True
     assert parsed.num_workers == 16
     assert parsed.monitored_envs == 128
-    assert parsed.replay_env_slots == 8
-    assert parsed.weight_sync_interval == 2000
+    assert parsed.replay_env_slots == 16
+    assert parsed.weight_sync_interval == 1000
     assert parsed.solver.horizon_steps == 20
     assert parsed.solver.num_knots == 5
     assert math.isclose(parsed.max_prior_ratio, 0.05)

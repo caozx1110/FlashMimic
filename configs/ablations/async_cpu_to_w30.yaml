@@ -42,19 +42,19 @@ async_cpu_to:
   num_workers: 16
   worker_cpu_ids: null
   reserve_main_cpus: 4
-  task_queue_capacity: 64
-  result_queue_capacity: 128
-  weight_sync_interval: 2000
+  task_queue_capacity: 32
+  result_queue_capacity: 32
+  weight_sync_interval: 1000
   monitored_envs: 128
   pre_failure_lead_steps: 12
   snapshot_poll_interval: 4
   max_submit_per_poll: 8
-  replay_env_slots: 8
+  replay_env_slots: 16
   paired_gpu_baseline: true
-  min_verified_steps: 10
+  min_verified_steps: 6
   gpu_min_return_gain: 0.0
   prior_capacity: 65536
-  min_prior_size: 512
+  min_prior_size: 256
   prior_ratio: 0.05
   prior_ratio_end: 0.02
   prior_ratio_anneal_start: 35000

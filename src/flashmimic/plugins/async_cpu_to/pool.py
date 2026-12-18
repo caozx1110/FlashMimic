@@ -234,8 +234,17 @@ def _worker_main(
             try:
                 result_queue.put_nowait(win)
             except queue.Full:
+                # Freshness-first: evict one oldest stale rescue and keep the latest solve.
+                try:
+                    result_queue.get_nowait()
+                except queue.Empty:
+                    pass
                 with counters["dropped_results"].get_lock():
                     counters["dropped_results"].value += 1
+                try:
+                    result_queue.put_nowait(win)
+                except queue.Full:
+                    pass
 
 
 class AsyncCpuToPool:
@@ -353,7 +362,18 @@ class AsyncCpuToPool:
                 accepted += 1
                 self._submitted_tasks += 1
             except queue.Full:
+                # Freshness-first: evict one oldest queued snapshot when saturated.
+                try:
+                    self._task_queue.get_nowait()
+                except queue.Empty:
+                    pass
                 self._dropped_tasks += 1
+                try:
+                    self._task_queue.put_nowait(snap)
+                    accepted += 1
+                    self._submitted_tasks += 1
+                except queue.Full:
+                    pass
         return accepted
 
     def try_update_policy_weights(self, state_dict_or_onnx_bytes: Any) -> int:
