@@ -120,7 +120,9 @@ class AsyncCpuToConfig:
     min_verified_steps: int = 12
     gpu_min_return_gain: float = 0.0
     # Static GPU PriorRing & RLPD mixed sampling
+    warmup_steps: int = 0
     prior_capacity: int = 65536
+    max_transition_age_steps: int = 0
     min_prior_size: int = 512
     prior_ratio: float = 0.05
     prior_ratio_end: float | None = None
@@ -173,9 +175,17 @@ class AsyncCpuToConfig:
             raise ValueError(
                 f"async_cpu_to.min_verified_steps must be >= 1, got {self.min_verified_steps}"
             )
+        if self.warmup_steps < 0:
+            raise ValueError(
+                f"async_cpu_to.warmup_steps must be >= 0, got {self.warmup_steps}"
+            )
         if self.prior_capacity < 64:
             raise ValueError(
                 f"async_cpu_to.prior_capacity must be >= 64, got {self.prior_capacity}"
+            )
+        if self.max_transition_age_steps < 0:
+            raise ValueError(
+                f"async_cpu_to.max_transition_age_steps must be >= 0, got {self.max_transition_age_steps}"
             )
         if self.min_prior_size < 1 or self.min_prior_size > self.prior_capacity:
             raise ValueError(
@@ -205,8 +215,19 @@ class AsyncCpuToConfig:
             return float(self.prior_ratio)
         return float(max(self.prior_ratio, self.prior_ratio_end))
 
+    def is_mixing_finished(self, iteration: int) -> bool:
+        """Return True once RLPD prior mixing has permanently annealed to 0.0."""
+        return bool(
+            self.prior_ratio_end is not None
+            and float(self.prior_ratio_end) <= 0.0
+            and int(self.prior_ratio_anneal_steps) > 0
+            and int(iteration) >= int(self.prior_ratio_anneal_start) + int(self.prior_ratio_anneal_steps)
+        )
+
     def prior_ratio_for_iteration(self, iteration: int) -> float:
         """Return optionally annealed RLPD prior mixing ratio in [0, 1)."""
+        if int(iteration) < int(self.warmup_steps):
+            return 0.0
         if self.prior_ratio_end is None or self.prior_ratio_anneal_steps <= 0:
             return float(self.prior_ratio)
         rel = float(int(iteration) - int(self.prior_ratio_anneal_start))
@@ -230,7 +251,9 @@ class AsyncCpuToConfig:
             "paired_gpu_baseline": bool(self.paired_gpu_baseline),
             "min_verified_steps": int(self.min_verified_steps),
             "gpu_min_return_gain": float(self.gpu_min_return_gain),
+            "warmup_steps": int(self.warmup_steps),
             "prior_capacity": int(self.prior_capacity),
+            "max_transition_age_steps": int(self.max_transition_age_steps),
             "min_prior_size": int(self.min_prior_size),
             "prior_ratio": float(self.prior_ratio),
             "prior_ratio_end": None if self.prior_ratio_end is None else float(self.prior_ratio_end),
@@ -329,7 +352,9 @@ def parse_async_cpu_to_config(cfg: Any) -> AsyncCpuToConfig:
         paired_gpu_baseline=bool(data.get("paired_gpu_baseline", True)),
         min_verified_steps=int(data.get("min_verified_steps", 12)),
         gpu_min_return_gain=float(data.get("gpu_min_return_gain", 0.0)),
+        warmup_steps=int(data.get("warmup_steps", 0)),
         prior_capacity=int(data.get("prior_capacity", 65536)),
+        max_transition_age_steps=int(data.get("max_transition_age_steps", 0)),
         min_prior_size=int(data.get("min_prior_size", 512)),
         prior_ratio=float(data.get("prior_ratio", 0.05)),
         prior_ratio_end=None if prior_ratio_end_raw is None else float(prior_ratio_end_raw),

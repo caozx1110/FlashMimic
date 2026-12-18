@@ -599,6 +599,24 @@ class AsyncCpuToGpuBridge:
         prev_dones_t: torch.Tensor,
     ) -> None:
         """Fast pre-infer check: launches a new replay batch ONLY when lanes are idle (0 ops 19/20 steps)."""
+        warmup = int(self.cfg.warmup_steps)
+        mixing_done = self.cfg.is_mixing_finished(iteration)
+        if iteration < warmup or mixing_done:
+            if self._pending_wins:
+                self._pending_wins.clear()
+            return
+
+        # Low-frequency async policy weight sync (immediate sync at warmup exit so first solves
+        # use the warmed-up policy; or early iter-250 sync when warmup_steps == 0).
+        should_sync = (
+            (warmup > 0 and iteration == warmup)
+            or (iteration > 0 and iteration % self.cfg.weight_sync_interval == 0)
+            or (warmup == 0 and iteration == 250 and self.cfg.weight_sync_interval > 250)
+        )
+        if should_sync:
+            self.pool.try_update_policy_weights(extract_cpu_policy_weights(self.learner))
+            self.weight_syncs += 1
+
         if self.num_lanes > 0 and self._batch_state == "idle":
             wins = self.pool.poll_winning_sequences(
                 max_items=max(self.num_lanes * 2, self.cfg.result_queue_capacity)
@@ -614,14 +632,6 @@ class AsyncCpuToGpuBridge:
                     batch_wins.append(self._pending_wins.pop())
                 if batch_wins:
                     self._launch_replay_batch(batch_wins, obs_t, prev_dones_t)
-
-        # Low-frequency async policy weight sync (plus one early warm-up sync at iter 250)
-        if iteration > 0 and (
-            iteration % self.cfg.weight_sync_interval == 0
-            or (iteration == 250 and self.cfg.weight_sync_interval > 250)
-        ):
-            self.pool.try_update_policy_weights(extract_cpu_policy_weights(self.learner))
-            self.weight_syncs += 1
 
     @torch.no_grad()
     def record_monitored_pre_step(self, *, obs_t: torch.Tensor) -> None:
@@ -776,52 +786,54 @@ class AsyncCpuToGpuBridge:
         return self._main_dones_buf, self._main_timeout_buf
 
     @torch.no_grad()
-    def commit_verified_trajectories(self) -> None:
+    def commit_verified_trajectories(self, iteration: int = 0) -> None:
         """Commit GPU-DR verified trajectories to ``PriorRing`` AFTER ``ev_learner_done`` (0 ops 19/20 steps)."""
         if self._batch_state != "verdict_pending":
             return
         if self._verdict_event is None or self._verdict_event.query():
-            verdict = self._host_verdict_pack
-            k = self._batch_active_count
-            for j in range(k):
-                to_s = int(round(float(verdict[0, j])))
-                to_r = float(verdict[1, j])
-                win = self._batch_wins[j]
-                if self.paired_gpu_baseline:
-                    base_s = int(round(float(verdict[2, j])))
-                    base_r = float(verdict[3, j])
-                else:
-                    base_s = int(win.baseline_survival)
-                    base_r = float(win.baseline_return)
+            if int(iteration) >= int(self.cfg.warmup_steps):
+                verdict = self._host_verdict_pack
+                k = self._batch_active_count
+                for j in range(k):
+                    to_s = int(round(float(verdict[0, j])))
+                    to_r = float(verdict[1, j])
+                    win = self._batch_wins[j]
+                    if self.paired_gpu_baseline:
+                        base_s = int(round(float(verdict[2, j])))
+                        base_r = float(verdict[3, j])
+                    else:
+                        base_s = int(win.baseline_survival)
+                        base_r = float(win.baseline_return)
 
-                self.gpu_verifications_attempted += 1
-                eff_min_steps = min(
-                    int(self.cfg.min_verified_steps),
-                    int(win.action_seq.shape[0]),
-                    int(self._batch_horizon),
-                    int(self._batch_clip_rem[j]),
-                )
-                passes_min = to_s >= eff_min_steps
-                beats_base = (to_s > base_s) or (
-                    to_s >= base_s and to_r > base_r + float(self.cfg.gpu_min_return_gain)
-                )
-                if passes_min and beats_base and to_s >= 2:
-                    # Commit steps [1 : to_s]: 100% live GPU obs + 2043D CSH + 4-ch Vector-C51!
-                    sl = slice(1, to_s)
-                    self.prior_ring.add_trajectory(
-                        self._stage_obs[sl, j],
-                        self._stage_act[sl, j],
-                        self._stage_rew[sl, j],
-                        self._stage_nobs[sl, j],
-                        self._stage_done[sl, j],
-                        self._stage_trunc[sl, j],
-                        critic=self._stage_crit[sl, j] if self._stage_crit is not None else None,
-                        next_critic=self._stage_ncrit[sl, j] if self._stage_ncrit is not None else None,
-                        vec_rewards=self._stage_vec_rew[sl, j] if self._stage_vec_rew is not None else None,
+                    self.gpu_verifications_attempted += 1
+                    eff_min_steps = min(
+                        int(self.cfg.min_verified_steps),
+                        int(win.action_seq.shape[0]),
+                        int(self._batch_horizon),
+                        int(self._batch_clip_rem[j]),
                     )
-                    self.gpu_verifications_passed += 1
-                else:
-                    self.gpu_verifications_failed += 1
+                    passes_min = to_s >= eff_min_steps
+                    beats_base = (to_s > base_s and to_r >= base_r) or (
+                        to_s >= base_s and to_r > base_r + float(self.cfg.gpu_min_return_gain)
+                    )
+                    if passes_min and beats_base and to_s >= 2:
+                        # Commit steps [1 : to_s]: 100% live GPU obs + 2043D CSH + 4-ch Vector-C51!
+                        sl = slice(1, to_s)
+                        self.prior_ring.add_trajectory(
+                            self._stage_obs[sl, j],
+                            self._stage_act[sl, j],
+                            self._stage_rew[sl, j],
+                            self._stage_nobs[sl, j],
+                            self._stage_done[sl, j],
+                            self._stage_trunc[sl, j],
+                            critic=self._stage_crit[sl, j] if self._stage_crit is not None else None,
+                            next_critic=self._stage_ncrit[sl, j] if self._stage_ncrit is not None else None,
+                            vec_rewards=self._stage_vec_rew[sl, j] if self._stage_vec_rew is not None else None,
+                            commit_iter=int(iteration),
+                        )
+                        self.gpu_verifications_passed += 1
+                    else:
+                        self.gpu_verifications_failed += 1
 
             self._batch_state = "idle"
             self._batch_step = 0
@@ -833,6 +845,13 @@ class AsyncCpuToGpuBridge:
     @torch.no_grad()
     def harvest_snapshots_async(self, iteration: int) -> None:
         """Zero-sync 2-stage async pinned D2H pre-failure harvester (runs on env_stream overlapped with learner)."""
+        warmup = int(self.cfg.warmup_steps)
+        if iteration < warmup:
+            if iteration == warmup - 1:
+                self._mon_failed_flag.zero_()
+            return
+        if self.cfg.is_mixing_finished(iteration):
+            return
         cur_stream = torch.cuda.current_stream(self.device) if self._is_cuda else None
         if self._harvest_stage == "snap_copy":
             if self._harvest_event is None or self._harvest_event.query():
@@ -956,7 +975,7 @@ class AsyncCpuToGpuBridge:
     @torch.no_grad()
     def after_stream_join_commit_and_harvest(self, iteration: int) -> None:
         """Combined commit + harvest hook (for sequential/non-overlap paths)."""
-        self.commit_verified_trajectories()
+        self.commit_verified_trajectories(iteration)
         self.harvest_snapshots_async(iteration)
 
     @torch.no_grad()
@@ -967,6 +986,9 @@ class AsyncCpuToGpuBridge:
         iteration: int,
     ) -> int:
         """Mix RLPD fraction from static ``PriorRing`` into ``target_batch`` in place (0 recaptures)."""
+        if int(iteration) < int(self.cfg.warmup_steps):
+            self._last_prior_per_update = 0
+            return 0
         ratio = self.cfg.prior_ratio_for_iteration(iteration)
         max_ratio = (
             self.cfg.max_prior_ratio
@@ -981,6 +1003,8 @@ class AsyncCpuToGpuBridge:
             min_prior_size=self.cfg.min_prior_size,
             max_prior_ratio=max_ratio,
             replay_batch_transform=self._replay_batch_transform,
+            current_iter=int(iteration),
+            max_transition_age_steps=int(self.cfg.max_transition_age_steps),
         )
         self._last_prior_per_update = mixed
         return mixed

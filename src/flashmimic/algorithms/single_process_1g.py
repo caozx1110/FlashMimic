@@ -2231,7 +2231,7 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                         if replay_buffer.c51_per is not None:
                             replay_buffer.c51_per.sync_env_max_priority()
                         if async_to_bridge is not None:
-                            async_to_bridge.commit_verified_trajectories()
+                            async_to_bridge.commit_verified_trajectories(iteration)
 
                         if prof is not None:
                             prof.mark_start("reward_stats")

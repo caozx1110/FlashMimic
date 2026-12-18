@@ -904,13 +904,23 @@ def test_async_cpu_to_w30_ablation_preset_and_wall_clock_ckpt_config() -> None:
     assert parsed.monitored_envs == 128
     assert parsed.replay_env_slots == 8
     assert parsed.weight_sync_interval == 2000
+    assert parsed.warmup_steps == 5000
+    assert parsed.prior_capacity == 4096
+    assert parsed.max_transition_age_steps == 5000
+    assert math.isclose(parsed.gpu_min_return_gain, 0.25)
     assert parsed.solver.horizon_steps == 20
     assert parsed.solver.num_knots == 5
-    assert math.isclose(parsed.max_prior_ratio, 0.05)
-    assert math.isclose(parsed.prior_ratio_for_iteration(0), 0.05)
-    assert math.isclose(parsed.prior_ratio_for_iteration(35000), 0.05)
-    assert math.isclose(parsed.prior_ratio_for_iteration(42500), 0.035, abs_tol=1e-6)
-    assert math.isclose(parsed.prior_ratio_for_iteration(50000), 0.02, abs_tol=1e-6)
+    assert parsed.solver.min_survival_gain == 8
+    assert math.isclose(parsed.solver.min_return_gain, 0.5)
+    assert math.isclose(parsed.max_prior_ratio, 0.02)
+    assert math.isclose(parsed.prior_ratio_for_iteration(0), 0.0)
+    assert math.isclose(parsed.prior_ratio_for_iteration(4999), 0.0)
+    assert math.isclose(parsed.prior_ratio_for_iteration(5000), 0.02, abs_tol=1e-6)
+    assert math.isclose(parsed.prior_ratio_for_iteration(25000), 0.01, abs_tol=1e-6)
+    assert math.isclose(parsed.prior_ratio_for_iteration(45000), 0.0, abs_tol=1e-6)
+    assert math.isclose(parsed.prior_ratio_for_iteration(50000), 0.0, abs_tol=1e-6)
+    assert parsed.is_mixing_finished(44999) is False
+    assert parsed.is_mixing_finished(45000) is True
 
     sp_cfg = parse_single_process_1g_config(
         {"training": {"single_process_1g": {"enabled": True, "wall_clock_checkpoint_secs": [1400.0, 1200.5]}}}
@@ -1043,7 +1053,7 @@ def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
         device=device,
         seed=13,
     )
-    for _ in range(4):
+    for seg_i in range(4):
         ring.add_trajectory(
             torch.full((20, obs_dim), 7.0, device=device),
             torch.zeros((20, act_dim), device=device),
@@ -1051,6 +1061,7 @@ def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
             torch.full((20, obs_dim), 7.0, device=device),
             torch.zeros((20,), device=device),
             torch.zeros((20,), device=device),
+            commit_iter=1000 + seg_i * 1000,
         )
     target = {
         "obs": torch.zeros((u * b, obs_dim), device=device),
@@ -1070,8 +1081,19 @@ def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
         "c51_per_is_weights": torch.full((u * b,), 2.5, device=device),
     }
 
-    # Anneal continuously from 0.10 (10 rows) down to 0.02 (2 rows) with fixed max_prior_ratio=0.10
-    for ratio in [0.10, 0.10, 0.09, 0.08, 0.07, 0.06, 0.05, 0.04, 0.03, 0.02]:
+    # Anneal continuously from 0.10 down to 0.0 (including age eviction mid-schedule) with 0 recaptures!
+    schedule = [
+        (0.10, 4000),
+        (0.10, 4100),
+        (0.08, 4500),  # evicts commit_iter=1000 (age 3500 > 3000) -> 60 fresh left
+        (0.06, 5200),  # evicts commit_iter=2000 (age 3200 > 3000) -> 40 fresh left
+        (0.04, 5500),  # 40 fresh left (3000, 4000) >= min_prior_size=32
+        (0.02, 5800),  # 40 fresh left
+        (0.01, 5950),  # 40 fresh left
+        (0.00, 6000),  # permanently annealed to 0 -> 100% main-ring polish
+        (0.00, 7500),
+    ]
+    for ratio, cur_it in schedule:
         target["obs"].zero_()
         target["c51_per_is_weights"].fill_(2.5)
         active = ring.mix_into_batch(
@@ -1081,22 +1103,25 @@ def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
             prior_ratio=ratio,
             max_prior_ratio=0.10,
             min_prior_size=32,
+            current_iter=cur_it,
+            max_transition_age_steps=3000,
         )
         expected = int(round(b * ratio))
         assert active == expected
         obs_u = target["obs"].unflatten(0, (u, b))
         is_u = target["c51_per_is_weights"].unflatten(0, (u, b))
-        # Untouched main-ring prefix rows must remain exact 0.0 / 2.5
         assert float(obs_u[:, : b - expected].abs().max().item()) == 0.0
         assert float((is_u[:, : b - expected] - 2.5).abs().max().item()) == 0.0
-        # Overwritten PriorRing tail rows must equal 7.0 / 1.0
-        assert float((obs_u[:, b - expected :] - 7.0).abs().max().item()) < 1e-3
-        assert float((is_u[:, b - expected :] - 1.0).abs().max().item()) == 0.0
+        if expected > 0:
+            assert float((obs_u[:, b - expected :] - 7.0).abs().max().item()) < 1e-3
+            assert float((is_u[:, b - expected :] - 1.0).abs().max().item()) == 0.0
 
     m = ring.manifest()
     assert m["mix_graph_captures"] == 1
     assert m["mix_graph_recaptures"] == 0
-    assert m["mix_graph_replays"] == 9
+    assert m["mix_graph_replays"] == 6
+    assert m["trajectories_evicted_age"] >= 2
+    assert m["transitions_evicted_age"] >= 40
 
 
 def test_update_c51_per_priorities_protected_preserves_decay_and_unmixed_priorities() -> None:
@@ -1155,3 +1180,105 @@ def test_update_c51_per_priorities_protected_preserves_decay_and_unmixed_priorit
     expected_max = 50.0 * (0.95**30)
     assert abs(float(c51._max_priority.item()) - expected_max) < 1e-4
     assert c51._priority_updates == 30
+
+
+def test_prior_ring_age_eviction_and_warmup_gate() -> None:
+    """Verify max_transition_age_steps evicts stale segments cleanly and warmup_steps blocks early mix."""
+    obs_dim, act_dim = 8, 3
+    ring = PriorRing(
+        capacity=64,
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        critic_dim=0,
+        n_step=3,
+        vec_reward_dim=0,
+        storage_dtype="float32",
+        device="cpu",
+        seed=99,
+    )
+    # Segment A at iter 1000 (obs=1.0), Segment B at iter 5000 (obs=2.0), Segment C at iter 8000 (obs=3.0)
+    for val, c_it in ((1.0, 1000), (2.0, 5000), (3.0, 8000)):
+        ring.add_trajectory(
+            torch.full((20, obs_dim), val),
+            torch.zeros((20, act_dim)),
+            torch.full((20,), val),
+            torch.full((20, obs_dim), val),
+            torch.zeros((20,)),
+            torch.zeros((20,)),
+            commit_iter=c_it,
+        )
+    assert ring.size == 60
+
+    # At iter 9500 with max_age=5000: cutoff=4500 -> Segment A (1000) evicted, B(5000) & C(8000) remain!
+    evicted = ring.evict_stale(current_iter=9500, max_age_steps=5000)
+    assert evicted == 20
+    assert ring.size == 40
+    batch = ring.sample_batch(200)
+    # ZERO rows from Segment A (obs==1.0) may ever be sampled!
+    assert float(batch["obs"].min().item()) >= 2.0
+    assert ring.trajectories_evicted_age == 1
+    assert ring.transitions_evicted_age == 20
+
+    # Capacity wraparound trims oldest segments accurately
+    ring.add_trajectory(
+        torch.full((40, obs_dim), 4.0),
+        torch.zeros((40, act_dim)),
+        torch.full((40,), 4.0),
+        torch.full((40, obs_dim), 4.0),
+        torch.zeros((40,)),
+        torch.zeros((40,)),
+        commit_iter=10000,
+    )
+    assert ring.size == 64
+    assert sum(seg_len for _, seg_len in ring._segments) == ring.size
+    assert ring.transitions_evicted_capacity == 16
+
+    # At iter 16000 with max_age=5000: cutoff=11000 -> ALL segments expired -> falls back cleanly!
+    target = {
+        "obs": torch.zeros((20, obs_dim)),
+        "next_obs": torch.zeros((20, obs_dim)),
+        "critic": torch.zeros((20, obs_dim)),
+        "next_critic": torch.zeros((20, obs_dim)),
+        "actions": torch.zeros((20, act_dim)),
+        "rewards": torch.zeros((20,)),
+        "dones": torch.zeros((20,)),
+        "truncated": torch.zeros((20,)),
+        "nstep_rewards": torch.zeros((20, 3)),
+        "nstep_active": torch.ones((20, 3)),
+        "nstep_dones": torch.zeros((20,)),
+        "nstep_truncated": torch.zeros((20,)),
+        "nstep_next_obs": torch.zeros((20, obs_dim)),
+        "nstep_mid_obs": torch.zeros((20, 2 * obs_dim)),
+        "c51_per_is_weights": torch.full((20,), 1.5),
+    }
+    mixed = ring.mix_into_batch(
+        target,
+        batch_size=20,
+        updates_per_step=1,
+        prior_ratio=0.1,
+        min_prior_size=16,
+        current_iter=16000,
+        max_transition_age_steps=5000,
+    )
+    assert mixed == 0
+    assert ring.size == 0
+    assert float(target["obs"].abs().max().item()) == 0.0
+
+    # Warmup gate in AsyncCpuToConfig returns 0.0 before warmup_steps and 0.0 after anneal end
+    cfg = parse_async_cpu_to_config(
+        {
+            "enabled": True,
+            "warmup_steps": 5000,
+            "prior_capacity": 4096,
+            "max_transition_age_steps": 5000,
+            "prior_ratio": 0.02,
+            "prior_ratio_end": 0.0,
+            "prior_ratio_anneal_start": 5000,
+            "prior_ratio_anneal_steps": 40000,
+        }
+    )
+    assert cfg.prior_ratio_for_iteration(0) == 0.0
+    assert cfg.prior_ratio_for_iteration(4999) == 0.0
+    assert math.isclose(cfg.prior_ratio_for_iteration(5000), 0.02)
+    assert math.isclose(cfg.prior_ratio_for_iteration(45000), 0.0)
+    assert cfg.is_mixing_finished(45000) is True

@@ -13,6 +13,7 @@ CUDA Graph recaptures).
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -139,6 +140,12 @@ class PriorRing:
         )
         self.trajectories_committed = 0
         self.transitions_committed = 0
+        self.trajectories_evicted_age = 0
+        self.transitions_evicted_age = 0
+        self.transitions_evicted_capacity = 0
+        # FIFO chronological (commit_iter, segment_length) queue so stale age eviction
+        # shrinks _size_gpu in O(1) amortized time with 0 CUDA-Graph recaptures and 0 syncs.
+        self._segments: deque[tuple[int, int]] = deque()
         self.mix_calls = 0
         self.mixed_rows_total = 0
         self._mix_graph: torch.cuda.CUDAGraph | None = None
@@ -231,6 +238,7 @@ class PriorRing:
         critic: torch.Tensor | None = None,
         next_critic: torch.Tensor | None = None,
         vec_rewards: torch.Tensor | None = None,
+        commit_iter: int = 0,
     ) -> int:
         """Commit one contiguous verified trajectory segment of length ``L`` on GPU."""
         length = int(obs.shape[0])
@@ -340,6 +348,20 @@ class PriorRing:
             self._gpu_traj_end[dst_off : dst_off + span_len].copy_(traj_end_flags[s_sl])
             src_off += span_len
 
+        overflow = max(0, (self._size_int + length) - self.capacity)
+        if overflow > 0:
+            rem = overflow
+            while rem > 0 and self._segments:
+                old_iter, old_len = self._segments[0]
+                if old_len <= rem:
+                    self._segments.popleft()
+                    rem -= old_len
+                else:
+                    self._segments[0] = (old_iter, old_len - rem)
+                    rem = 0
+            self.transitions_evicted_capacity += overflow
+        self._segments.append((int(commit_iter), length))
+
         self._ptr_int = end
         self._size_int = min(self.capacity, self._size_int + length)
         self._ptr_gpu.fill_(self._ptr_int)
@@ -347,6 +369,26 @@ class PriorRing:
         self.trajectories_committed += 1
         self.transitions_committed += length
         return length
+
+    @torch.no_grad()
+    def evict_stale(self, current_iter: int, max_age_steps: int) -> int:
+        """Evict oldest segments older than ``max_age_steps`` in O(1) amortized time (0 recaptures)."""
+        max_age = int(max_age_steps)
+        if max_age <= 0 or not self._segments:
+            return 0
+        cutoff = int(current_iter) - max_age
+        evicted_rows = 0
+        evicted_trajs = 0
+        while self._segments and self._segments[0][0] < cutoff:
+            _, seg_len = self._segments.popleft()
+            evicted_rows += seg_len
+            evicted_trajs += 1
+        if evicted_rows > 0:
+            self._size_int = max(0, self._size_int - evicted_rows)
+            self._size_gpu.fill_(self._size_int)
+            self.trajectories_evicted_age += evicted_trajs
+            self.transitions_evicted_age += evicted_rows
+        return evicted_rows
 
     @torch.no_grad()
     def sample_batch(
@@ -519,17 +561,23 @@ class PriorRing:
         min_prior_size: int,
         max_prior_ratio: float | None = None,
         replay_batch_transform: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
+        current_iter: int | None = None,
+        max_transition_age_steps: int = 0,
     ) -> int:
         """RLPD in-place tail-slice mix into a fixed-address learner batch (zero recaptures).
 
+        When ``current_iter`` and ``max_transition_age_steps > 0`` are provided, stale segments
+        older than ``max_transition_age_steps`` are evicted via ``_size_gpu`` before sampling.
         When ``self.size < min_prior_size`` or ``prior_ratio <= 0``, leaves ``target_batch``
         completely untouched (100% main-ring fallback) and returns ``0``.
         Otherwise overwrites the last ``active_prior_per_update`` rows of each update slice
         in place without changing any tensor shape, stride, or ``data_ptr()``. When
-        ``max_prior_ratio`` is specified (e.g. during linear annealing ``0.05 -> 0.02``),
+        ``max_prior_ratio`` is specified (e.g. during linear annealing ``0.02 -> 0.0``),
         the static CUDA Graph keeps fixed shape ``max_prior_per_update`` and masks writes
         with a GPU-resident threshold so continuous annealing incurs ZERO recaptures.
         """
+        if current_iter is not None and int(max_transition_age_steps) > 0:
+            self.evict_stale(int(current_iter), int(max_transition_age_steps))
         if self._size_int < int(min_prior_size) or prior_ratio <= 0.0:
             return 0
         b = int(batch_size)
@@ -540,7 +588,7 @@ class PriorRing:
             else max(float(max_prior_ratio), float(prior_ratio))
         )
         max_p = min(b - 1, max(1, int(round(b * eff_max_ratio))))
-        active_p = min(max_p, max(1, int(round(b * float(prior_ratio)))))
+        active_p = min(max_p, int(round(b * float(prior_ratio))))
         if active_p <= 0:
             return 0
 
@@ -648,6 +696,11 @@ class PriorRing:
             "storage_bytes": int(self.storage_bytes),
             "trajectories_committed": int(self.trajectories_committed),
             "transitions_committed": int(self.transitions_committed),
+            "trajectories_evicted_age": int(self.trajectories_evicted_age),
+            "transitions_evicted_age": int(self.transitions_evicted_age),
+            "transitions_evicted_capacity": int(self.transitions_evicted_capacity),
+            "oldest_commit_iter": int(self._segments[0][0]) if self._segments else None,
+            "newest_commit_iter": int(self._segments[-1][0]) if self._segments else None,
             "mix_calls": int(self.mix_calls),
             "mixed_rows_total": int(self.mixed_rows_total),
             "mix_graph_captures": int(self._mix_graph_captures),

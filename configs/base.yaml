@@ -900,7 +900,9 @@ async_cpu_to:
   paired_gpu_baseline: true
   min_verified_steps: 12
   gpu_min_return_gain: 0.0
+  warmup_steps: 0
   prior_capacity: 65536
+  max_transition_age_steps: 0
   min_prior_size: 512
   prior_ratio: 0.05
   prior_ratio_end: null
