@@ -3,19 +3,21 @@
 ## Requirements
 
 - **OS**: Linux (x86_64) for CUDA GPU training/evaluation (`MJWarp` + Triton); macOS/Linux supported for CPU unit tests, ONNX export, and native CPU MuJoCo Sim2Sim verification.
-- **Python**: `>= 3.10, < 3.14`
-- **GPU**: NVIDIA GPU with CUDA 12.x (`>= 24 GB` VRAM for training smoke / `cpu_pinned` motion table; `80–141 GB` such as H100/H200 for full 129k BONES-SEED GPU-resident training).
+- **Python**: `>= 3.11, < 3.14` (required by `mujoco==4.1.0`)
+- **GPU**: NVIDIA GPU with a CUDA 13.x-compatible driver (`>= 24 GB` VRAM for training smoke / `cpu_pinned` motion table; `80–141 GB` such as H100/H200 for full 129k BONES-SEED GPU-resident training).
 - **Package Manager**: [`uv`](https://docs.astral.sh/uv/) (`>= 0.5`) recommended.
 
 ---
 
-## 1. Standard Installation (Pinned Public Dependencies)
+## 1. Standard Installation (100% Official PyPI — Zero Git Forks)
 
-FlashMimic pins two public staging repositories and an ABI-matched MuJoCo version in [`pyproject.toml`](../pyproject.toml) that provide the MJWarp physics-step tensor binding (`bind_physics_step_tensor_data`) and ground-contact support interfaces (`get_geom_contact_masks`) required by the 4-frame Contact-Shock History (CSH) critic and aligned rewards:
+FlashMimic depends exclusively on official PyPI releases pinned in [`pyproject.toml`](../pyproject.toml) — no external git forks or custom patches are required:
 
-- `unilab==1.5.10` (`https://github.com/Cudrix-dev/UniLab.git`, commit `ba848d034a7f9c5d9334a6a5929b72348c430661`)
-- `unisim-core==2.7.1` (`https://github.com/Cudrix-dev/unisim.git`, branch `sonic/unisim-2.7.1-issue278-ground-support`)
-- `mujoco==3.11.0` (matches `mujoco-warp==3.11.0` ABI)
+- `unilab==1.7.0` (official PyPI)
+- `unisim-core==2.11.1` (official PyPI)
+- `mujoco==4.1.0` (official PyPI, ABI-matched to `mujoco-warp==4.1.0` via `unilab[mjwarp]==1.7.0`)
+
+All FlashMimic-specific extensions — including the CUDA-Graph-safe downstream ground-contact force filter (`src/flashmimic/tasks/critic_support.py`) for the 18-body critic Contact-Shock History (CSH) and storage-stable `ReadBoundaryGraph` / `AutoresetGraph` integration (`src/flashmimic/tasks/step_graph.py`) — live purely inside `src/flashmimic/` on top of public `unisim` and `mujoco-warp` interfaces.
 
 Install with GPU MJWarp support:
 
@@ -37,6 +39,8 @@ Verify installation:
 uv run pytest -q -m "not cuda"
 ```
 
+> **CUDA 13 toolkit note**: When running `torch` with CUDA 13 wheels on hosts without a system-wide CUDA 13 toolkit, FlashMimic automatically points `CUDA_HOME` at the environment's pip-installed `nvidia/cu13` package so Triton/NVRTC compilation succeeds out of the box. Set `FLASHMIMIC_PRESERVE_CUDA_HOME=1` to keep a custom host `CUDA_HOME`.
+
 ---
 
 ## 2. Unitree G1 29-DoF STL Meshes
@@ -50,10 +54,8 @@ If `FLASHMIMIC_G1_MESH_DIR` is unset, FlashMimic automatically queries UniLab's 
 
 ---
 
-## 3. Optional Faster Physics Engine Path (`MJWarp 4.0.1` / `UniLab 1.6.1`)
+## 3. Runtime Performance & Checkpoint Compatibility
 
-On `1×H200`, the default pinned `UniLab 1.5.10` + `mujoco-warp==3.11.0` stack runs at **`~34.5 ms/it`** (190k iterations in 109.7 min for W120).
+On `1×H200` (3072 envs / 12288 batch), the default official PyPI `unilab==1.7.0` + `unisim-core==2.11.1` + `mujoco-warp==4.1.0` runtime achieves **`~31.0 ms/it` (`~98.9k FPS`)**, completing full 50k-step `W30` training in **`25.9 min`** with `0` CUDA-Graph recaptures, `0` MJWarp contact/constraint overflows, and clean `rc=0` natural process exits.
 
-For maximum single-GPU throughput (**`~31.5 ms/it`**, advancing 215k iterations in 113.5 min for W120 and 350k iterations in 183.8 min for W180), FlashMimic is also compatible with the newer `UniLab 1.6.1` + `mujoco-warp==4.0.1` runtime (with `mjwarp_nconmax=64, mjwarp_njmax=384` already configured in `configs/base.yaml`). Note that:
-- Checkpoints trained on `v161` (`MJWarp 4.0.1`) are 100% architecture- and ABI-compatible with `v1510` evaluation and ONNX export.
-- All standardized benchmark metrics reported in [`README.md`](../README.md) are evaluated on the frozen `v1510` physics engine for fair apples-to-apples comparison.
+All pretrained `flashmimic.actor-pack.v1` checkpoints from earlier `v1510` (`MJWarp 3.11.0`) and `v161` (`MJWarp 4.0.1`) runs remain 100% architecture- and ABI-compatible with `unilab==1.7.0` evaluation (`flashmimic-eval`), ONNX export (`flashmimic-export`, `< 1e-5` Gate 1 parity), and native CPU MuJoCo `4.1.0` Sim2Sim verification (`flashmimic-sim2sim`). Legacy training/checkpoint configs using the pre-1.7 `defer_validation` key are automatically migrated at load time by `normalize_config_targets()`.

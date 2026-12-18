@@ -4,9 +4,9 @@ FlashMimic is released under the Apache License 2.0 (see [LICENSE](LICENSE)).
 This repository integrates or interfaces with the following third-party components and open-source specifications:
 
 ## 1. UniLab & unisim Simulation Runtime
-- **Projects**: UniLab (`https://github.com/Cudrix-dev/UniLab`), unisim (`https://github.com/Cudrix-dev/unisim`)
+- **Projects**: `unilab` (`==1.7.0`, official PyPI), `unisim-core` (`==2.11.1`, official PyPI), `mujoco-warp` (`==4.1.0`, official PyPI)
 - **License**: Apache-2.0
-- **Usage**: Installed as external Python dependencies via `pyproject.toml`. Certain training launcher and off-policy runner scaffolds in `src/flashmimic/algorithms/` follow the UniLab 1.5.10 off-policy training interfaces (`unilab.scripts.train_offpolicy` and `unilab.rl`).
+- **Usage**: Installed directly as official PyPI Python dependencies via `pyproject.toml` (zero custom forks required). Certain training launcher and off-policy runner scaffolds in `src/flashmimic/algorithms/` extend the UniLab off-policy training interfaces (`unilab.scripts.train_offpolicy` and `unilab.rl`).
 
 ## 2. Unitree G1 29-DoF Robot Model & MJCF Definitions
 - **Assets**: `src/flashmimic/assets/g1/g1_flashmimic.xml`, `scene_flashmimic.xml`, `locomotion_task.xml`

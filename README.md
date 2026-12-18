@@ -3,7 +3,7 @@
 **Fast Single-GPU Model-Free Whole-Body Humanoid Motion Tracking and Unitree G1 Deployment**
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.10%E2%80%933.13-green.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.11%E2%80%933.13-green.svg)](pyproject.toml)
 [![Robot](https://img.shields.io/badge/Robot-Unitree_G1_29DoF-orange.svg)](docs/DEPLOYMENT_G1.md)
 
 FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement learning framework for whole-body humanoid motion tracking on the **29-DoF Unitree G1**. It achieves **94.6–95.2% native strict tracking success on BONES-SEED (129,488 clips)** and **zero-mocap real-time 50 Hz Sim2Real deployment** from **pure onboard proprioception** in **< 2–3 hours on a single GPU**.
@@ -26,12 +26,22 @@ FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement lear
 
 ## Verified Single-GPU Results (`1×H200`)
 
-All models below share the exact 1749-D pure-proprioceptive actor, 2043-D CSH critic, Full DR + 6-DOF push, and constant `γ=0.96`. All evaluations run on the frozen `UniLab 1.5.10` / `MJWarp 3.11.0` physics engine under standardized protocols:
+All models below share the exact 1749-D pure-proprioceptive actor, 2043-D CSH critic, Full DR + 6-DOF push, and constant `γ=0.96`. Evaluations follow standardized GMT protocols (with train/eval physics engines clearly separated in each table below):
 - **BONES-129k** (`intersection_129488`, 129,488 clips): Unified (`Uni`, SuperMimic failure threshold) and Native Strict (`Nat`) tracking success, pelvis-local `MPJPE-L`, `PCK@50`, and mean pelvis `Drift`.
 - **LAFAN-862** (862 held-out clips): Strict & SuperMimic (`SM`) pass counts.
 - **MQ36** (36-clip motion-quality suite): Pass count and mean 30 Hz joint jerk (`Jerk30`).
 
-### Wall-Clock Pareto Curve (Single GPU `1×H200`)
+### Official PyPI Runtime End-to-End Verification (`unilab==1.7.0` / `unisim-core==2.11.1` / `MJWarp 4.1.0`)
+
+Installed cleanly from **100% official PyPI** (`uv sync --extra mjwarp`, zero external git forks) and trained end-to-end from scratch via `flashmimic-train` on `1×H200` (`3072` envs / `12288` batch, `seed=42`, `0` NaN, `0` MJWarp overflow, `0` CUDA-Graph recaptures, `rc=0` clean exit):
+
+| Config | Train Engine | Eval Engine | Steps | Pure Train (`1×H200`) | Throughput (`ms/it` / `FPS`) | Weights | BONES `Uni` (%) | BONES `Nat` (%) | `MPJPE-L` (mm) | `PCK@50` (%) | `Drift` (mm) | LAFAN Strict / SM (`/862`) | `common509` | ONNX Gate 1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [`flashmimic_w30.yaml`](configs/flashmimic_w30.yaml) | `v170` (`s42`) | `v170` | 50k | **25.9 min** (`0.43h`) | **31.0 ms/it** (`98.9k FPS`) | EMA | **99.55** | **90.26** | **23.98** | **87.65** | **83.97** | **405 / 740** | **509/509** | `4.17e-6` |
+| [`flashmimic_w30.yaml`](configs/flashmimic_w30.yaml) | `v170` (`s42`) | `v1510` *(paired)* | 50k | 25.9 min (`0.43h`) | 31.0 ms/it (`98.9k FPS`) | EMA | 99.54 | 90.24 | 23.97 | 87.64 | 83.96 | — | — | `4.17e-6` |
+| [`flashmimic_w30.yaml`](configs/flashmimic_w30.yaml) | `v170` (`s42`) | `v170` | 50k | 25.9 min (`0.43h`) | 31.0 ms/it (`98.9k FPS`) | SWA | 99.47 | 89.26 | 25.35 | 85.42 | 105.07 | 387 / 741 | 509/509 | `4.13e-6` |
+
+### Reference Multi-Seed Wall-Clock Pareto Curve (Earlier `v1510` / `v161` Engines, Frozen `v1510` Eval)
 
 | Config | Engine | Steps | Pure Train (`1×H200`) | Weights | BONES `Uni` (%) | BONES `Nat` (%) | `MPJPE-L` (mm) | `PCK@50` (%) | `Drift` (mm) | LAFAN Strict / SM (`/862`) | MQ36 / `Jerk30` (`m/s³`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -41,7 +51,7 @@ All models below share the exact 1749-D pure-proprioceptive actor, 2043-D CSH cr
 | [`flashmimic_w120.yaml`](configs/flashmimic_w120.yaml) *(fast engine)* | `v161` (`n=2`) | 215k | 113.5 min (`1.89h`) | EMA / SWA | 99.82 / 99.82 | 94.66 / 94.80 | 19.86 / 19.59 | 92.28 / 92.59 | 58.1 / 54.9 | 446.7 / 780.5 | 29.5 / 223.8 |
 | [`flashmimic_w180.yaml`](configs/flashmimic_w180.yaml) *(ceiling)* | `v161` (`n=2`) | 350k | 183.8 min (`3.06h`) | EMA / SWA | 99.83 / 99.83 | **95.14 / 95.16** | **19.22** / 19.53 | **92.98** / 92.70 | 54.2 / **52.5** | **454.7 / 781.2** | 29.0 / **219.9** |
 
-> **Engine note**: `v1510` refers to the default public pinned `unilab==1.5.10` + `mujoco-warp==3.11.0` (`34.5 ms/it`). Optional `v161` (`MJWarp 4.0.1`, `31.5 ms/it`) advances +25k more steps within the same 2-hour wall-clock budget. See [docs/INSTALLATION.md](docs/INSTALLATION.md).
+> **Engine & protocol note**: The repository defaults to **official PyPI `unilab==1.7.0` + `unisim-core==2.11.1` + `mujoco-warp==4.1.0`** (`v170`, `~31.0 ms/it` on `1×H200`, zero external git forks). The multi-seed Pareto table above records the earlier reference `v1510` (`unilab==1.5.10 / MJWarp 3.11.0`, `34.5 ms/it`) and `v161` (`MJWarp 4.0.1`, `31.5 ms/it`) campaigns evaluated on the frozen `v1510` physics engine and is kept separate by engine/protocol. See [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 ### Single-Variable Ablations (W90 Anchor, `1×H200`, `v1510`)
 
@@ -106,7 +116,7 @@ flashmimic-export \
 
 # 2. Export 50 Hz binary motion packs (.bin + .npz)
 python deploy/export_motion_pack.py \
-  --manifest /path/to/lafan_manifest.json \
+  --source-manifest /path/to/lafan_manifest.json \
   --output-dir bundles/w120_g1/motions
 
 # 3. Zero-trust CPU MuJoCo Sim2Sim verification (nominal, 45s medley, +73 deg yaw, 3-dir push, CPU latency)
@@ -143,7 +153,7 @@ FlashMimic/
 
 ## Documentation
 
-- [Installation Guide](docs/INSTALLATION.md) (including optional MJWarp 4.0.1 speedup path)
+- [Installation Guide](docs/INSTALLATION.md) (100% official PyPI `unilab==1.7.0` + `unisim-core==2.11.1`, zero git forks)
 - [Data Preparation Guide](docs/DATA_PREPARATION.md) (BONES-SEED, LAFAN1, custom clips, mmap sidecar)
 - [Training & Evaluation Guide](docs/TRAINING_AND_EVAL.md) (single-GPU configs, EMA/SWA, protocols)
 - [Unitree G1 Deployment Guide](docs/DEPLOYMENT_G1.md) (ONNX export, Sim2Sim gates, `unitree_rl_lab` C++17 adapter)

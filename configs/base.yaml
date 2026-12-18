@@ -258,7 +258,6 @@ training:
     buffer_size: 100
     max_envs_to_dump: 5
     output_dir: null
-    defer_validation: true
     check_interval: 32
     capture_interval: 32
   use_amp: true
@@ -323,6 +322,9 @@ env:
   sim_dt: 0.005
   ctrl_dt: 0.02
   max_episode_seconds: 10.0
+  finite_validation_mode: deferred
+  finite_validation_interval: 32
+  autoreset_cuda_graph: true
   policy_observation_group: actor
   critic_observation_group: critic
   mjwarp_nconmax: 64

@@ -492,6 +492,8 @@ class ReadBoundaryGraph:
         self._gather_graph: torch.cuda.CUDAGraph | None = None
         self._fixed_packet: dict[str, torch.Tensor] | None = None
         self._fixed_proxy: Any = None
+        self._use_body_packet_buffers: bool = False
+        self._body_packet_keys: tuple[str, ...] = ()
         self._identity_columns: bool = False
         self._tracked_slots: tuple[tuple[str, int, int, int], ...] = ()
         self._columns_tensor: torch.Tensor | None = None
@@ -523,6 +525,8 @@ class ReadBoundaryGraph:
             return "body_pair_contacts_active"
         if getattr(rp, "_packet_sensor_owners", None):
             return "named_sensors_in_packet"
+        if any(getattr(rp, "_site_names", {}).values()):
+            return "sites_active"
         if not getattr(rp, "_packet_body_blocks", False):
             return "no_packet_body_blocks"
         if not hasattr(backend, "_mujoco_warp") or not hasattr(backend, "_tracked_sensor_slots"):
@@ -574,19 +578,39 @@ class ReadBoundaryGraph:
             ("body_lin_vel_w", "track_linvel_w", 3),
             ("body_ang_vel_w", "track_angvel_w", 3),
         )
+        body_buffers = getattr(rp, "_body_packet_buffers", None)
+        use_buffers = isinstance(body_buffers, dict)
+        self._use_body_packet_buffers = use_buffers
         resolved_slots = []
         packet: dict[str, torch.Tensor] = {"qpos": qpos, "qvel": qvel}
         for pkt_key, prefix, dim in slots_meta:
             first, width = backend._tracked_sensor_slots[prefix]
             resolved_slots.append((pkt_key, int(first), int(width), int(dim)))
-            if self._identity_columns:
+            out_width = len(body_names) * dim
+            if use_buffers:
+                # UniLab 1.7.0+ records read_plan._body_packet_buffers addresses in
+                # scene.tensor_read_addresses during AutoresetGraph capture. Reuse those
+                # exact carrier tensors so ReadBoundaryGraph never drifts storage addresses.
+                carrier = body_buffers.get(pkt_key)
+                if (
+                    not isinstance(carrier, torch.Tensor)
+                    or tuple(carrier.shape) != (backend._num_envs, out_width)
+                    or carrier.dtype != torch.float32
+                    or carrier.device != self.device
+                ):
+                    carrier = torch.empty(
+                        (backend._num_envs, out_width), dtype=torch.float32, device=self.device
+                    )
+                    body_buffers[pkt_key] = carrier
+                packet[pkt_key] = carrier
+            elif self._identity_columns:
                 packet[pkt_key] = sens[:, first : first + width]
             else:
-                out_width = len(body_names) * dim
                 packet[pkt_key] = torch.empty(
                     (backend._num_envs, out_width), dtype=torch.float32, device=self.device
                 )
         self._tracked_slots = tuple(resolved_slots)
+        self._body_packet_keys = tuple(pkt_key for pkt_key, _, _, _ in resolved_slots)
         self._fixed_packet = packet
         self._fixed_proxy = MappingProxyType(packet)
         self._post_push_eligible = self._check_post_push_eligible()
@@ -642,21 +666,28 @@ class ReadBoundaryGraph:
         self.stats.active_phases = 1
 
     def _capture_gather_if_needed(self) -> None:
-        if self._identity_columns or self._gather_graph is not None:
+        needs_copy = (not self._identity_columns) or self._use_body_packet_buffers
+        if not needs_copy or self._gather_graph is not None:
             return
-        assert self._fixed_packet is not None and self._columns_tensor is not None
+        assert self._fixed_packet is not None
         backend = self.env.backend
         sens = backend._stable_tensor_field_view("sensordata")
         cols = self._columns_tensor
         num_envs = backend._num_envs
         num_tracked = self._num_tracked
+        identity = self._identity_columns
 
         def run_gather() -> None:
             assert self._fixed_packet is not None
             for pkt_key, first, width, dim in self._tracked_slots:
-                block = sens[:, first : first + width].reshape(num_envs, num_tracked, dim)
-                gathered = block.index_select(1, cols).reshape(num_envs, -1)
-                self._fixed_packet[pkt_key].copy_(gathered)
+                raw_slice = sens[:, first : first + width]
+                if identity:
+                    self._fixed_packet[pkt_key].copy_(raw_slice)
+                else:
+                    assert cols is not None
+                    block = raw_slice.reshape(num_envs, num_tracked, dim)
+                    gathered = block.index_select(1, cols).reshape(num_envs, -1)
+                    self._fixed_packet[pkt_key].copy_(gathered)
 
         graph = torch.cuda.CUDAGraph()
         current = torch.cuda.current_stream(self.device)
@@ -672,11 +703,21 @@ class ReadBoundaryGraph:
 
     def _pointers_valid(self) -> bool:
         backend = self.env.backend
-        return (
+        if not (
             _tensor_ptr(backend._stable_tensor_field_view("qpos")) == self._qpos_ptr
             and _tensor_ptr(backend._stable_tensor_field_view("qvel")) == self._qvel_ptr
             and _tensor_ptr(backend._stable_tensor_field_view("sensordata")) == self._sensordata_ptr
-        )
+        ):
+            return False
+        if self._use_body_packet_buffers:
+            rp = getattr(getattr(self.env, "scene", None), "read_plan", None)
+            body_buffers = getattr(rp, "_body_packet_buffers", None)
+            if not isinstance(body_buffers, dict) or self._fixed_packet is None:
+                return False
+            for pkt_key in self._body_packet_keys:
+                if body_buffers.get(pkt_key) is not self._fixed_packet.get(pkt_key):
+                    return False
+        return True
 
     def _publish_stationary_packet(self) -> None:
         rp = self.env.scene.read_plan
@@ -715,6 +756,12 @@ class ReadBoundaryGraph:
         Returns True when handled via the graphed stationary path, False when Eager ran.
         """
         if not self.stats.enabled or _in_nested_capture_or_reset(self.env):
+            self.stats.fallback_calls += 1
+            return False
+        backend = self.env.backend
+        if getattr(backend, "_contact_record_frozen", False) or getattr(
+            backend, "_mocap_tensor_pending", False
+        ):
             self.stats.fallback_calls += 1
             return False
         if self.warmup > 0:
