@@ -156,6 +156,7 @@ def evaluate_policy(
         disable_training_terms(cfg)
         cfg.algo.num_envs = n
         cfg.env.seed = int(seed)
+        cfg.env.autoreset_cuda_graph = False
         cfg.env.commands.motion.params.motion_file = str(motion_manifest)
         cfg.env.commands.motion.params.motion_rank = 0
         cfg.env.commands.motion.params.motion_world_size = 1

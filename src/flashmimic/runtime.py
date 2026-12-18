@@ -8,9 +8,11 @@ environment variables for debugging and ablations.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -71,6 +73,54 @@ def env_flag(name: str, default: bool = False) -> bool:
     if raw is None or not raw.strip():
         return default
     return parse_bool(raw, default=default)
+
+
+def ensure_cuda_home_for_torch(*, warn: bool = False) -> str | None:
+    """Point ``CUDA_HOME`` at pip-installed ``nvidia/cu13`` when PyTorch uses CUDA 13.x.
+
+    Under ``torch==2.14.1+cu130``, Triton/Inductor/NVRTC may fail to locate CUDA 13
+    headers/libraries when the host only has a CUDA 12 toolkit (or no system toolkit).
+    Respects an already matching ``CUDA_HOME`` or ``FLASHMIMIC_PRESERVE_CUDA_HOME=1``.
+    """
+    if env_flag("FLASHMIMIC_PRESERVE_CUDA_HOME", default=False):
+        return os.environ.get("CUDA_HOME")
+    try:
+        import torch
+    except ImportError:
+        return os.environ.get("CUDA_HOME")
+    cuda_ver = getattr(torch.version, "cuda", None)
+    if not cuda_ver or not str(cuda_ver).startswith("13."):
+        return os.environ.get("CUDA_HOME")
+
+    spec = importlib.util.find_spec("nvidia.cu13")
+    if spec is None or not spec.submodule_search_locations:
+        return os.environ.get("CUDA_HOME")
+    cu13_dir = Path(next(iter(spec.submodule_search_locations))).resolve()
+    if not ((cu13_dir / "include").is_dir() and (cu13_dir / "lib").is_dir()):
+        return os.environ.get("CUDA_HOME")
+
+    existing = os.environ.get("CUDA_HOME", "").strip()
+    if existing:
+        existing_path = Path(existing)
+        resolved_str = str(existing_path.resolve()) if existing_path.exists() else existing
+        # Keep existing CUDA_HOME if it already points to a CUDA 13 installation.
+        if "cuda-13" in resolved_str or "cu13" in resolved_str:
+            return existing
+        version_json = existing_path / "version.json"
+        if version_json.is_file():
+            try:
+                if '"13.' in version_json.read_text(encoding="utf-8", errors="ignore"):
+                    return existing
+            except OSError:
+                pass
+    os.environ["CUDA_HOME"] = str(cu13_dir)
+    if warn:
+        print(
+            f"[flashmimic.runtime] Set CUDA_HOME={cu13_dir} for PyTorch CUDA {cuda_ver}.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return str(cu13_dir)
 
 
 def sanitize_cuda_mps_env(*, warn: bool = True) -> list[str]:
@@ -159,7 +209,10 @@ def apply_runtime_config(
             elif str(raw_key).upper().startswith("FLASHMIMIC_"):
                 os.environ[str(raw_key).upper()] = str(raw_val)
 
-    # 3. Ensure zero-MPS safety when single-process 1-GPU mode is active.
+    # 3. Ensure CUDA_HOME matches PyTorch CUDA 13 wheel headers when host lacks CUDA 13.
+    ensure_cuda_home_for_torch(warn=False)
+
+    # 4. Ensure zero-MPS safety when single-process 1-GPU mode is active.
     if mode == "train" and env_flag("FLASHMIMIC_SINGLE_PROCESS_1G", default=True):
         sanitize_cuda_mps_env(warn=warn_mps)
 

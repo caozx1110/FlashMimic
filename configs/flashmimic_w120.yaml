@@ -1,9 +1,8 @@
-# FlashMimic W120 (DEFAULT FLAGSHIP: <= 2-hour single-GPU budget on 1xH200).
-# Default pinned UniLab 1.5.10 / MJWarp 3.11.0 budget: 190,000 iterations (~109.7 min, 34.5 ms/it).
-#   Verified 3-seed BONES-129k: Nat 94.49 +/- 0.10% (EMA) / 94.61 +/- 0.12% (SWA),
+# FlashMimic W120 (DEFAULT FLAGSHIP: <= 2-hour single-GPU budget on 1xH200, 190,000 iterations).
+# Default official PyPI unilab==1.7.0 / MJWarp 4.1.0 runtime (~31.0 ms/it): ~98 min pure training.
+# Reference v1510 3-seed BONES-129k (190k iters, 109.7 min): Nat 94.49 +/- 0.10% (EMA) / 94.61 +/- 0.12% (SWA),
 #   MPJPE-L 20.20 mm (EMA) / 19.91 mm (SWA), LAFAN-862 Strict 440.9 / SM 780.3.
-# Optional faster MJWarp 4.0.1 (UniLab 1.6.1) engine advances 215,000 iterations in ~113.5 min
-# (31.5 ms/it), reaching BONES-129k Nat 94.80% / MPJPE-L 19.59 mm (SWA); see docs/INSTALLATION.md.
+# Reference v161 2-seed BONES-129k (215k iters, 113.5 min, 31.5 ms/it): Nat 94.80% / MPJPE-L 19.59 mm (SWA).
 base_config: base.yaml
 
 algo:

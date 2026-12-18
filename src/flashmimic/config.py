@@ -97,6 +97,19 @@ def normalize_config_targets(obj: Any) -> Any:
                 out[k] = normalize_target_string(v)
             else:
                 out[k] = normalize_config_targets(v)
+        if "training" in out and "env" in out:
+            training = out.get("training")
+            env_cfg = out.get("env")
+            if isinstance(training, dict) and isinstance(env_cfg, dict):
+                nan_guard = training.get("nan_guard")
+                if isinstance(nan_guard, dict) and "defer_validation" in nan_guard:
+                    defer = nan_guard.pop("defer_validation")
+                    if defer is not None and "finite_validation_mode" not in env_cfg:
+                        env_cfg["finite_validation_mode"] = "deferred" if bool(defer) else "strict"
+                if "finite_validation_interval" in training:
+                    interval = training.pop("finite_validation_interval")
+                    if interval is not None and "finite_validation_interval" not in env_cfg:
+                        env_cfg["finite_validation_interval"] = interval
         return out
     if isinstance(obj, list):
         return [normalize_config_targets(v) for v in obj]

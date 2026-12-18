@@ -1,6 +1,6 @@
-# FlashMimic W90 (90-minute single-GPU budget, 145,000 iterations on 1xH200 / UniLab 1.5.10).
+# FlashMimic W90 (90-minute single-GPU budget, 145,000 iterations on 1xH200: ~75 min on v170 / 83.2 min on v1510).
 # Anchor configuration for the Table II single-variable ablation suite.
-# Verified 3-seed BONES-129k: Nat 93.98 +/- 0.24% (EMA) / 94.06 +/- 0.16% (SWA), MPJPE-L 20.63 mm (SWA).
+# Reference v1510 3-seed BONES-129k: Nat 93.98 +/- 0.24% (EMA) / 94.06 +/- 0.16% (SWA), MPJPE-L 20.63 mm (SWA).
 base_config: base.yaml
 
 algo:

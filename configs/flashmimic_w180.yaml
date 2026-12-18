@@ -1,7 +1,7 @@
 # FlashMimic W180 (3-hour single-GPU ceiling configuration: 350,000 iterations).
-# On 1xH200 with optional MJWarp 4.0.1 (UniLab 1.6.1): ~3.06 h pure training (~31.5 ms/it);
-# on default pinned UniLab 1.5.10 / MJWarp 3.11.0: ~3.35 h pure training (~34.5 ms/it).
-# Verified 2-seed BONES-129k (frozen v1510 eval):
+# On 1xH200 with official PyPI unilab==1.7.0 / MJWarp 4.1.0 (~31.0 ms/it): ~3.01 h pure training
+# (vs ~3.06 h on v161 / MJWarp 4.0.1 and ~3.35 h on v1510 / MJWarp 3.11.0).
+# Reference v161 2-seed BONES-129k (frozen v1510 eval):
 #   EMA: Uni 99.83%, Nat 95.14 +/- 0.07%, MPJPE-L 19.22 +/- 0.12 mm, Drift 54.2 mm
 #   SWA: Nat 95.16 +/- 0.05%, Drift 52.5 mm, LAFAN-862 Strict 454.7 / SM 781.2, Jerk30 219.9 m/s^3.
 base_config: base.yaml

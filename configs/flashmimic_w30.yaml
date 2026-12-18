@@ -1,5 +1,8 @@
-# FlashMimic W30 (30-minute single-GPU budget, 50,000 iterations on 1xH200 / UniLab 1.5.10).
-# Verified 3-seed BONES-129k: Nat 90.23 +/- 0.07%, MPJPE-L 23.98 +/- 0.25 mm (EMA).
+# FlashMimic W30 (<= 30-minute single-GPU budget, 50,000 iterations on 1xH200).
+# Verified official PyPI unilab==1.7.0 / MJWarp 4.1.0 (seed=42, 25.9 min, 31.0 ms/it):
+#   BONES-129k EMA: Uni 99.55%, Nat 90.26%, MPJPE-L 23.98 mm, PCK@50 87.65%, Drift 83.97 mm;
+#   LAFAN-862 EMA: Strict 405 / SM 740 (/862), common509 509/509 (100.0%).
+# Reference earlier v1510 3-seed BONES-129k (29.0 min): Nat 90.23 +/- 0.07%, MPJPE-L 23.98 +/- 0.25 mm (EMA).
 base_config: base.yaml
 
 algo:
