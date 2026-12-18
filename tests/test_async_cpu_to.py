@@ -899,10 +899,11 @@ def test_async_cpu_to_w30_ablation_preset_and_wall_clock_ckpt_config() -> None:
     assert w30_to["algo"]["max_iterations"] == 50000
     parsed = parse_async_cpu_to_config(w30_to)
     assert parsed.enabled is True
-    assert parsed.num_workers == 16
+    assert parsed.num_workers == 14
+    assert parsed.reserve_main_cpus == 6
     assert parsed.monitored_envs == 128
-    assert parsed.replay_env_slots == 16
-    assert parsed.weight_sync_interval == 1000
+    assert parsed.replay_env_slots == 8
+    assert parsed.weight_sync_interval == 2000
     assert parsed.solver.horizon_steps == 20
     assert parsed.solver.num_knots == 5
     assert math.isclose(parsed.max_prior_ratio, 0.05)

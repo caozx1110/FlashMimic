@@ -117,6 +117,7 @@ def _worker_main(
     policy_factory: Callable[..., Any] | None,
     policy_kwargs: dict[str, Any] | None,
     solver_cfg: DialMppiConfig,
+    transient_payload_keys: tuple[str, ...],
     task_queue: Any,
     result_queue: Any,
     weight_queue: Any,
@@ -214,8 +215,22 @@ def _worker_main(
             with counters["return_gain_sum"].get_lock():
                 counters["return_gain_sum"].value += float(res.return_gain)
 
+            ret_snapshot = snapshot
+            if transient_payload_keys and any(k in snapshot.state_payload for k in transient_payload_keys):
+                trimmed = {
+                    k: v
+                    for k, v in snapshot.state_payload.items()
+                    if k not in transient_payload_keys
+                }
+                ret_snapshot = TaskStateSnapshot(
+                    task_id=snapshot.task_id,
+                    state_payload=trimmed,
+                    obs=snapshot.obs,
+                    metadata=snapshot.metadata,
+                )
+
             win = WinningTrajectory(
-                snapshot=snapshot,
+                snapshot=ret_snapshot,
                 action_seq=res.action_seq,
                 to_return=res.to_return,
                 to_survival=res.to_survival,
@@ -263,6 +278,7 @@ class AsyncCpuToPool:
         reserve_main_cpus: int = 4,
         task_queue_capacity: int = 64,
         result_queue_capacity: int = 128,
+        transient_payload_keys: Sequence[str] = (),
         start_immediately: bool = True,
     ) -> None:
         self._adapter_factory = adapter_factory
@@ -270,6 +286,7 @@ class AsyncCpuToPool:
         self._policy_factory = policy_factory
         self._policy_kwargs = dict(policy_kwargs or {}) if policy_kwargs is not None else None
         self._solver_cfg = solver_cfg if solver_cfg is not None else DialMppiConfig()
+        self._transient_payload_keys = tuple(str(k) for k in transient_payload_keys)
         self.num_workers = int(num_workers)
         self.worker_cpu_ids = select_worker_cpu_ids(
             self.num_workers,
@@ -325,6 +342,7 @@ class AsyncCpuToPool:
                     self._policy_factory,
                     self._policy_kwargs,
                     self._solver_cfg,
+                    self._transient_payload_keys,
                     self._task_queue,
                     self._result_queue,
                     self._weight_queues[wid],

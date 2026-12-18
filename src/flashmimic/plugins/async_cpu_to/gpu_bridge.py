@@ -406,6 +406,7 @@ class AsyncCpuToGpuBridge:
             reserve_main_cpus=cfg.reserve_main_cpus,
             task_queue_capacity=cfg.task_queue_capacity,
             result_queue_capacity=cfg.result_queue_capacity,
+            transient_payload_keys=("ref_packets",) if self._self_contained_ref else (),
             start_immediately=True,
         )
 

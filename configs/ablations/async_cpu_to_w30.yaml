@@ -39,17 +39,17 @@ training:
 
 async_cpu_to:
   enabled: true
-  num_workers: 16
+  num_workers: 14
   worker_cpu_ids: null
-  reserve_main_cpus: 4
+  reserve_main_cpus: 6
   task_queue_capacity: 32
   result_queue_capacity: 32
-  weight_sync_interval: 1000
+  weight_sync_interval: 2000
   monitored_envs: 128
   pre_failure_lead_steps: 12
   snapshot_poll_interval: 4
   max_submit_per_poll: 8
-  replay_env_slots: 16
+  replay_env_slots: 8
   paired_gpu_baseline: true
   min_verified_steps: 6
   gpu_min_return_gain: 0.0
