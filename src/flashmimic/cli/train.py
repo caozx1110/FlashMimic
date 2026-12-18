@@ -81,6 +81,23 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable single-process 1-GPU dual-stream runner (use multi-process runner)",
     )
+    p.add_argument(
+        "--async-cpu-to",
+        action="store_true",
+        help="Enable opt-in asynchronous CPU DIAL-MPC + GPU-DR PriorRing plugin (default: off)",
+    )
+    p.add_argument(
+        "--async-cpu-to-workers",
+        type=int,
+        default=None,
+        help="Override async_cpu_to.num_workers (requires --async-cpu-to or config enabled)",
+    )
+    p.add_argument(
+        "--async-cpu-to-prior-ratio",
+        type=float,
+        default=None,
+        help="Override async_cpu_to.prior_ratio RLPD mixing fraction",
+    )
     return p
 
 
@@ -104,6 +121,18 @@ def main(argv: list[str] | None = None) -> int:
         cfg_dict["algo"]["batch_size"] = int(args.batch_size)
     if args.learning_starts is not None:
         cfg_dict["algo"]["learning_starts"] = int(args.learning_starts)
+    if (
+        args.async_cpu_to
+        or args.async_cpu_to_workers is not None
+        or args.async_cpu_to_prior_ratio is not None
+    ):
+        to_block = cfg_dict.setdefault("async_cpu_to", {})
+        if args.async_cpu_to:
+            to_block["enabled"] = True
+        if args.async_cpu_to_workers is not None:
+            to_block["num_workers"] = int(args.async_cpu_to_workers)
+        if args.async_cpu_to_prior_ratio is not None:
+            to_block["prior_ratio"] = float(args.async_cpu_to_prior_ratio)
 
     motion_file = cfg_dict["env"]["commands"]["motion"]["params"].get("motion_file")
     if not motion_file:

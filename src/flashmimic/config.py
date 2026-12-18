@@ -141,7 +141,7 @@ def _set_dotted(root: MutableMapping[str, Any], dotted_key: str, value: Any) -> 
 
 def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> dict[str, Any]:
     """Apply flagship/ablation YAML sections cleanly onto a resolved base config."""
-    for section in ("algo", "training", "env", "reward", "runtime"):
+    for section in ("algo", "training", "env", "reward", "runtime", "async_cpu_to"):
         if section in recipe and isinstance(recipe[section], Mapping):
             if section not in cfg or not isinstance(cfg[section], dict):
                 cfg[section] = {}

@@ -69,6 +69,7 @@ from unilab.rl.runtime.seed import apply_worker_seed, derive_worker_seed
 from unilab.rl.runtime.tf32 import format_tf32_matmul
 
 from .c51_per import C51PERConfig, C51PrioritizedSampler, parse_c51_per_config
+from flashmimic.plugins.async_cpu_to.config import AsyncCpuToConfig, parse_async_cpu_to_config
 from .lifecycle import (
     publish_lifecycle_state,
     publish_retention_check,
@@ -1166,6 +1167,8 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
         c51_per_cfg: C51PERConfig | None = None,
         step_profiler: Any | None = None,
         replay_vec_reward_dim: int = 0,
+        async_cpu_to_cfg: AsyncCpuToConfig | None = None,
+        async_cpu_to_full_cfg: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -1188,11 +1191,20 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
         self._sp_batch_transform = replay_batch_transform
         self._sp_c51_per_cfg = c51_per_cfg
         self._sp_vec_reward_dim = int(replay_vec_reward_dim)
+        self._sp_async_cpu_to_cfg = (
+            async_cpu_to_cfg
+            if (async_cpu_to_cfg is not None and async_cpu_to_cfg.enabled)
+            else None
+        )
+        self._sp_async_cpu_to_full_cfg = (
+            async_cpu_to_full_cfg if self._sp_async_cpu_to_cfg is not None else None
+        )
         self.step_profiler = step_profiler
 
         self._sp_env: Any = None
         self._sp_replay: InProcessDeviceReplayBuffer | None = None
         self._sp_infer_engine: SingleProcessInferenceEngine | None = None
+        self._sp_async_to_bridge: Any = None
         self._collector_steps_prefill = 0
         self._collector_steps_training = 0
 
@@ -1229,6 +1241,17 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
             self._persist_iteration_evidence(iteration)
 
         self._sp_env = None
+        async_to_bridge = self._sp_async_to_bridge
+        self._sp_async_to_bridge = None
+        if async_to_bridge is not None:
+            try:
+                self.runtime_manifest["async_cpu_to"] = async_to_bridge.manifest()
+            except Exception:
+                pass
+            try:
+                async_to_bridge.close()
+            except Exception:
+                pass
         if env is not None:
             try:
                 cleanup = getattr(env, "cleanup", None)
@@ -1674,6 +1697,46 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                 self.runtime_manifest["c51_per"] = replay_buffer.c51_per.manifest(
                     replay_buffer._size_int
                 )
+
+            # 5b) Opt-in Async CPU TO + GPU-DR PriorRing bridge (strictly no-op when disabled)
+            async_to_bridge: Any = None
+            if self._sp_async_cpu_to_cfg is not None and self._sp_async_cpu_to_cfg.enabled:
+                if self._sp_async_cpu_to_full_cfg is None:
+                    raise RuntimeError(
+                        "async_cpu_to.enabled=True requires async_cpu_to_full_cfg on runner"
+                    )
+                from flashmimic.plugins.async_cpu_to.gpu_bridge import AsyncCpuToGpuBridge
+
+                def _build_async_to_bridge() -> Any:
+                    return AsyncCpuToGpuBridge(
+                        cfg=self._sp_async_cpu_to_cfg,
+                        env=env,
+                        learner=self.learner,
+                        replay_buffer=replay_buffer,
+                        full_cfg=self._sp_async_cpu_to_full_cfg,
+                        device=dev,
+                        batch_size=self.batch_size,
+                        updates_per_step=self.updates_per_step,
+                        replay_batch_transform=self._sp_batch_transform,
+                        seed=0 if self.seed is None else int(self.seed),
+                    )
+
+                if env_stream is not None:
+                    with torch.cuda.stream(env_stream):
+                        async_to_bridge = _build_async_to_bridge()
+                else:
+                    async_to_bridge = _build_async_to_bridge()
+                self._sp_async_to_bridge = async_to_bridge
+                self.runtime_manifest["async_cpu_to"] = async_to_bridge.manifest()
+                logger.log_status(
+                    f"[AsyncCpuTo] enabled=True workers={async_to_bridge.cfg.num_workers} "
+                    f"lanes={async_to_bridge.num_lanes} "
+                    f"replay_slots={async_to_bridge.replay_env_slots} "
+                    f"prior_cap={async_to_bridge.cfg.prior_capacity} "
+                    f"prior_ratio={async_to_bridge.cfg.prior_ratio} "
+                    f"horizon={async_to_bridge.horizon}"
+                )
+
             self.runtime_manifest["cuda_graph"] = self._cuda_graph_runtime_manifest()
             logger.update_runtime_manifest(dict(self.runtime_manifest))
             logger.start()
@@ -1769,6 +1832,7 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                 *,
                 record_timing: bool,
                 prof: Any | None = None,
+                is_prefill: bool = False,
             ) -> tuple[float, float]:
                 nonlocal obs_t, critic_t, prev_dones_t, total_steps
                 t_env0 = time.perf_counter()
@@ -1839,13 +1903,32 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                 vec_rewards_t = (
                     env.compute_vector_rewards() if self._sp_vec_reward_dim > 0 else None
                 )
+                if async_to_bridge is not None and not is_prefill:
+                    push_dones_t, push_timeout_t = async_to_bridge.after_env_step_before_main_push(
+                        obs_t=obs_t,
+                        critic_t=critic_t,
+                        actions=actions,
+                        rewards_t=rewards_t,
+                        next_obs_t=next_obs_t,
+                        next_critic_t=next_critic_t,
+                        terminated_t=next_state.terminated.to(device=dev, dtype=torch.bool).ravel(),
+                        truncated_t=next_state.truncated.to(device=dev, dtype=torch.bool).ravel(),
+                        combined_dones_t=combined_dones_t,
+                        timeout_bootstrap_t=timeout_bootstrap_t,
+                        terminal_obs_t=terminal_obs_t,
+                        terminal_critic_t=terminal_critic_t,
+                        vec_rewards_t=vec_rewards_t,
+                    )
+                else:
+                    push_dones_t = combined_dones_t
+                    push_timeout_t = timeout_bootstrap_t
                 replay_buffer.add_step(
                     obs_t,
                     actions.to(dtype=torch.float32),
                     rewards_t,
                     next_obs_t,
-                    combined_dones_t,
-                    timeout_bootstrap_t,
+                    push_dones_t,
+                    push_timeout_t,
                     terminal_mask=done_mask_t,
                     terminal_next_obs=terminal_obs_t,
                     critic=critic_t,
@@ -1877,10 +1960,26 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                         _record_timing_ms(timing_accum_ms, timing_counts, k, v)
                 return t_env, t_push
 
-            def _collect_one_step(*, record_timing: bool, prof: Any | None = None) -> tuple[float, float, float]:
+            def _collect_one_step(
+                *,
+                record_timing: bool,
+                prof: Any | None = None,
+                is_prefill: bool = False,
+                iteration: int = 0,
+            ) -> tuple[float, float, float]:
+                if async_to_bridge is not None and not is_prefill:
+                    async_to_bridge.before_infer_and_step(
+                        iteration=iteration, obs_t=obs_t, prev_dones_t=prev_dones_t
+                    )
                 actions, t_inf = _run_infer(prof=prof)
+                if async_to_bridge is not None and not is_prefill:
+                    async_to_bridge.override_replay_actions(actions)
                 t_env, t_push = _run_env_and_push(
-                    actions, t_inf, record_timing=record_timing, prof=prof
+                    actions,
+                    t_inf,
+                    record_timing=record_timing,
+                    prof=prof,
+                    is_prefill=is_prefill,
                 )
                 return t_inf, t_env, t_push
 
@@ -1888,9 +1987,9 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
             while True:
                 if env_stream is not None:
                     with torch.cuda.stream(env_stream):
-                        _collect_one_step(record_timing=False, prof=None)
+                        _collect_one_step(record_timing=False, prof=None, is_prefill=True)
                 else:
-                    _collect_one_step(record_timing=False, prof=None)
+                    _collect_one_step(record_timing=False, prof=None, is_prefill=True)
                 self._collector_steps_prefill += 1
                 _flush_collector_metrics(final=False)
                 cur_size = replay_buffer._size_int
@@ -1997,6 +2096,10 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     assert update_cycle is not None
 
                     with torch.cuda.stream(env_stream):
+                        if async_to_bridge is not None:
+                            async_to_bridge.maybe_launch_replay_batch(
+                                iteration=iteration, obs_t=obs_t, prev_dones_t=prev_dones_t
+                            )
                         actions, t_inf = _run_infer(prof=prof)
                         ev_act_ready.record(env_stream)
                     safe_ptr = replay_buffer._ptr_int
@@ -2050,6 +2153,8 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                                 large_batch["c51_per_is_weights"] = replay_buffer.c51_per.last_is_weights
                             if prof is not None:
                                 prof.mark_end("mirror_transform")
+                        if async_to_bridge is not None:
+                            async_to_bridge.mix_prior_into_batch(large_batch, iteration=iteration)
                         learner_replay_sample_time = time.perf_counter() - _sample_t0
 
                         train_start = time.perf_counter()
@@ -2066,6 +2171,10 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                         if replay_buffer.c51_per is not None:
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
+                                if async_to_bridge is not None:
+                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                        replay_buffer.c51_per, sample_losses
+                                    )
                                 replay_buffer.c51_per.update_priorities(
                                     replay_buffer.c51_per.last_chosen_indices,
                                     sample_losses,
@@ -2077,18 +2186,29 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     with torch.cuda.stream(env_stream):
                         if reward_weight_ramp is not None:
                             reward_weight_ramp.update(iteration, log=True)
+                        if async_to_bridge is not None:
+                            async_to_bridge.record_monitored_pre_step(obs_t=obs_t)
+                            async_to_bridge.override_replay_actions(actions)
                         t_env, t_push = _run_env_and_push(
-                            actions, t_inf, record_timing=will_log_backend, prof=prof
+                            actions,
+                            t_inf,
+                            record_timing=will_log_backend,
+                            prof=prof,
+                            is_prefill=False,
                         )
                         self._collector_steps_training += 1
 
                         if collector_metrics.ready and prof is None:
                             _flush_collector_metrics(final=False)
+                        if async_to_bridge is not None:
+                            async_to_bridge.harvest_snapshots_async(iteration)
 
                         # GPU-side join: env_stream waits for learner_stream before next Infer(t+1)
                         env_stream.wait_event(ev_learner_done)
                         if replay_buffer.c51_per is not None:
                             replay_buffer.c51_per.sync_env_max_priority()
+                        if async_to_bridge is not None:
+                            async_to_bridge.commit_verified_trajectories()
 
                         if prof is not None:
                             prof.mark_start("reward_stats")
@@ -2117,7 +2237,10 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     if reward_weight_ramp is not None:
                         reward_weight_ramp.update(iteration, log=True)
                     t_inf, t_env, t_push = _collect_one_step(
-                        record_timing=will_log_backend, prof=prof
+                        record_timing=will_log_backend,
+                        prof=prof,
+                        is_prefill=False,
+                        iteration=iteration,
                     )
                     self._collector_steps_training += 1
 
@@ -2172,6 +2295,8 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                             large_batch["c51_per_is_weights"] = replay_buffer.c51_per.last_is_weights
                         if prof is not None:
                             prof.mark_end("mirror_transform")
+                    if async_to_bridge is not None:
+                        async_to_bridge.mix_prior_into_batch(large_batch, iteration=iteration)
                     learner_replay_sample_time = time.perf_counter() - _sample_t0
 
                     # 4. Learner Whole-Cycle Static Graph (PD1 or PD2)
@@ -2191,11 +2316,17 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                         if replay_buffer.c51_per is not None:
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
+                                if async_to_bridge is not None:
+                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                        replay_buffer.c51_per, sample_losses
+                                    )
                                 replay_buffer.c51_per.update_priorities(
                                     replay_buffer.c51_per.last_chosen_indices,
                                     sample_losses,
                                 )
                                 replay_buffer.c51_per.sync_env_max_priority()
+                        if async_to_bridge is not None:
+                            async_to_bridge.after_stream_join_commit_and_harvest(iteration)
                         if prof is not None:
                             prof.mark_end("learner_update")
                         if not will_log_backend and hasattr(
@@ -2228,11 +2359,17 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                         if replay_buffer.c51_per is not None:
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
+                                if async_to_bridge is not None:
+                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                        replay_buffer.c51_per, sample_losses
+                                    )
                                 replay_buffer.c51_per.update_priorities(
                                     replay_buffer.c51_per.last_chosen_indices,
                                     sample_losses,
                                 )
                                 replay_buffer.c51_per.sync_env_max_priority()
+                        if async_to_bridge is not None:
+                            async_to_bridge.after_stream_join_commit_and_harvest(iteration)
                         if prof is not None:
                             prof.mark_end("learner_update")
 
@@ -2454,6 +2591,13 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                     "SONIC-MJWARP-CAPACITY " + json.dumps(_mjw_final, allow_nan=False),
                     flush=True,
                 )
+            if async_to_bridge is not None:
+                _to_manifest = async_to_bridge.manifest()
+                self.runtime_manifest["async_cpu_to"] = _to_manifest
+                print(
+                    "FLASHMIMIC-ASYNC-CPU-TO " + json.dumps(_to_manifest, allow_nan=False),
+                    flush=True,
+                )
             self.runtime_manifest["cuda_graph"] = self._cuda_graph_runtime_manifest()
 
             self._shutdown_collector()
@@ -2660,6 +2804,10 @@ def build_single_process_1g_runner(
     c51_per_cfg = parse_c51_per_config(_algo_param(cfg.algo, "c51_per", None))
     vec_c51_cfg = getattr(base_runner.learner, "vector_c51", None)
     replay_vec_reward_dim = int(vec_c51_cfg.num_channels) if vec_c51_cfg is not None else 0
+    async_cpu_to_cfg = parse_async_cpu_to_config(cfg)
+    async_cpu_to_full_cfg = (
+        OmegaConf.to_container(cfg, resolve=True) if async_cpu_to_cfg.enabled else None
+    )
 
     return SingleProcessFlashSACRunner(
         learner=base_runner.learner,
@@ -2709,6 +2857,8 @@ def build_single_process_1g_runner(
         c51_per_cfg=c51_per_cfg,
         step_profiler=step_profiler,
         replay_vec_reward_dim=replay_vec_reward_dim,
+        async_cpu_to_cfg=async_cpu_to_cfg,
+        async_cpu_to_full_cfg=async_cpu_to_full_cfg,
     )
 
 

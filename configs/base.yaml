@@ -880,3 +880,44 @@ reward:
     func: flashmimic.tasks.tensor_terms.sonic_residual_action_acc_l2
     weight: -0.025
     params: {action_clip_value: 20.0}
+
+# Opt-in asynchronous CPU sampling-based Trajectory Optimization (DIAL-MPC) +
+# GPU-DR verified static PriorRing plugin. Strictly OFF by default (0 overhead).
+async_cpu_to:
+  enabled: false
+  num_workers: 8
+  worker_cpu_ids: null
+  reserve_main_cpus: 4
+  task_queue_capacity: 64
+  result_queue_capacity: 128
+  weight_sync_interval: 1000
+  monitored_envs: 16
+  pre_failure_lead_steps: 12
+  snapshot_poll_interval: 8
+  max_submit_per_poll: 4
+  replay_env_slots: 8
+  paired_gpu_baseline: true
+  min_verified_steps: 12
+  gpu_min_return_gain: 0.0
+  prior_capacity: 65536
+  min_prior_size: 512
+  prior_ratio: 0.05
+  prior_ratio_end: null
+  prior_ratio_anneal_steps: 0
+  solver:
+    horizon_steps: 24
+    num_samples: 32
+    num_diffuse_steps: 4
+    num_knots: 6
+    knot_interp: cubic
+    noise_scale: 0.35
+    traj_beta: 1.0
+    horizon_beta: 2.0
+    temperature: 0.2
+    discount: 0.96
+    early_termination_penalty: 1.0
+    survival_bonus_per_step: 0.0
+    min_survival_gain: 1
+    min_return_gain: 0.05
+    keep_mean_candidate: true
+    seed: 42
