@@ -423,6 +423,7 @@ class AsyncCpuToGpuBridge:
         self._per_protect_mask: torch.Tensor | None = None
         self._per_existing_buf: torch.Tensor | None = None
         self._per_protected_buf: torch.Tensor | None = None
+        self._per_zero_buf: torch.Tensor | None = None
 
     def _ring_order_tensor(self, pointer: int, max_len: int) -> torch.Tensor:
         key = (int(pointer), int(max_len))
@@ -985,6 +986,29 @@ class AsyncCpuToGpuBridge:
         return mixed
 
     @torch.no_grad()
+    def _ensure_per_protect_buffers(
+        self,
+        c51_per: Any,
+        *,
+        p: int,
+        loss_dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        b = self.batch_size
+        u = self.updates_per_step
+        key = (u, b, p, loss_dtype)
+        if self._per_protect_key != key or self._per_protect_mask is None:
+            mask = torch.zeros((u, b), dtype=torch.bool, device=device)
+            mask[:, b - p :] = True
+            self._per_protect_mask = mask.reshape(u * b)
+            self._per_existing_buf = torch.empty(
+                (u * b,), dtype=c51_per.priorities.dtype, device=device
+            )
+            self._per_protected_buf = torch.empty((u * b,), dtype=loss_dtype, device=device)
+            self._per_zero_buf = torch.zeros((u * b,), dtype=torch.float32, device=device)
+            self._per_protect_key = key
+
+    @torch.no_grad()
     def protect_c51_per_priorities(
         self,
         c51_per: Any,
@@ -994,20 +1018,9 @@ class AsyncCpuToGpuBridge:
         p = int(self._last_prior_per_update)
         if p <= 0 or c51_per is None:
             return sample_losses
-        b = self.batch_size
-        u = self.updates_per_step
-        key = (u, b, p, sample_losses.dtype)
-        if self._per_protect_key != key or self._per_protect_mask is None:
-            mask = torch.zeros((u, b), dtype=torch.bool, device=sample_losses.device)
-            mask[:, b - p :] = True
-            self._per_protect_mask = mask.reshape(u * b)
-            self._per_existing_buf = torch.empty(
-                (u * b,), dtype=c51_per.priorities.dtype, device=sample_losses.device
-            )
-            self._per_protected_buf = torch.empty(
-                (u * b,), dtype=sample_losses.dtype, device=sample_losses.device
-            )
-            self._per_protect_key = key
+        self._ensure_per_protect_buffers(
+            c51_per, p=p, loss_dtype=sample_losses.dtype, device=sample_losses.device
+        )
         assert self._per_existing_buf is not None and self._per_protected_buf is not None
         torch.index_select(c51_per.priorities, 0, c51_per.last_chosen_indices, out=self._per_existing_buf)
         torch.where(
@@ -1019,6 +1032,65 @@ class AsyncCpuToGpuBridge:
             out=self._per_protected_buf,
         )
         return self._per_protected_buf
+
+    @torch.no_grad()
+    def update_c51_per_priorities_protected(
+        self,
+        c51_per: Any,
+        sample_losses: torch.Tensor,
+    ) -> None:
+        """Update main-ring SIR-PER priorities without latching ``_max_priority`` on ``PriorRing`` rows.
+
+        Rows overwritten by ``PriorRing`` keep their existing main-ring priority untouched AND are
+        excluded from ``batch_max``, so ``c51_per.cfg.max_priority_decay`` decays identically to
+        the ``async_cpu_to.enabled=false`` baseline instead of latching on newly-pushed max rows.
+        """
+        if c51_per is None:
+            return
+        p = int(self._last_prior_per_update)
+        if p <= 0:
+            c51_per.update_priorities(c51_per.last_chosen_indices, sample_losses)
+            return
+        flat_idx = c51_per.last_chosen_indices.reshape(-1)
+        flat_loss = sample_losses.detach().float().reshape(-1)
+        self._ensure_per_protect_buffers(
+            c51_per, p=p, loss_dtype=flat_loss.dtype, device=flat_loss.device
+        )
+        assert (
+            self._per_protect_mask is not None
+            and self._per_existing_buf is not None
+            and self._per_protected_buf is not None
+            and self._per_zero_buf is not None
+        )
+        safe_loss = torch.where(
+            torch.isfinite(flat_loss),
+            flat_loss,
+            c51_per._max_priority.expand_as(flat_loss),
+        )
+        new_p = safe_loss.clamp(min=c51_per.cfg.eps, max=c51_per.cfg.max_priority_clip)
+        torch.index_select(c51_per.priorities, 0, flat_idx, out=self._per_existing_buf)
+        existing_f32 = (
+            self._per_existing_buf
+            if self._per_existing_buf.dtype == new_p.dtype
+            else self._per_existing_buf.to(new_p.dtype)
+        )
+        torch.where(self._per_protect_mask, existing_f32, new_p, out=self._per_protected_buf)
+        c51_per.priorities.index_copy_(
+            0,
+            flat_idx,
+            self._per_protected_buf
+            if self._per_protected_buf.dtype == c51_per.priorities.dtype
+            else self._per_protected_buf.to(c51_per.priorities.dtype),
+        )
+        # Compute batch_max strictly over unmixed main-ring rows (prevents _max_priority latch).
+        valid_p = torch.where(self._per_protect_mask, self._per_zero_buf, new_p)
+        batch_max = valid_p.amax()
+        if c51_per.cfg.max_priority_decay < 1.0:
+            decayed = c51_per._max_priority * float(c51_per.cfg.max_priority_decay)
+            torch.maximum(decayed, batch_max, out=c51_per._max_priority)
+        else:
+            torch.maximum(c51_per._max_priority, batch_max, out=c51_per._max_priority)
+        c51_per._priority_updates += 1
 
     def manifest(self) -> dict[str, Any]:
         return {

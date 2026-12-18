@@ -2194,13 +2194,14 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
                                 if async_to_bridge is not None:
-                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                    async_to_bridge.update_c51_per_priorities_protected(
                                         replay_buffer.c51_per, sample_losses
                                     )
-                                replay_buffer.c51_per.update_priorities(
-                                    replay_buffer.c51_per.last_chosen_indices,
-                                    sample_losses,
-                                )
+                                else:
+                                    replay_buffer.c51_per.update_priorities(
+                                        replay_buffer.c51_per.last_chosen_indices,
+                                        sample_losses,
+                                    )
                         if prof is not None:
                             prof.mark_end("learner_update")
                         ev_learner_done.record(learner_stream)
@@ -2339,13 +2340,14 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
                                 if async_to_bridge is not None:
-                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                    async_to_bridge.update_c51_per_priorities_protected(
                                         replay_buffer.c51_per, sample_losses
                                     )
-                                replay_buffer.c51_per.update_priorities(
-                                    replay_buffer.c51_per.last_chosen_indices,
-                                    sample_losses,
-                                )
+                                else:
+                                    replay_buffer.c51_per.update_priorities(
+                                        replay_buffer.c51_per.last_chosen_indices,
+                                        sample_losses,
+                                    )
                                 replay_buffer.c51_per.sync_env_max_priority()
                         if async_to_bridge is not None:
                             async_to_bridge.after_stream_join_commit_and_harvest(iteration)
@@ -2382,13 +2384,14 @@ class SingleProcessFlashSACRunner(SonicDoubleBufferRunner):
                             sample_losses = learner.last_critic_cycle_sample_losses()
                             if sample_losses is not None:
                                 if async_to_bridge is not None:
-                                    sample_losses = async_to_bridge.protect_c51_per_priorities(
+                                    async_to_bridge.update_c51_per_priorities_protected(
                                         replay_buffer.c51_per, sample_losses
                                     )
-                                replay_buffer.c51_per.update_priorities(
-                                    replay_buffer.c51_per.last_chosen_indices,
-                                    sample_losses,
-                                )
+                                else:
+                                    replay_buffer.c51_per.update_priorities(
+                                        replay_buffer.c51_per.last_chosen_indices,
+                                        sample_losses,
+                                    )
                                 replay_buffer.c51_per.sync_env_max_priority()
                         if async_to_bridge is not None:
                             async_to_bridge.after_stream_join_commit_and_harvest(iteration)

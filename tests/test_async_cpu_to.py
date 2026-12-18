@@ -1097,3 +1097,61 @@ def test_prior_ring_cuda_graph_zero_recaptures_during_ratio_annealing() -> None:
     assert m["mix_graph_captures"] == 1
     assert m["mix_graph_recaptures"] == 0
     assert m["mix_graph_replays"] == 9
+
+
+def test_update_c51_per_priorities_protected_preserves_decay_and_unmixed_priorities() -> None:
+    """Regression test: PriorRing-protected tail rows must NOT latch C51-PER _max_priority."""
+    from flashmimic.algorithms.c51_per import C51PERConfig, C51PrioritizedSampler
+    from flashmimic.plugins.async_cpu_to.gpu_bridge import AsyncCpuToGpuBridge
+
+    b, u, p = 20, 2, 4
+    c51 = C51PrioritizedSampler(
+        capacity=128,
+        batch_size=b,
+        updates_per_step=u,
+        cfg=C51PERConfig(
+            enabled=True,
+            k_cand=2,
+            init_priority=50.0,
+            max_priority_decay=0.95,
+            max_priority_clip=1000.0,
+        ),
+        device="cpu",
+        seed=0,
+        use_cudagraph=False,
+    )
+    # Create minimal stub bridge instance holding only the PER-protection state
+    bridge = object.__new__(AsyncCpuToGpuBridge)
+    bridge.batch_size = b
+    bridge.updates_per_step = u
+    bridge._last_prior_per_update = p
+    bridge._per_protect_key = None
+    bridge._per_protect_mask = None
+    bridge._per_existing_buf = None
+    bridge._per_protected_buf = None
+    bridge._per_zero_buf = None
+
+    chosen = torch.arange(u * b, dtype=torch.int64)
+    c51._last_chosen_indices.copy_(chosen)
+    # Tail rows [16:20] and [36:40] start at max priority 50.0 (simulating newly-pushed rows)
+    c51.priorities.fill_(50.0)
+    c51._max_priority.fill_(50.0)
+
+    # Unmixed main-ring rows have low TD loss 3.0; PriorRing-overwritten tail rows have huge loss 999.0
+    losses = torch.full((u, b), 3.0, dtype=torch.float32)
+    losses[:, b - p :] = 999.0
+    flat_losses = losses.reshape(-1)
+
+    for _ in range(30):
+        bridge.update_c51_per_priorities_protected(c51, flat_losses)
+
+    # 1. Protected tail rows kept their exact existing priority (50.0), NOT overwritten by 999.0
+    tail_idx = torch.cat([torch.arange(16, 20), torch.arange(36, 40)])
+    np.testing.assert_allclose(c51.priorities[tail_idx].numpy(), 50.0, atol=1e-6)
+    # 2. Unmixed main-ring rows updated cleanly to 3.0
+    main_idx = torch.cat([torch.arange(0, 16), torch.arange(20, 36)])
+    np.testing.assert_allclose(c51.priorities[main_idx].numpy(), 3.0, atol=1e-6)
+    # 3. Running _max_priority decayed cleanly by 0.95^30 (~10.73), NOT latched at 50.0!
+    expected_max = 50.0 * (0.95**30)
+    assert abs(float(c51._max_priority.item()) - expected_max) < 1e-4
+    assert c51._priority_updates == 30
