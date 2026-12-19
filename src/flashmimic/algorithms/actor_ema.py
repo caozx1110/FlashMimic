@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Sequence
 from typing import Any
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 
 class ActorEMA:
@@ -128,8 +130,18 @@ def actor_state_for_ema(
 
 def average_actor_states_swa(
     states: Sequence[dict[str, torch.Tensor]],
+    *,
+    actor: nn.Module | None = None,
+    reproject_hyperspherical: bool = True,
+    eps: float = 1e-8,
 ) -> dict[str, torch.Tensor]:
-    """Compute unweighted Stochastic Weight Averaging (SWA) over actor state dicts."""
+    """Compute unweighted FP64 Stochastic Weight Averaging (SWA) over actor state dicts.
+
+    When ``reproject_hyperspherical=True`` (default), re-projects hyperspherical
+    ``UnitLinear`` / SimBaV2 weight rows back onto the unit sphere after arithmetic
+    averaging—via ``actor.normalize_parameters()`` when an actor template is supplied,
+    or directly on 2D ``*.w.weight`` tensors matching ``UnitLinear.normalize_parameters()``.
+    """
     if not states:
         raise ValueError("SWA requires at least one actor state_dict")
     keys = set(states[0].keys())
@@ -142,8 +154,27 @@ def average_actor_states_swa(
         if t0.is_floating_point():
             acc = torch.zeros_like(t0, dtype=torch.float64, device="cpu")
             for s in states:
-                acc += s[key].detach().to(device="cpu", dtype=torch.float64)
+                val = s[key].detach().to(device="cpu", dtype=torch.float64)
+                if not bool(torch.isfinite(val).all()):
+                    raise ValueError(f"Non-finite tensor in SWA state_dict key {key!r}")
+                acc += val
             averaged[key] = (acc / n).to(dtype=t0.dtype)
         else:
             averaged[key] = states[-1][key].detach().cpu().clone()
+
+    if not reproject_hyperspherical:
+        return averaged
+
+    if actor is not None:
+        if not hasattr(actor, "normalize_parameters"):
+            raise TypeError("SWA actor template must implement normalize_parameters()")
+        template = copy.deepcopy(actor).to(device="cpu")
+        template.load_state_dict(averaged, strict=True)
+        template.normalize_parameters()
+        return {k: v.detach().cpu().clone() for k, v in template.state_dict().items()}
+
+    for key, tensor in list(averaged.items()):
+        if key.endswith(".w.weight") and tensor.ndim == 2 and tensor.is_floating_point():
+            t64 = tensor.to(dtype=torch.float64)
+            averaged[key] = F.normalize(t64, dim=-1, eps=float(eps)).to(dtype=tensor.dtype)
     return averaged

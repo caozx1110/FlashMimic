@@ -15,7 +15,7 @@
           <geom type="sphere" size="0.005" priority="1" friction="0.6" condim="3"/>
         </default>
         <default class="foot_capsule">
-          <geom type="capsule" size="0.01" friction="0.6" condim="3"/>
+          <geom type="capsule" size="0.01" priority="1" friction="0.6" condim="3"/>
         </default>
       </default>
       <site group="5" rgba="1 0 0 1"/>

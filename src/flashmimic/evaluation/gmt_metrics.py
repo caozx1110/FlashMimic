@@ -38,6 +38,19 @@ SUM_FIELDS = (
     "fm_d2", "fm_d", "fm_pck", "mpjpe_l", "mpjpe_g", "root_drift", "root_dz",
     "evel", "eacc",
 )  # fmt: skip
+GMT_SUMMARY_KEYS = (
+    "mpjpe_l_mm",
+    "mpjpe_g_mm",
+    "fm_mpjpe_mm",
+    "fm_rmse_mm",
+    "pck50_pct",
+    "bodyori_deg",
+    "root_drift_mean_mm",
+    "wrist_pos_mm",
+    "ankle_pos_mm",
+    "evel_mm_per_frame",
+    "eacc_mm_per_frame2",
+)
 
 
 def quat_wxyz_to_mat(q: torch.Tensor) -> torch.Tensor:
@@ -185,6 +198,36 @@ class GMTAccumulator:
             out[f"pos_mm.{name}"] = bp[:, i]
             out[f"ori_deg.{name}"] = bo[:, i]
         return {k: v.cpu().numpy() for k, v in out.items()}
+
+    def macro_summary(self, per_clip_metrics: dict[str, np.ndarray] | None = None) -> dict[str, float]:
+        """Unweighted macro mean across clips for all summary GMT metrics."""
+        metrics = self.per_clip() if per_clip_metrics is None else per_clip_metrics
+        return {key: round(float(metrics[key].mean()), 4) for key in GMT_SUMMARY_KEYS}
+
+    def micro_summary(self) -> dict[str, float]:
+        """Frame-weighted micro mean across all evaluated frames."""
+        total_frames = float(max(int(self.frames.sum().item()), 1))
+        total_acc = float(max(int(self.n_acc.sum().item()), 1))
+        deg = 180.0 / math.pi
+        fm_denom = total_frames * float(len(FM_BODIES))
+        out = {
+            "mpjpe_l_mm": float(self.sums["mpjpe_l"].sum().item()) / total_frames * 1000.0,
+            "mpjpe_g_mm": float(self.sums["mpjpe_g"].sum().item()) / total_frames * 1000.0,
+            "fm_mpjpe_mm": float(self.sums["fm_d"].sum().item()) / fm_denom * 1000.0,
+            "fm_rmse_mm": math.sqrt(float(self.sums["fm_d2"].sum().item()) / fm_denom) * 1000.0,
+            "pck50_pct": float(self.sums["fm_pck"].sum().item()) / fm_denom * 100.0,
+            "bodyori_deg": float(self.body_ori.sum().item()) / (total_frames * 14.0) * deg,
+            "root_drift_mean_mm": float(self.sums["root_drift"].sum().item()) / total_frames * 1000.0,
+            "wrist_pos_mm": float(self.body_pos[:, list(WRISTS)].sum().item())
+            / (total_frames * float(len(WRISTS)))
+            * 1000.0,
+            "ankle_pos_mm": float(self.body_pos[:, list(ANKLES)].sum().item())
+            / (total_frames * float(len(ANKLES)))
+            * 1000.0,
+            "evel_mm_per_frame": float(self.sums["evel"].sum().item()) / total_frames * 1000.0,
+            "eacc_mm_per_frame2": float(self.sums["eacc"].sum().item()) / total_acc * 1000.0,
+        }
+        return {key: round(out[key], 4) for key in GMT_SUMMARY_KEYS}
 
 
 def write_csv(path, names, columns: dict[str, np.ndarray], extra: dict[str, np.ndarray] | None = None):

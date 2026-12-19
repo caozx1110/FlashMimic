@@ -375,9 +375,16 @@ def load_actor_and_config(
         cfg = run_doc["config"] if "config" in run_doc else run_doc
         use_obs_norm = bool(cfg["algo"].get("obs_normalization", True))
         if use_obs_norm:
-            norm_sd = raw["obs_normalizer"]
+            norm_sd = raw.get("obs_normalizer")
+            if not isinstance(norm_sd, Mapping) or "_mean" not in norm_sd or (
+                "_std" not in norm_sd and "_var" not in norm_sd
+            ):
+                raise ValueError(
+                    "obs_normalization is enabled in config, but actor pack is missing obs_normalizer statistics"
+                )
+            std = norm_sd["_std"] if "_std" in norm_sd else torch.sqrt(norm_sd["_var"].clamp_min(0.0))
             obs_norm: nn.Module = FrozenEmpiricalNorm(
-                mean=norm_sd["_mean"], std=norm_sd["_std"], eps=1e-2
+                mean=norm_sd["_mean"], std=std, eps=1e-2
             )
             obs_norm_count = int(norm_sd["count"].item()) if "count" in norm_sd else None
         else:
@@ -472,6 +479,7 @@ def _verify_onnx_parity(
     num_samples: int,
     seed: int = 20261216,
     multi_output: bool = False,
+    atol: float = 1e-5,
 ) -> dict[str, Any]:
     import onnxruntime as ort
 
@@ -501,31 +509,46 @@ def _verify_onnx_parity(
             pt_out = policy_module(x_t)
             pt_list = list(pt_out) if multi_output else [pt_out]
             ort_list = sess.run(None, {"obs": x_np})
+            if len(pt_list) != len(ort_list) or len(out_names) != len(ort_list):
+                raise RuntimeError(
+                    f"ONNX output count mismatch: names={len(out_names)}, pt={len(pt_list)}, ort={len(ort_list)}"
+                )
             for name, pt_v, ort_v in zip(out_names, pt_list, ort_list, strict=True):
                 pt_arr = pt_v.detach().cpu().numpy()
+                if not np.isfinite(pt_arr).all():
+                    raise RuntimeError(f"PyTorch output {name!r} is non-finite during Gate 1 parity check")
+                if not np.isfinite(ort_v).all():
+                    raise RuntimeError(f"ONNX output {name!r} is non-finite during Gate 1 parity check")
+                if name == "actions" and float(np.abs(ort_v).max()) > 1.0 + 1e-6:
+                    raise RuntimeError("ONNX actions violated [-1, 1] finite contract")
                 diff = np.abs(pt_arr - ort_v)
                 max_abs = float(diff.max())
                 denom = np.maximum(np.abs(pt_arr), 1e-6)
                 max_rel = float((diff / denom).max())
+                if not (math.isfinite(max_abs) and math.isfinite(max_rel)):
+                    raise RuntimeError(f"Non-finite parity diff on ONNX output {name!r}")
                 max_abs_by_out[name] = max(max_abs_by_out[name], max_abs)
                 max_rel_by_out[name] = max(max_rel_by_out[name], max_rel)
-                if name == "actions":
-                    if not (np.isfinite(ort_v).all() and float(np.abs(ort_v).max()) <= 1.0 + 1e-6):
-                        raise RuntimeError("ONNX actions violated [-1, 1] finite contract")
 
+    all_within_tol = bool(max_abs_by_out) and all(
+        math.isfinite(err) and err < float(atol) for err in max_abs_by_out.values()
+    )
     return {
         "num_samples": num_samples,
+        "atol": float(atol),
         "onnx_inputs": [{"name": i.name, "shape": list(i.shape), "type": i.type} for i in sess.get_inputs()],
         "onnx_outputs": [{"name": o.name, "shape": list(o.shape), "type": o.type} for o in sess.get_outputs()],
         "max_abs_err": max_abs_by_out,
         "max_rel_err": max_rel_by_out,
-        "gate1_random_pass": max_abs_by_out["actions"] < 1e-5,
+        "gate1_random_pass": all_within_tol,
     }
 
 
 def _build_deploy_yaml(
     decoder_cfg: ActionDecoderConfig,
     run_doc: Mapping[str, Any],
+    *,
+    hip_pitch_139nm: bool = False,
 ) -> dict[str, Any]:
     """Build unitree_rl_lab-compatible deploy.yaml with exact SONIC model-12 parameters."""
     env_cfg = run_doc["config"]["env"] if "config" in run_doc else run_doc["env"]
@@ -632,6 +655,7 @@ def _build_deploy_yaml(
                 "joint_limit_high_sdk": [float(x) for x in SONIC_JOINT_LIMIT_HIGH_SDK],
                 "enable_torque_guard": True,
                 "torque_guard_ratio": 0.90,
+                "use_hw_88nm_hip_pitch_limit": not bool(hip_pitch_139nm),
                 "torque_limit_sonic_model12_sdk": [float(x) for x in SONIC_TORQUE_LIMIT_SDK],
                 "torque_limit_g1_hw_88nm_hip_pitch_sdk": [float(x) for x in G1_HW_TORQUE_LIMIT_SDK],
                 "bad_orientation_limit_rad": 1.0,
@@ -796,6 +820,11 @@ def main(argv: list[str] | None = None) -> int:
         default=128,
         help="Number of random 1749D inputs for immediate Gate 1 ONNX verification",
     )
+    parser.add_argument(
+        "--hip-pitch-139nm",
+        action="store_true",
+        help="Opt-in to 139 Nm SONIC model-12 hip-pitch torque limit instead of standard 88 Nm G1 hardware limit",
+    )
     args = parser.parse_args(argv)
 
     torch.set_num_threads(2)
@@ -861,7 +890,11 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"Gate 1 random parity failed for policy_with_decoder.onnx: {gate1_decoder}")
 
     deploy_yaml_path = params_dir / "deploy.yaml"
-    deploy_doc = _build_deploy_yaml(decoder_cfg, run_doc)
+    deploy_doc = _build_deploy_yaml(
+        decoder_cfg,
+        run_doc,
+        hip_pitch_139nm=bool(args.hip_pitch_139nm),
+    )
     deploy_yaml_path.write_text(
         yaml.safe_dump(deploy_doc, sort_keys=False, default_flow_style=None, width=120),
         encoding="utf-8",
@@ -910,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
             "normalized_action_gain_max_gate": decoder_cfg.normalized_action_gain_max_gate,
             "reference_velocity_feedforward": decoder_cfg.reference_velocity_feedforward,
             "action_clip_value": decoder_cfg.action_clip_value,
+            "use_hw_88nm_hip_pitch_limit": not bool(args.hip_pitch_139nm),
         },
         "source_meta": {k: v for k, v in load_meta.items() if k != "validation"},
         "gate1_policy_random": gate1_policy,

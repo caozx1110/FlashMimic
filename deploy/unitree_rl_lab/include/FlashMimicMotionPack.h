@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -73,6 +74,14 @@ public:
             if (err_msg) *err_msg = "Invalid motion pack magic or version in: " + path;
             return false;
         }
+        if (hdr.num_frames == 0u) {
+            if (err_msg) *err_msg = "Motion pack contains zero frames: " + path;
+            return false;
+        }
+        if (!std::isfinite(hdr.fps) || hdr.fps <= 0.0f) {
+            if (err_msg) *err_msg = "Motion pack has non-positive or non-finite fps: " + path;
+            return false;
+        }
         if (hdr.num_joints != kNumJoints || hdr.goal_dim != kGoalDim || hdr.record_floats != kRecordFloats) {
             if (err_msg) *err_msg = "Unexpected FBM1 geometry in: " + path;
             return false;
@@ -85,13 +94,23 @@ public:
             return false;
         }
 
-        data_.resize(static_cast<size_t>(hdr.num_frames) * kRecordFloats);
-        if (!ifs.read(reinterpret_cast<char*>(data_.data()),
-                      static_cast<std::streamsize>(data_.size() * sizeof(float)))) {
+        std::vector<float> payload(static_cast<size_t>(hdr.num_frames) * kRecordFloats);
+        if (!ifs.read(reinterpret_cast<char*>(payload.data()),
+                      static_cast<std::streamsize>(payload.size() * sizeof(float)))) {
             if (err_msg) *err_msg = "Failed to read FBM1 float32 payload: " + path;
             return false;
         }
+        for (size_t idx = 0; idx < payload.size(); ++idx) {
+            if (!std::isfinite(payload[idx])) {
+                if (err_msg) {
+                    *err_msg = "FBM1 payload contains non-finite float at index " +
+                               std::to_string(idx) + " in: " + path;
+                }
+                return false;
+            }
+        }
 
+        data_ = std::move(payload);
         num_frames_ = hdr.num_frames;
         fps_ = hdr.fps;
         safe_lead_in_frames_ = hdr.safe_lead_in_frames;

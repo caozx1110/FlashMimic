@@ -289,16 +289,17 @@ class ParitySlidingFriction(ManagerTermBase):
             self.buckets = 0.3 + 1.3 * torch.rand(
                 (64,), device=env.rng.device, generator=env.rng.generator
             )
+            # Sample one coherent ground friction bucket per environment and broadcast across all geoms.
             self.bucket_ids = torch.randint(
                 64,
-                (env.num_envs, len(self.geom_ids)),
+                (env.num_envs, 1),
                 device=env.rng.device,
                 generator=env.rng.generator,
             )
             self.values = OfficialPartialPhysics._default(
                 self.defaults, env.num_envs, 2, env.device
             ).clone()
-            self.values[..., 0] = self.buckets[self.bucket_ids]
+            self.values[..., 0] = self.buckets[self.bucket_ids].to(device=env.device)
         self.robot.write_geom_friction_to_sim(
             self.values, geom_ids=self.geom_ids, env_ids=rows, term_name="flashmimic_friction_dr"
         )
