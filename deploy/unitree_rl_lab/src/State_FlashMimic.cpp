@@ -17,14 +17,29 @@ namespace
 {
 
 template <size_t N>
-std::array<float, N> yaml_to_array(const YAML::Node& node, const std::array<float, N>& fallback)
+std::array<float, N> yaml_to_array_strict(
+    const YAML::Node& node,
+    const std::array<float, N>& fallback,
+    const char* field_name)
 {
-    if (!node || !node.IsSequence() || node.size() != N) {
+    if (!node || node.IsNull()) {
         return fallback;
+    }
+    if (!node.IsSequence() || node.size() != N) {
+        throw std::runtime_error(
+            std::string("State_FlashMimic deploy.yaml field '") + field_name +
+            "' must be a sequence of length " + std::to_string(N) +
+            " (got size " + std::to_string(node.IsSequence() ? node.size() : 0) + ")");
     }
     std::array<float, N> out{};
     for (size_t i = 0; i < N; ++i) {
-        out[i] = node[i].as<float>();
+        const float val = node[i].as<float>();
+        if (!std::isfinite(val)) {
+            throw std::runtime_error(
+                std::string("State_FlashMimic deploy.yaml field '") + field_name +
+                "' has non-finite entry at index " + std::to_string(i));
+        }
+        out[i] = val;
     }
     return out;
 }
@@ -102,16 +117,29 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
 void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cfg)
 {
     step_dt_ = deploy_cfg["step_dt"] ? deploy_cfg["step_dt"].as<float>() : 0.02f;
+    if (!std::isfinite(step_dt_) || step_dt_ <= 0.0f) {
+        throw std::runtime_error("State_FlashMimic deploy.yaml 'step_dt' must be finite and positive");
+    }
 
-    decoder_params_.kp_sdk = yaml_to_array(deploy_cfg["stiffness"], flashmimic::kSonicKpSdk);
-    decoder_params_.kd_sdk = yaml_to_array(deploy_cfg["damping"], flashmimic::kSonicKdSdk);
+    decoder_params_.kp_sdk =
+        yaml_to_array_strict(deploy_cfg["stiffness"], flashmimic::kSonicKpSdk, "stiffness");
+    decoder_params_.kd_sdk =
+        yaml_to_array_strict(deploy_cfg["damping"], flashmimic::kSonicKdSdk, "damping");
+    for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+        if (decoder_params_.kp_sdk[j] <= 0.0f || decoder_params_.kd_sdk[j] < 0.0f) {
+            throw std::runtime_error(
+                "State_FlashMimic deploy.yaml requires kp > 0 and kd >= 0 at joint " + std::to_string(j));
+        }
+    }
 
     // default_joint_pos in deploy.yaml is in policy order (matching unitree_rl_lab).
-    if (deploy_cfg["default_joint_pos"] && deploy_cfg["default_joint_pos"].size() == flashmimic::kNumJoints) {
-        std::array<float, flashmimic::kNumJoints> def_pol{};
+    if (deploy_cfg["default_joint_pos"] && !deploy_cfg["default_joint_pos"].IsNull()) {
+        std::array<float, flashmimic::kNumJoints> fallback_pol{};
         for (size_t i = 0; i < flashmimic::kNumJoints; ++i) {
-            def_pol[i] = deploy_cfg["default_joint_pos"][i].as<float>();
+            fallback_pol[i] = flashmimic::kDefaultJointPosSdk[flashmimic::kJointIdsMap[i]];
         }
+        const auto def_pol = yaml_to_array_strict(
+            deploy_cfg["default_joint_pos"], fallback_pol, "default_joint_pos");
         for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
             decoder_params_.default_joint_pos_sdk[j] = def_pol[flashmimic::kJointToPolicy[j]];
         }
@@ -119,9 +147,10 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
 
     if (deploy_cfg["actions"] && deploy_cfg["actions"]["JointPositionAction"] &&
         deploy_cfg["actions"]["JointPositionAction"]["scale"]) {
-        decoder_params_.action_scale_policy = yaml_to_array(
+        decoder_params_.action_scale_policy = yaml_to_array_strict(
             deploy_cfg["actions"]["JointPositionAction"]["scale"],
-            flashmimic::kSonicActionScalePolicy);
+            flashmimic::kSonicActionScalePolicy,
+            "actions.JointPositionAction.scale");
     }
 
     if (const YAML::Node dec = deploy_cfg["flashmimic_decoder"]) {
@@ -161,18 +190,61 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
             if (safe["joint_limit_margin_rad"]) {
                 decoder_params_.joint_limit_margin_rad = safe["joint_limit_margin_rad"].as<float>();
             }
+            decoder_params_.joint_limit_low_sdk = yaml_to_array_strict(
+                safe["joint_limit_low_sdk"],
+                flashmimic::kJointLimitLowSdk,
+                "flashmimic_decoder.safety.joint_limit_low_sdk");
+            decoder_params_.joint_limit_high_sdk = yaml_to_array_strict(
+                safe["joint_limit_high_sdk"],
+                flashmimic::kJointLimitHighSdk,
+                "flashmimic_decoder.safety.joint_limit_high_sdk");
             if (safe["enable_torque_guard"]) {
                 decoder_params_.enable_torque_guard = safe["enable_torque_guard"].as<bool>();
             }
             if (safe["torque_guard_ratio"]) {
                 decoder_params_.torque_guard_ratio = safe["torque_guard_ratio"].as<float>();
             }
+            decoder_params_.torque_limit_model12_sdk = yaml_to_array_strict(
+                safe["torque_limit_sonic_model12_sdk"],
+                flashmimic::kTorqueLimitModel12Sdk,
+                "flashmimic_decoder.safety.torque_limit_sonic_model12_sdk");
+            decoder_params_.torque_limit_g1_hw_sdk = yaml_to_array_strict(
+                safe["torque_limit_g1_hw_88nm_hip_pitch_sdk"],
+                flashmimic::kTorqueLimitG1HwSdk,
+                "flashmimic_decoder.safety.torque_limit_g1_hw_88nm_hip_pitch_sdk");
             if (safe["use_hw_88nm_hip_pitch_limit"]) {
                 decoder_params_.use_hw_88nm_hip_pitch_limit = safe["use_hw_88nm_hip_pitch_limit"].as<bool>();
             }
             if (safe["bad_orientation_limit_rad"]) {
                 decoder_params_.bad_orientation_limit_rad = safe["bad_orientation_limit_rad"].as<float>();
             }
+        }
+    }
+
+    if (!std::isfinite(decoder_params_.joint_limit_margin_rad) || decoder_params_.joint_limit_margin_rad < 0.0f) {
+        throw std::runtime_error("State_FlashMimic deploy.yaml 'joint_limit_margin_rad' must be finite and >= 0");
+    }
+    if (!std::isfinite(decoder_params_.torque_guard_ratio) || decoder_params_.torque_guard_ratio <= 0.0f) {
+        throw std::runtime_error("State_FlashMimic deploy.yaml 'torque_guard_ratio' must be finite and > 0");
+    }
+    if (!std::isfinite(decoder_params_.bad_orientation_limit_rad) || decoder_params_.bad_orientation_limit_rad <= 0.0f) {
+        throw std::runtime_error("State_FlashMimic deploy.yaml 'bad_orientation_limit_rad' must be finite and > 0");
+    }
+    for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+        const float lo = decoder_params_.joint_limit_low_sdk[j] +
+                         (decoder_params_.enable_joint_limit_clamp ? decoder_params_.joint_limit_margin_rad : 0.0f);
+        const float hi = decoder_params_.joint_limit_high_sdk[j] -
+                         (decoder_params_.enable_joint_limit_clamp ? decoder_params_.joint_limit_margin_rad : 0.0f);
+        if (lo > hi) {
+            throw std::runtime_error(
+                "State_FlashMimic deploy.yaml joint_limit_low_sdk > joint_limit_high_sdk (after margin) at joint " +
+                std::to_string(j));
+        }
+        if (decoder_params_.torque_limit_model12_sdk[j] <= 0.0f ||
+            decoder_params_.torque_limit_g1_hw_sdk[j] <= 0.0f) {
+            throw std::runtime_error(
+                "State_FlashMimic deploy.yaml torque limits must be strictly positive at joint " +
+                std::to_string(j));
         }
     }
 }
@@ -241,11 +313,36 @@ void State_FlashMimic::enter()
     motion_finished_.store(false, std::memory_order_release);
     fault_triggered_.store(false, std::memory_order_release);
 
-    const uint32_t lead_in_steps = static_cast<uint32_t>(std::round(lead_in_duration_s_ / step_dt_));
-    telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + lead_in_steps + 64);
+    // Seed target_q_sdk_ synchronously from the actual startup posture (guarded) before
+    // spawning policy_thread_ so run() never snaps toward default_joint_pos_sdk on tick 0.
+    {
+        std::array<float, flashmimic::kNumJoints> q_init{};
+        std::array<float, flashmimic::kNumJoints> dq_init{};
+        {
+            std::lock_guard<std::mutex> lock(lowstate->mutex_);
+            for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+                q_init[j] = lowstate->msg_.motor_state()[j].q();
+                dq_init[j] = lowstate->msg_.motor_state()[j].dq();
+            }
+        }
+        const auto init_safe = controller_->clamp_and_verify_target_sdk(q_init, q_init, dq_init);
+        if (!init_safe.ok) {
+            spdlog::error(
+                "[State_FlashMimic:{}] Startup posture failed safety verification on joint {}; entering Passive.",
+                state_name_, init_safe.fault_joint);
+            fault_triggered_.store(true, std::memory_order_release);
+            return;
+        }
+        std::lock_guard<std::mutex> lock(cmd_mtx_);
+        target_q_sdk_ = init_safe.joint_pos_target_sdk;
+    }
+
+    const uint32_t configured_lead_in_steps =
+        static_cast<uint32_t>(std::round(lead_in_duration_s_ / step_dt_));
+    telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + configured_lead_in_steps + 256);
 
     policy_thread_running_.store(true, std::memory_order_release);
-    policy_thread_ = std::thread([this, lead_in_steps]() {
+    policy_thread_ = std::thread([this, configured_lead_in_steps]() {
         using clock = std::chrono::steady_clock;
         const auto dt = std::chrono::duration_cast<clock::duration>(
             std::chrono::duration<double>(step_dt_));
@@ -272,28 +369,45 @@ void State_FlashMimic::enter()
         std::array<float, flashmimic::kNumJoints> dq_sdk{};
         read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
 
-        // Phase A: Cosine-eased lead-in from current posture to motion frame 0 (safe neutral transition).
+        // Phase A: Cosine-eased lead-in from actual startup posture to motion frame 0.
+        // Duration enforces exact cosine peak velocity <= 0.8 rad/s (min 50 frames) from q0_start,
+        // and EVERY lead-in target passes through the unified final command safety checker.
         const auto frame0 = motion_pack_.frame(0);
-        std::array<float, flashmimic::kNumJoints> q0_start = q_sdk;
+        const std::array<float, flashmimic::kNumJoints> q0_start = q_sdk;
         std::array<float, flashmimic::kNumJoints> q0_ref_sdk{};
         for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
             q0_ref_sdk[j] = frame0.q_ref_policy[flashmimic::kJointToPolicy[j]];
         }
+        const uint32_t required_lead_in_steps =
+            flashmimic::compute_safe_lead_in_steps(q0_start, q0_ref_sdk, step_dt_);
+        const uint32_t lead_in_steps = std::max(configured_lead_in_steps, required_lead_in_steps);
+
         for (uint32_t s = 0; s < lead_in_steps && policy_thread_running_.load(std::memory_order_acquire); ++s) {
+            read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
             const float u = static_cast<float>(s + 1) / static_cast<float>(lead_in_steps);
-            const float alpha = 0.5f * (1.0f - std::cos(static_cast<float>(M_PI) * u));
+            const float alpha =
+                0.5f * (1.0f - std::cos(static_cast<float>(flashmimic::kPiDouble) * u));
             std::array<float, flashmimic::kNumJoints> q_blend{};
             for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
                 q_blend[j] = (1.0f - alpha) * q0_start[j] + alpha * q0_ref_sdk[j];
             }
+            const auto safe = controller_->clamp_and_verify_target_sdk(q_blend, q_sdk, dq_sdk);
+            if (!safe.ok) {
+                spdlog::error(
+                    "[State_FlashMimic:{}] Lead-in command safety fault on joint {} at step {}/{}; entering Passive.",
+                    state_name_, safe.fault_joint, s, lead_in_steps);
+                fault_triggered_.store(true, std::memory_order_release);
+                break;
+            }
             {
                 std::lock_guard<std::mutex> lock(cmd_mtx_);
-                target_q_sdk_ = q_blend;
+                target_q_sdk_ = safe.joint_pos_target_sdk;
             }
             std::this_thread::sleep_until(next_tick);
             next_tick += dt;
         }
-        if (!policy_thread_running_.load(std::memory_order_acquire)) {
+        if (fault_triggered_.load(std::memory_order_acquire) ||
+            !policy_thread_running_.load(std::memory_order_acquire)) {
             return;
         }
 
@@ -322,9 +436,10 @@ void State_FlashMimic::enter()
             float infer_ms = 0.0f;
             const auto norm_action = run_onnx_inference(obs, infer_ms);
             const auto decoded = controller_->decode_action(norm_action, obs, q_sdk, dq_sdk);
-            if (!decoded.finite_ok) {
-                spdlog::error("[State_FlashMimic:{}] Non-finite policy output at step {}; entering Passive.",
-                              state_name_, step_idx);
+            if (!decoded.finite_ok || decoded.safety_fault) {
+                spdlog::error(
+                    "[State_FlashMimic:{}] Command safety/finiteness fault (joint {}) at step {}; entering Passive.",
+                    state_name_, decoded.fault_joint, step_idx);
                 fault_triggered_.store(true, std::memory_order_release);
                 break;
             }

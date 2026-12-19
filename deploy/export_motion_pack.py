@@ -355,10 +355,12 @@ def _export_single_pack(
         root_pos, root_quat, root_lin_vel, root_ang_vel, q_pol, dq_pol, frame_step=1
     )
 
-    # Safe neutral-stance lead-in recommendation: limit ramp joint velocity <= 0.8 rad/s.
+    # Safe neutral-stance cosine lead-in recommendation:
+    # Cosine easing q(u) = q0 + 0.5*(1 - cos(pi*u))*dq has peak velocity pi*|dq| / (2*T).
+    # Require pi * max(|dq|) / (2 * T) <= 0.8 rad/s -> frames >= ceil(pi * max_dq / (2 * 0.8 * dt)).
     delta_from_stand = np.abs(q_sdk[0] - SONIC_DEFAULT_JOINT_POS_SDK)
     max_delta_stand = float(delta_from_stand.max())
-    recommended_lead_in_frames = max(50, int(math.ceil(max_delta_stand / 0.8 * fps)))
+    recommended_lead_in_frames = max(50, int(math.ceil((math.pi * max_delta_stand) / (2.0 * 0.8) * fps)))
     rpy_deg = np.degrees(quat_to_rpy_xyz(root_quat))
     tilt_deg = np.degrees(
         np.arccos(np.clip(1.0 - 2.0 * (root_quat[:, 1] ** 2 + root_quat[:, 2] ** 2), -1.0, 1.0))

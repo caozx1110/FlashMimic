@@ -77,6 +77,8 @@ def _max_abs_diff(a: torch.Tensor, b: torch.Tensor) -> float:
         if torch.equal(a, b):
             return 0.0
         return float((a.to(torch.int64) - b.to(torch.int64)).abs().max().item())
+    if not bool(torch.isfinite(a).all() & torch.isfinite(b).all()):
+        return float("inf")
     if torch.equal(a, b):
         return 0.0
     return float((a - b).abs().max().item())
@@ -795,6 +797,7 @@ class ReadBoundaryGraph:
                 self._init_stationary_packet()
                 self._capture_warp_kinematics()
                 self._capture_gather_if_needed()
+                first_replay = True
 
         if self.shadow or first_replay:
             self._shadow_refresh(run_kinematics=True)
@@ -865,6 +868,11 @@ class ReadBoundaryGraph:
             diff = _max_abs_diff(actual_val, ref_val)
             max_diff = max(max_diff, diff)
             if key == "body_lin_vel_w":
+                if not math.isfinite(diff):
+                    raise AssertionError(
+                        f"[read_boundary] non-finite shadow tensor on '{key}' "
+                        f"(run_kinematics={run_kinematics}): max_abs_diff={diff}"
+                    )
                 if diff > 0.0:
                     denom = ref_val.abs().clamp_min(1.0)
                     rel = float(((actual_val - ref_val).abs() / denom).max().item())

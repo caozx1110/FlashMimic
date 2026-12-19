@@ -26,6 +26,9 @@ namespace flashmimic
 
 constexpr size_t kActorObsDim = 1749;
 constexpr size_t kHistoryLength = 10;
+constexpr double kPiDouble = 3.14159265358979323846;
+constexpr float kDefaultMaxLeadInVelRadS = 0.8f;
+constexpr uint32_t kMinLeadInSteps = 50u;
 
 // Exact policy -> SDK index map (identical to unitree_rl_lab joint_ids_map & SONIC_POLICY_TO_JOINT).
 constexpr std::array<int, kNumJoints> kJointIdsMap = {
@@ -235,6 +238,41 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// Lead-In Duration Helper (Exact Cosine Peak Velocity <= 0.8 rad/s)
+// ---------------------------------------------------------------------------
+
+// Cosine blend q(u) = q_start + 0.5 * (1 - cos(pi * u)) * (q_target - q_start), u in [0, 1],
+// has continuous peak speed pi * |dq| / (2 * T) and discrete peak speed
+// |dq| / dt * sin(pi / (2 * N)) <= pi * |dq| / (2 * N * dt).
+// Choosing N >= ceil(pi * max_dq / (2 * max_vel_rad_s * step_dt)) guarantees both <= max_vel_rad_s.
+inline uint32_t compute_safe_lead_in_steps(
+    const std::array<float, kNumJoints>& q_start_sdk,
+    const std::array<float, kNumJoints>& q_target_sdk,
+    float step_dt,
+    float max_vel_rad_s = kDefaultMaxLeadInVelRadS,
+    uint32_t min_steps = kMinLeadInSteps)
+{
+    double max_dq = 0.0;
+    for (size_t j = 0; j < kNumJoints; ++j) {
+        if (!std::isfinite(q_start_sdk[j]) || !std::isfinite(q_target_sdk[j])) {
+            return min_steps;
+        }
+        const double dq = std::fabs(
+            static_cast<double>(q_target_sdk[j]) - static_cast<double>(q_start_sdk[j]));
+        if (dq > max_dq) {
+            max_dq = dq;
+        }
+    }
+    if (!std::isfinite(step_dt) || step_dt <= 0.0f || !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f) {
+        return min_steps;
+    }
+    const double needed = std::ceil(
+        (kPiDouble * max_dq) / (2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt)));
+    const uint32_t computed = (needed > 0.0) ? static_cast<uint32_t>(needed) : 0u;
+    return std::max(min_steps, computed);
+}
+
+// ---------------------------------------------------------------------------
 // Decoder & Safety Configuration
 // ---------------------------------------------------------------------------
 
@@ -255,13 +293,26 @@ struct DecoderParams
     float joint_limit_margin_rad = 0.02f;
     bool enable_torque_guard = false;
     float torque_guard_ratio = 0.90f;
-    bool use_hw_88nm_hip_pitch_limit = false;
+    bool use_hw_88nm_hip_pitch_limit = true;
     float bad_orientation_limit_rad = 1.0f;
 
     std::array<float, kNumJoints> default_joint_pos_sdk = kDefaultJointPosSdk;
     std::array<float, kNumJoints> action_scale_policy = kSonicActionScalePolicy;
     std::array<float, kNumJoints> kp_sdk = kSonicKpSdk;
     std::array<float, kNumJoints> kd_sdk = kSonicKdSdk;
+    std::array<float, kNumJoints> joint_limit_low_sdk = kJointLimitLowSdk;
+    std::array<float, kNumJoints> joint_limit_high_sdk = kJointLimitHighSdk;
+    std::array<float, kNumJoints> torque_limit_model12_sdk = kTorqueLimitModel12Sdk;
+    std::array<float, kNumJoints> torque_limit_g1_hw_sdk = kTorqueLimitG1HwSdk;
+};
+
+struct SafeTargetResult
+{
+    std::array<float, kNumJoints> joint_pos_target_sdk{};
+    std::array<float, kNumJoints> estimated_torque_sdk{};
+    bool safety_clamped = false;
+    bool ok = true;
+    int fault_joint = -1;
 };
 
 struct DecodedCommand
@@ -273,6 +324,8 @@ struct DecodedCommand
     std::array<float, kNumJoints> estimated_torque_sdk{};
     bool safety_clamped = false;
     bool finite_ok = true;
+    bool safety_fault = false;
+    int fault_joint = -1;
 };
 
 // ---------------------------------------------------------------------------
@@ -360,6 +413,106 @@ public:
         assemble_obs(ref_frame, out_obs);
     }
 
+    // Unified final command safety checker used by BOTH cosine lead-in and closed-loop RL targets.
+    // Computes the exact intersection [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] when both guards
+    // are enabled. If the intersection is empty (lo > hi) or any input/parameter/output is
+    // non-finite, returns ok=false with fault_joint set rather than allowing torque clamping to
+    // push commands outside joint position limits.
+    SafeTargetResult clamp_and_verify_target_sdk(
+        const std::array<float, kNumJoints>& raw_target_sdk,
+        const std::array<float, kNumJoints>& current_joint_pos_sdk,
+        const std::array<float, kNumJoints>& current_joint_vel_sdk) const
+    {
+        SafeTargetResult res{};
+        const auto& tau_rated =
+            params_.use_hw_88nm_hip_pitch_limit
+                ? params_.torque_limit_g1_hw_sdk
+                : params_.torque_limit_model12_sdk;
+
+        for (size_t j = 0; j < kNumJoints; ++j) {
+            const float q_raw = raw_target_sdk[j];
+            const float q_cur = current_joint_pos_sdk[j];
+            const float dq_cur = current_joint_vel_sdk[j];
+            const float kp = params_.kp_sdk[j];
+            const float kd = params_.kd_sdk[j];
+            const float rated = tau_rated[j];
+            if (!std::isfinite(q_raw) || !std::isfinite(q_cur) || !std::isfinite(dq_cur) ||
+                !std::isfinite(kp) || !std::isfinite(kd) || !std::isfinite(rated) || rated <= 0.0f) {
+                res.ok = false;
+                res.fault_joint = static_cast<int>(j);
+                return res;
+            }
+
+            float lo = -std::numeric_limits<float>::infinity();
+            float hi = std::numeric_limits<float>::infinity();
+
+            if (params_.enable_joint_limit_clamp) {
+                if (!std::isfinite(params_.joint_limit_margin_rad) || params_.joint_limit_margin_rad < 0.0f) {
+                    res.ok = false;
+                    res.fault_joint = static_cast<int>(j);
+                    return res;
+                }
+                const float pos_lo = params_.joint_limit_low_sdk[j] + params_.joint_limit_margin_rad;
+                const float pos_hi = params_.joint_limit_high_sdk[j] - params_.joint_limit_margin_rad;
+                if (!std::isfinite(pos_lo) || !std::isfinite(pos_hi) || pos_lo > pos_hi) {
+                    res.ok = false;
+                    res.fault_joint = static_cast<int>(j);
+                    return res;
+                }
+                lo = std::max(lo, pos_lo);
+                hi = std::min(hi, pos_hi);
+            }
+
+            if (params_.enable_torque_guard) {
+                if (kp <= 0.0f || !std::isfinite(params_.torque_guard_ratio) || params_.torque_guard_ratio <= 0.0f) {
+                    res.ok = false;
+                    res.fault_joint = static_cast<int>(j);
+                    return res;
+                }
+                const float tau_cap = params_.torque_guard_ratio * rated;
+                const float q_tau_lo = q_cur + (kd * dq_cur - tau_cap) / kp;
+                const float q_tau_hi = q_cur + (kd * dq_cur + tau_cap) / kp;
+                if (!std::isfinite(q_tau_lo) || !std::isfinite(q_tau_hi) || q_tau_lo > q_tau_hi) {
+                    res.ok = false;
+                    res.fault_joint = static_cast<int>(j);
+                    return res;
+                }
+                lo = std::max(lo, q_tau_lo);
+                hi = std::min(hi, q_tau_hi);
+            }
+
+            if (lo > hi) {
+                // Disjoint safety intersection [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] = empty.
+                res.ok = false;
+                res.fault_joint = static_cast<int>(j);
+                return res;
+            }
+
+            float q_cmd = q_raw;
+            if (q_cmd < lo) {
+                q_cmd = lo;
+                res.safety_clamped = true;
+            } else if (q_cmd > hi) {
+                q_cmd = hi;
+                res.safety_clamped = true;
+            }
+            if (!std::isfinite(q_cmd)) {
+                res.ok = false;
+                res.fault_joint = static_cast<int>(j);
+                return res;
+            }
+            res.joint_pos_target_sdk[j] = q_cmd;
+            const float tau_raw = kp * (q_cmd - q_cur) - kd * dq_cur;
+            if (!std::isfinite(tau_raw)) {
+                res.ok = false;
+                res.fault_joint = static_cast<int>(j);
+                return res;
+            }
+            res.estimated_torque_sdk[j] = std::clamp(tau_raw, -rated, rated);
+        }
+        return res;
+    }
+
     DecodedCommand decode_action(
         const std::array<float, kNumJoints>& normalized_action_policy,
         const std::array<float, kActorObsDim>& obs,
@@ -370,6 +523,8 @@ public:
         for (size_t i = 0; i < kNumJoints; ++i) {
             if (!std::isfinite(normalized_action_policy[i])) {
                 out.finite_ok = false;
+                out.safety_fault = true;
+                out.fault_joint = static_cast<int>(i);
                 return out;
             }
         }
@@ -410,58 +565,63 @@ public:
                     u_phys += outer;
                 }
             }
+            if (!std::isfinite(u_phys)) {
+                out.finite_ok = false;
+                out.safety_fault = true;
+                out.fault_joint = static_cast<int>(i);
+                return out;
+            }
             out.physical_action_policy[i] = u_phys;
             out.clipped_physical_action_policy[i] =
                 std::clamp(u_phys, -params_.action_clip_value, params_.action_clip_value);
         }
 
-        // CRITICAL: sonic_last_action history stores clipped physical action u_clip in [-20, 20],
-        // NOT raw normalized ONNX output a in [-1, 1].
-        last_physical_action_policy_ = out.clipped_physical_action_policy;
-
-        const auto& tau_rated =
-            params_.use_hw_88nm_hip_pitch_limit ? kTorqueLimitG1HwSdk : kTorqueLimitModel12Sdk;
-
+        std::array<float, kNumJoints> q_raw_sdk{};
         for (size_t j = 0; j < kNumJoints; ++j) {
             const float u_sdk = out.clipped_physical_action_policy[kJointToPolicy[j]];
-            float q_cmd = params_.default_joint_pos_sdk[j] + action_scale_sdk_[j] * u_sdk;
-
-            if (params_.enable_joint_limit_clamp) {
-                const float lo = kJointLimitLowSdk[j] + params_.joint_limit_margin_rad;
-                const float hi = kJointLimitHighSdk[j] - params_.joint_limit_margin_rad;
-                const float clamped = std::clamp(q_cmd, lo, hi);
-                if (clamped != q_cmd) {
-                    out.safety_clamped = true;
-                    q_cmd = clamped;
-                }
-            }
-            if (params_.enable_torque_guard) {
-                const float tau_cap = params_.torque_guard_ratio * tau_rated[j];
-                const float q_lo = current_joint_pos_sdk[j] +
-                                   (params_.kd_sdk[j] * current_joint_vel_sdk[j] - tau_cap) / params_.kp_sdk[j];
-                const float q_hi = current_joint_pos_sdk[j] +
-                                   (params_.kd_sdk[j] * current_joint_vel_sdk[j] + tau_cap) / params_.kp_sdk[j];
-                const float clamped = std::clamp(q_cmd, q_lo, q_hi);
-                if (clamped != q_cmd) {
-                    out.safety_clamped = true;
-                    q_cmd = clamped;
-                }
-            }
-            out.joint_pos_target_sdk[j] = q_cmd;
-            const float tau_raw =
-                params_.kp_sdk[j] * (q_cmd - current_joint_pos_sdk[j]) -
-                params_.kd_sdk[j] * current_joint_vel_sdk[j];
-            out.estimated_torque_sdk[j] = std::clamp(tau_raw, -tau_rated[j], tau_rated[j]);
+            q_raw_sdk[j] = params_.default_joint_pos_sdk[j] + action_scale_sdk_[j] * u_sdk;
         }
 
+        const SafeTargetResult safe =
+            clamp_and_verify_target_sdk(q_raw_sdk, current_joint_pos_sdk, current_joint_vel_sdk);
+        if (!safe.ok) {
+            out.finite_ok = false;
+            out.safety_fault = true;
+            out.fault_joint = safe.fault_joint;
+            return out;
+        }
+
+        out.joint_pos_target_sdk = safe.joint_pos_target_sdk;
+        out.estimated_torque_sdk = safe.estimated_torque_sdk;
+        out.safety_clamped = safe.safety_clamped;
         for (size_t i = 0; i < kNumJoints; ++i) {
             out.joint_pos_target_policy[i] = out.joint_pos_target_sdk[kJointIdsMap[i]];
         }
+
+        // CRITICAL: sonic_last_action history stores the executed clipped physical action in [-20, 20],
+        // NOT raw normalized ONNX output a in [-1, 1]. When safety clamping altered the motor target,
+        // project the post-guard target back to physical action coordinates so the policy's history
+        // matches what was actually commanded on the actuators (preserving exact u_clip when unclamped).
+        if (out.safety_clamped) {
+            for (size_t i = 0; i < kNumJoints; ++i) {
+                const float s_pol = params_.action_scale_policy[i];
+                if (std::isfinite(s_pol) && std::fabs(s_pol) > 1e-12f) {
+                    const float u_exec =
+                        (out.joint_pos_target_policy[i] - default_joint_pos_policy_[i]) / s_pol;
+                    out.clipped_physical_action_policy[i] =
+                        std::clamp(u_exec, -params_.action_clip_value, params_.action_clip_value);
+                }
+            }
+        }
+        last_physical_action_policy_ = out.clipped_physical_action_policy;
         return out;
     }
 
     bool bad_orientation() const
     {
+        if (!std::isfinite(last_gravity_b_[2])) {
+            return true;
+        }
         const float gz = std::clamp(-last_gravity_b_[2], -1.0f, 1.0f);
         return std::fabs(std::acos(gz)) > params_.bad_orientation_limit_rad;
     }

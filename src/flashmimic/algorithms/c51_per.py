@@ -13,9 +13,9 @@ Design highlights (0 host-sync, branch-free GPU execution, CUDA Graph safe):
    O(M) using an L2-resident int32 owner table (zero sorting, zero dynamic
    shapes, zero host sync), and performs exact Gumbel-Top-K resampling without
    replacement: ``score_i = alpha * log(p_i) + Gumbel(0, 1)``, taking top-``B``.
-3. Computes Importance Sampling weights in log-space using a persistent 0-D
-   device tensor ``beta`` annealed linearly on the training-iteration clock:
-   ``w_i = (p_i / p_mean)^{-beta}`` normalized so ``mean(w) == 1.0``.
+3. Computes self-normalized Importance Sampling weights in log-space using a
+   persistent 0-D device tensor ``beta`` annealed linearly on the training-iteration
+   clock: ``w_i = (p_i^alpha / mean(p^alpha))^{-beta}`` normalized so ``mean(w) == 1.0``.
 4. Captures the static-shape GPU resample & priority-update pipelines into
    lightweight thread-local CUDA Graphs so Python/CUDA launch overhead collapses
    to a single ``cudaGraphLaunch`` (~0.15 ms/it total on RTX 4090, <0.10 ms/it
@@ -290,7 +290,7 @@ def gumbel_topk_resample(
             to ``-1e9`` before Top-K so chosen physical indices are strictly
             duplicate-free whenever the candidate pool contains at least
             ``sample_size`` unique indices.
-        is_log_weight_clip: Symmetric clamp on ``-beta * log(p_i / p_mean)``
+        is_log_weight_clip: Symmetric clamp on ``-beta * log(q_eff_i / mean(q_eff))``
             for FP32 numerical safety.
         generator: Optional ``torch.Generator`` on the same device.
         u_precomputed: Optional pre-drawn ``(U, M)`` uniform tensor in ``[1e-6, 1-1e-6]``.
@@ -329,13 +329,13 @@ def gumbel_topk_resample(
     if not (0.0 <= u_mix < 1.0):
         raise ValueError(f"uniform_mix must be in [0.0, 1.0), got {uniform_mix!r}")
 
+    scaled_log_p = float(alpha) * log_cand_p
     gumbel = -torch.log(-torch.log(u))
     if u_mix == 0.0:
-        scores = float(alpha) * log_cand_p + gumbel
+        scores = scaled_log_p + gumbel
         q_eff = None
     else:
         # Mixture proposal P_eff = (1 - u_mix) * P_PER + u_mix * P_uniform (overflow-safe shift).
-        scaled_log_p = float(alpha) * log_cand_p
         shift = scaled_log_p.amax(dim=-1, keepdim=True)
         q_raw = torch.exp(scaled_log_p - shift)
         q_mean = q_raw.mean(dim=-1, keepdim=True).clamp_min(1e-30)
@@ -356,12 +356,13 @@ def gumbel_topk_resample(
     chosen = torch.gather(cand_2d, dim=-1, index=top_pos)
     chosen_p = torch.gather(cand_p, dim=-1, index=top_pos)
     if q_eff is None:
-        chosen_log_p = torch.gather(log_cand_p, dim=-1, index=top_pos)
-        # Importance-sampling weights: w_i = (p_i / p_mean)^{-beta}, normalized so mean(w) == 1.0.
-        log_p_mean = torch.log(chosen_p.mean(dim=-1, keepdim=True).clamp_min(eps))
-        log_ratio = chosen_log_p - log_p_mean
+        # Self-normalized importance-weighted approximation for finite-pool Gumbel-Top-K resampling.
+        chosen_scaled_log_p = torch.gather(scaled_log_p, dim=-1, index=top_pos)
+        log_q_mean = torch.logsumexp(chosen_scaled_log_p, dim=-1, keepdim=True) - math.log(b_size)
+        log_ratio = chosen_scaled_log_p - log_q_mean
     else:
-        # Exact unbiased IS weights for the mixed proposal P_eff: w_i = (q_eff_i / mean(q_eff))^{-beta}.
+        # Self-normalized importance-weighted approximation for finite-pool Gumbel-Top-K resampling
+        # under the mixed proposal P_eff: w_i = (q_eff_i / mean(q_eff))^{-beta}.
         chosen_q_eff = torch.gather(q_eff, dim=-1, index=top_pos)
         log_q_eff = torch.log(chosen_q_eff.clamp_min(1e-30))
         log_q_mean = torch.log(chosen_q_eff.mean(dim=-1, keepdim=True).clamp_min(1e-30))

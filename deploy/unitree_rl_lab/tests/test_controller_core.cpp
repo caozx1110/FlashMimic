@@ -129,12 +129,15 @@ void test_obs_builder_and_decoder()
 void test_safety_guards()
 {
     using namespace flashmimic;
+    DecoderParams default_params{};
+    require(default_params.use_hw_88nm_hip_pitch_limit, "use_hw_88nm_hip_pitch_limit must default to true");
+
     DecoderParams params{};
     params.enable_joint_limit_clamp = true;
     params.joint_limit_margin_rad = 0.02f;
     params.enable_torque_guard = true;
     params.torque_guard_ratio = 0.90f;
-    params.use_hw_88nm_hip_pitch_limit = true;
+    // Rely on default use_hw_88nm_hip_pitch_limit == true
 
     FlashMimicControllerCore core(params);
     std::array<float, kActorObsDim> obs{};
@@ -144,13 +147,76 @@ void test_safety_guards()
     std::array<float, kNumJoints> dq_sdk{};
 
     const auto cmd = core.decode_action(norm_act, obs, q_sdk, dq_sdk);
-    require(cmd.finite_ok && cmd.safety_clamped, "safety guard clamps extreme action");
+    require(cmd.finite_ok && !cmd.safety_fault && cmd.safety_clamped, "safety guard clamps extreme action");
     for (size_t j = 0; j < kNumJoints; ++j) {
         require(cmd.joint_pos_target_sdk[j] >= kJointLimitLowSdk[j] + 0.02f - 1e-5f, "joint lo limit");
         require(cmd.joint_pos_target_sdk[j] <= kJointLimitHighSdk[j] - 0.02f + 1e-5f, "joint hi limit");
         require(std::fabs(cmd.estimated_torque_sdk[j]) <= 0.90f * kTorqueLimitG1HwSdk[j] + 1e-3f,
                 "88Nm torque guard");
     }
+    // Verify post-guard last_physical_action_policy_ consistency with executed target.
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        const int sdk_j = kJointIdsMap[i];
+        const float expected_u = std::clamp(
+            (cmd.joint_pos_target_sdk[sdk_j] - kDefaultJointPosSdk[sdk_j]) / kSonicActionScalePolicy[i],
+            -params.action_clip_value,
+            params.action_clip_value);
+        require(near(core.last_physical_action_policy()[i], expected_u, 1e-4f),
+                "post-guard last_physical_action_policy consistency");
+    }
+
+    // Disjoint [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] must fault cleanly instead of violating limits.
+    // Joint 5 (left_ankle_roll_joint): pos limits [-0.2418, +0.2418], kp=28.501, kd=1.814, tau_cap=45 Nm.
+    // At q_cur = +0.24, dq_cur = +50 rad/s: q_tau_lo = 0.24 + (1.814*50 - 45)/28.501 = +1.843 > pos_hi (+0.2418)!
+    std::array<float, kNumJoints> dq_extreme{};
+    dq_extreme[5] = 50.0f;
+    std::array<float, kNumJoints> q_extreme = kDefaultJointPosSdk;
+    q_extreme[5] = 0.24f;
+    const auto safe_disjoint = core.clamp_and_verify_target_sdk(q_extreme, q_extreme, dq_extreme);
+    require(!safe_disjoint.ok && safe_disjoint.fault_joint == 5,
+            "disjoint pos and torque safety interval must trigger fault on joint 5");
+    const auto prev_last_act = core.last_physical_action_policy();
+    const auto cmd_disjoint = core.decode_action(norm_act, obs, q_extreme, dq_extreme);
+    require(!cmd_disjoint.finite_ok && cmd_disjoint.safety_fault && cmd_disjoint.fault_joint == 5,
+            "decode_action must reject disjoint safety interval");
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        require(near(core.last_physical_action_policy()[i], prev_last_act[i], 1e-6f),
+                "faulted decode_action must not mutate last_physical_action_policy");
+    }
+}
+
+void test_cosine_lead_in_peak_velocity()
+{
+    using namespace flashmimic;
+    // Non-standing startup pose differing by up to 2.2 rad on multiple joints.
+    std::array<float, kNumJoints> q_start = kDefaultJointPosSdk;
+    std::array<float, kNumJoints> q_target = kDefaultJointPosSdk;
+    q_start[0] -= 1.2f;
+    q_target[0] += 1.0f;  // delta = 2.2 rad
+    q_start[3] += 1.5f;
+    q_target[3] -= 0.4f;  // delta = 1.9 rad
+
+    const float step_dt = 0.02f;
+    const uint32_t steps = compute_safe_lead_in_steps(q_start, q_target, step_dt, 0.8f, 50u);
+    require(steps >= 50u, "lead-in minimum 50 frames");
+    // Analytical expectation: ceil(pi * 2.2 / (2 * 0.8 * 0.02)) = ceil(215.984) = 216
+    require(steps == 216u, "exact cosine lead-in frame count");
+
+    std::array<float, kNumJoints> prev = q_start;
+    float max_discrete_vel = 0.0f;
+    for (uint32_t s = 0; s < steps; ++s) {
+        const float u = static_cast<float>(s + 1) / static_cast<float>(steps);
+        const float alpha = 0.5f * (1.0f - std::cos(static_cast<float>(kPiDouble) * u));
+        for (size_t j = 0; j < kNumJoints; ++j) {
+            const float q_curr = (1.0f - alpha) * q_start[j] + alpha * q_target[j];
+            const float vel = std::fabs(q_curr - prev[j]) / step_dt;
+            if (vel > max_discrete_vel) {
+                max_discrete_vel = vel;
+            }
+            prev[j] = q_curr;
+        }
+    }
+    require(max_discrete_vel <= 0.8f + 1e-4f, "cosine lead-in discrete peak velocity <= 0.8 rad/s");
 }
 
 void test_motion_pack_binary_io()
@@ -186,7 +252,37 @@ void test_motion_pack_binary_io()
     require(near(pack.frame(0).q_ref_policy[0], 0.123f), "pack frame 0 value");
     require(near(pack.frame(1).root_quat_ref_wxyz[0], 1.0f), "pack frame 1 quat w");
 
+    // Reject 0-frame pack upfront.
+    const auto tmp_zero = std::filesystem::temp_directory_path() / "flashmimic_zero_pack.bin";
+    {
+        Fbm1Header hdr_zero = hdr;
+        hdr_zero.num_frames = 0;
+        std::ofstream ofs(tmp_zero, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr_zero), sizeof(hdr_zero));
+    }
+    MotionPack zero_pack;
+    std::string zero_err;
+    require(!zero_pack.load(tmp_zero.string(), &zero_err), "0-frame pack must be rejected");
+    require(zero_pack.num_frames() == 0, "failed 0-frame load leaves empty pack");
+
+    // Reject NaN/Inf payload pack upfront.
+    const auto tmp_nan = std::filesystem::temp_directory_path() / "flashmimic_nan_pack.bin";
+    {
+        std::vector<float> bad_payload = payload;
+        bad_payload[kRecordFloats + 7] = std::numeric_limits<float>::quiet_NaN();
+        std::ofstream ofs(tmp_nan, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(bad_payload.data()),
+                  static_cast<std::streamsize>(bad_payload.size() * sizeof(float)));
+    }
+    MotionPack nan_pack;
+    std::string nan_err;
+    require(!nan_pack.load(tmp_nan.string(), &nan_err), "NaN pack must be rejected");
+    require(nan_pack.num_frames() == 0, "failed NaN load leaves empty pack");
+
     std::filesystem::remove(tmp);
+    std::filesystem::remove(tmp_zero);
+    std::filesystem::remove(tmp_nan);
 }
 
 }  // namespace
@@ -197,6 +293,7 @@ int main()
     test_yaw_alignment_invariance();
     test_obs_builder_and_decoder();
     test_safety_guards();
+    test_cosine_lead_in_peak_velocity();
     test_motion_pack_binary_io();
     std::cout << "[PASS] All FlashMimic C++17 controller core & motion pack checks succeeded.\n";
     return 0;

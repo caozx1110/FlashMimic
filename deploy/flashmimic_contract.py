@@ -653,7 +653,7 @@ class ActionDecoderConfig:
     joint_limit_margin_rad: float = 0.02
     enable_torque_guard: bool = False
     torque_guard_ratio: float = 0.90
-    use_hw_88nm_hip_pitch_limit: bool = False
+    use_hw_88nm_hip_pitch_limit: bool = True
 
     @classmethod
     def from_run_config(cls, cfg: Mapping[str, Any]) -> "ActionDecoderConfig":
@@ -679,9 +679,19 @@ class ActionDecoderConfig:
 
 
 @dataclass(frozen=True)
+class SafeTargetResult:
+    joint_pos_target_sdk: np.ndarray  # safe clamped q_target in SDK order (29,)
+    estimated_torque_sdk: np.ndarray  # estimated PD torque in SDK order (29,)
+    safety_clamped: bool = False
+    ok: bool = True
+    fault_joint: int = -1
+    fault_reason: str | None = None
+
+
+@dataclass(frozen=True)
 class DecodedAction:
     physical_action_policy: np.ndarray  # unclipped u_phys (29,)
-    clipped_physical_action_policy: np.ndarray  # clip(u_phys, +-20) -> feeds sonic_last_action (29,)
+    clipped_physical_action_policy: np.ndarray  # executed clipped u in [-clip, clip] -> feeds sonic_last_action (29,)
     joint_pos_target_policy: np.ndarray  # q_target in policy order (29,)
     joint_pos_target_sdk: np.ndarray  # q_target in SDK/MuJoCo order (29,)
     safety_clamped: bool = False
@@ -698,6 +708,10 @@ class FlashMimicActionDecoder:
         action_scale_policy: np.ndarray | None = None,
         kp_sdk: np.ndarray | None = None,
         kd_sdk: np.ndarray | None = None,
+        joint_limit_low_sdk: np.ndarray | None = None,
+        joint_limit_high_sdk: np.ndarray | None = None,
+        torque_limit_model12_sdk: np.ndarray | None = None,
+        torque_limit_g1_hw_sdk: np.ndarray | None = None,
     ) -> None:
         self.cfg = cfg
         self.default_joint_pos_sdk = (
@@ -712,8 +726,115 @@ class FlashMimicActionDecoder:
             else np.asarray(action_scale_policy, dtype=np.float32).reshape(29).copy()
         )
         self.action_scale_sdk = self.action_scale_policy[JOINT_TO_POLICY_ARR].copy()
-        self.kp_sdk = SONIC_KP_SDK.copy() if kp_sdk is None else np.asarray(kp_sdk, dtype=np.float32).reshape(29)
-        self.kd_sdk = SONIC_KD_SDK.copy() if kd_sdk is None else np.asarray(kd_sdk, dtype=np.float32).reshape(29)
+        self.kp_sdk = SONIC_KP_SDK.copy() if kp_sdk is None else np.asarray(kp_sdk, dtype=np.float32).reshape(29).copy()
+        self.kd_sdk = SONIC_KD_SDK.copy() if kd_sdk is None else np.asarray(kd_sdk, dtype=np.float32).reshape(29).copy()
+        self.joint_limit_low_sdk = (
+            SONIC_JOINT_LIMIT_LOW_SDK.copy()
+            if joint_limit_low_sdk is None
+            else np.asarray(joint_limit_low_sdk, dtype=np.float32).reshape(29).copy()
+        )
+        self.joint_limit_high_sdk = (
+            SONIC_JOINT_LIMIT_HIGH_SDK.copy()
+            if joint_limit_high_sdk is None
+            else np.asarray(joint_limit_high_sdk, dtype=np.float32).reshape(29).copy()
+        )
+        self.torque_limit_model12_sdk = (
+            SONIC_TORQUE_LIMIT_SDK.copy()
+            if torque_limit_model12_sdk is None
+            else np.asarray(torque_limit_model12_sdk, dtype=np.float32).reshape(29).copy()
+        )
+        self.torque_limit_g1_hw_sdk = (
+            G1_HW_TORQUE_LIMIT_SDK.copy()
+            if torque_limit_g1_hw_sdk is None
+            else np.asarray(torque_limit_g1_hw_sdk, dtype=np.float32).reshape(29).copy()
+        )
+
+    def clamp_and_verify_target_sdk(
+        self,
+        raw_target_sdk: np.ndarray,
+        *,
+        current_joint_pos_sdk: np.ndarray | None = None,
+        current_joint_vel_sdk: np.ndarray | None = None,
+    ) -> SafeTargetResult:
+        """Unified final safety checker computing exact [pos_lo, pos_hi] ∩ [tau_lo, tau_hi]."""
+        cfg = self.cfg
+        q_raw = np.asarray(raw_target_sdk, dtype=np.float32).reshape(29)
+        zeros = np.zeros(29, dtype=np.float32)
+        if not np.isfinite(q_raw).all():
+            bad = int(np.flatnonzero(~np.isfinite(q_raw))[0])
+            return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite target")
+
+        tau_rated = self.torque_limit_g1_hw_sdk if cfg.use_hw_88nm_hip_pitch_limit else self.torque_limit_model12_sdk
+        if not (np.isfinite(self.kp_sdk).all() and np.isfinite(self.kd_sdk).all() and np.isfinite(tau_rated).all() and np.all(tau_rated > 0.0)):
+            return SafeTargetResult(zeros, zeros, False, False, 0, "invalid PD gains or torque limits")
+
+        lo = np.full(29, -np.inf, dtype=np.float32)
+        hi = np.full(29, np.inf, dtype=np.float32)
+
+        if cfg.enable_joint_limit_clamp:
+            margin = float(cfg.joint_limit_margin_rad)
+            if not math.isfinite(margin) or margin < 0.0:
+                return SafeTargetResult(zeros, zeros, False, False, 0, "invalid joint_limit_margin_rad")
+            pos_lo = (self.joint_limit_low_sdk + np.float32(margin)).astype(np.float32)
+            pos_hi = (self.joint_limit_high_sdk - np.float32(margin)).astype(np.float32)
+            if not (np.isfinite(pos_lo).all() and np.isfinite(pos_hi).all()) or bool(np.any(pos_lo > pos_hi)):
+                bad_arr = np.flatnonzero((~np.isfinite(pos_lo)) | (~np.isfinite(pos_hi)) | (pos_lo > pos_hi))
+                return SafeTargetResult(zeros, zeros, False, False, int(bad_arr[0]), "invalid joint limits")
+            lo = np.maximum(lo, pos_lo)
+            hi = np.minimum(hi, pos_hi)
+
+        q_cur: np.ndarray | None = None
+        dq_cur: np.ndarray | None = None
+        if current_joint_pos_sdk is not None:
+            q_cur = np.asarray(current_joint_pos_sdk, dtype=np.float32).reshape(29)
+            if not np.isfinite(q_cur).all():
+                bad = int(np.flatnonzero(~np.isfinite(q_cur))[0])
+                return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite current_joint_pos_sdk")
+        if current_joint_vel_sdk is not None:
+            dq_cur = np.asarray(current_joint_vel_sdk, dtype=np.float32).reshape(29)
+            if not np.isfinite(dq_cur).all():
+                bad = int(np.flatnonzero(~np.isfinite(dq_cur))[0])
+                return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite current_joint_vel_sdk")
+
+        if cfg.enable_torque_guard:
+            if q_cur is None or dq_cur is None:
+                return SafeTargetResult(zeros, zeros, False, False, 0, "torque guard requires current q and dq")
+            ratio = float(cfg.torque_guard_ratio)
+            if not math.isfinite(ratio) or ratio <= 0.0 or bool(np.any(self.kp_sdk <= 0.0)):
+                return SafeTargetResult(zeros, zeros, False, False, 0, "invalid torque_guard_ratio or kp")
+            tau_cap = np.float32(ratio) * tau_rated
+            q_tau_lo = (q_cur + (self.kd_sdk * dq_cur - tau_cap) / self.kp_sdk).astype(np.float32)
+            q_tau_hi = (q_cur + (self.kd_sdk * dq_cur + tau_cap) / self.kp_sdk).astype(np.float32)
+            if not (np.isfinite(q_tau_lo).all() and np.isfinite(q_tau_hi).all()) or bool(np.any(q_tau_lo > q_tau_hi)):
+                bad_arr = np.flatnonzero((~np.isfinite(q_tau_lo)) | (~np.isfinite(q_tau_hi)) | (q_tau_lo > q_tau_hi))
+                return SafeTargetResult(zeros, zeros, False, False, int(bad_arr[0]), "invalid torque bounds")
+            lo = np.maximum(lo, q_tau_lo)
+            hi = np.minimum(hi, q_tau_hi)
+
+        if bool(np.any(lo > hi)):
+            bad = int(np.flatnonzero(lo > hi)[0])
+            return SafeTargetResult(
+                zeros,
+                zeros,
+                False,
+                False,
+                bad,
+                f"disjoint safety intersection at joint {bad}: lo={float(lo[bad]):.5f} > hi={float(hi[bad]):.5f}",
+            )
+
+        q_safe = np.clip(q_raw, lo, hi).astype(np.float32)
+        if not np.isfinite(q_safe).all():
+            bad = int(np.flatnonzero(~np.isfinite(q_safe))[0])
+            return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite clamped target")
+        safety_clamped = not np.array_equal(q_safe, q_raw)
+
+        if q_cur is not None and dq_cur is not None:
+            tau_est = estimate_pd_torque_sdk(
+                q_safe, q_cur, dq_cur, kp_sdk=self.kp_sdk, kd_sdk=self.kd_sdk, torque_limit_sdk=tau_rated
+            )
+        else:
+            tau_est = zeros
+        return SafeTargetResult(q_safe, tau_est, safety_clamped, True, -1, None)
 
     def decode(
         self,
@@ -788,32 +909,22 @@ class FlashMimicActionDecoder:
 
         # Match SonicTensorJointPositionAction: reorder to SDK order, multiply by scale, add default_offset.
         u_sdk = u_clipped[JOINT_TO_POLICY_ARR]
-        q_target_sdk = (self.default_joint_pos_sdk + self.action_scale_sdk * u_sdk).astype(np.float32)
-        safety_clamped = False
+        q_raw_sdk = (self.default_joint_pos_sdk + self.action_scale_sdk * u_sdk).astype(np.float32)
+        safe = self.clamp_and_verify_target_sdk(
+            q_raw_sdk,
+            current_joint_pos_sdk=current_joint_pos_sdk,
+            current_joint_vel_sdk=current_joint_vel_sdk,
+        )
+        if not safe.ok:
+            raise ValueError(f"Command safety fault on joint {safe.fault_joint}: {safe.fault_reason}")
 
-        if cfg.enable_joint_limit_clamp:
-            margin = np.float32(cfg.joint_limit_margin_rad)
-            lo = SONIC_JOINT_LIMIT_LOW_SDK + margin
-            hi = SONIC_JOINT_LIMIT_HIGH_SDK - margin
-            clamped = np.clip(q_target_sdk, lo, hi)
-            if not np.array_equal(clamped, q_target_sdk):
-                safety_clamped = True
-                q_target_sdk = clamped.astype(np.float32)
-
-        if cfg.enable_torque_guard and current_joint_pos_sdk is not None and current_joint_vel_sdk is not None:
-            q_cur = np.asarray(current_joint_pos_sdk, dtype=np.float32).reshape(29)
-            dq_cur = np.asarray(current_joint_vel_sdk, dtype=np.float32).reshape(29)
-            tau_rated = G1_HW_TORQUE_LIMIT_SDK if cfg.use_hw_88nm_hip_pitch_limit else SONIC_TORQUE_LIMIT_SDK
-            tau_cap = np.float32(cfg.torque_guard_ratio) * tau_rated
-            # PD torque tau = kp * (q_target - q_cur) - kd * dq_cur => bound q_target so |tau| <= tau_cap
-            q_lo_tau = q_cur + (self.kd_sdk * dq_cur - tau_cap) / self.kp_sdk
-            q_hi_tau = q_cur + (self.kd_sdk * dq_cur + tau_cap) / self.kp_sdk
-            clamped = np.clip(q_target_sdk, q_lo_tau, q_hi_tau)
-            if not np.array_equal(clamped, q_target_sdk):
-                safety_clamped = True
-                q_target_sdk = clamped.astype(np.float32)
-
+        q_target_sdk = safe.joint_pos_target_sdk
+        safety_clamped = safe.safety_clamped
         q_target_policy = q_target_sdk[POLICY_TO_JOINT_ARR].astype(np.float32)
+        if safety_clamped:
+            u_exec = (q_target_policy - self.default_joint_pos_policy) / self.action_scale_policy
+            u_clipped = np.clip(u_exec, -clip_val, clip_val).astype(np.float32)
+
         return DecodedAction(
             physical_action_policy=u_phys,
             clipped_physical_action_policy=u_clipped,
@@ -881,6 +992,10 @@ def write_motion_pack_bin(
     quat = np.ascontiguousarray(root_quat_ref_wxyz, dtype=np.float32)
     goal = np.ascontiguousarray(goal_vec, dtype=np.float32)
     t_len = int(q.shape[0])
+    if t_len <= 0:
+        raise ValueError("FBM1 motion pack requires num_frames > 0")
+    if not (math.isfinite(float(fps)) and float(fps) > 0.0):
+        raise ValueError(f"FBM1 motion pack requires positive finite fps, got {fps!r}")
     if q.shape != (t_len, 29) or dq.shape != (t_len, 29) or quat.shape != (t_len, 4) or goal.shape != (
         t_len,
         SUPERMIMIC_GOAL_DIM,
@@ -922,12 +1037,18 @@ def read_motion_pack_bin(path: str | Path) -> BinaryMotionPack:
     magic, version, num_frames, num_joints, goal_dim, record_floats, fps, safe_lead_in, _flags = fields[:9]
     if magic not in (FBM1_MAGIC, b"FMM1") or version != FBM1_VERSION:
         raise ValueError(f"Invalid motion pack magic/version: {magic!r}, {version}")
+    if num_frames == 0:
+        raise ValueError(f"FBM1 motion pack contains zero frames: {path}")
+    if not (math.isfinite(float(fps)) and float(fps) > 0.0):
+        raise ValueError(f"FBM1 motion pack has invalid fps={fps!r}: {path}")
     if (num_joints, goal_dim, record_floats) != (SONIC_ACTION_DIM, SUPERMIMIC_GOAL_DIM, FBM1_RECORD_FLOATS):
         raise ValueError(f"Unexpected FBM1 geometry: {(num_joints, goal_dim, record_floats)}")
     expected_bytes = FBM1_HEADER_STRUCT.size + num_frames * record_floats * 4
     if len(raw) != expected_bytes:
         raise ValueError(f"FBM1 byte size mismatch: got {len(raw)}, expected {expected_bytes}")
     table = np.frombuffer(raw, dtype="<f4", offset=FBM1_HEADER_STRUCT.size).reshape(num_frames, record_floats)
+    if not np.isfinite(table).all():
+        raise ValueError(f"FBM1 payload contains NaN or Inf: {path}")
     return BinaryMotionPack(
         fps=float(fps),
         safe_lead_in_frames=int(safe_lead_in),

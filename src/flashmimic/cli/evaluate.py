@@ -22,11 +22,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--protocol",
         choices=("supermimic", "strict"),
         default="supermimic",
-        help="Evaluation protocol (default: supermimic)",
+        help="Deterministic evaluation protocol: 'supermimic' or 4-term 'strict' (default: supermimic)",
     )
     p.add_argument("--clip-indices", type=int, nargs="+", default=None, help="Explicit clip indices to evaluate")
     p.add_argument("--max-clips", type=int, default=None, help="Evaluate first N clips when --clip-indices is omitted")
-    p.add_argument("--max-steps", type=int, default=None, help="Optional max control steps per clip (smoke/debug)")
+    p.add_argument(
+        "--max-steps",
+        type=int,
+        default=None,
+        help="Optional positive max control steps per clip (smoke/debug; marks unfinished clips unresolved)",
+    )
     p.add_argument("--seed", type=int, default=7, help="Evaluation RNG seed (default: 7)")
     p.add_argument("--ema-half-life", type=float, default=None, help="EMA half-life when loading full learner checkpoint")
     p.add_argument("--mesh-dir", type=Path, default=None, help="Optional G1 STL mesh directory")

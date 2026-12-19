@@ -134,9 +134,13 @@ def _build_obs_normalizer(
     device: torch.device,
 ) -> tuple[nn.Module, bool, int | None]:
     use_obs_norm = bool(cfg.get("algo", {}).get("obs_normalization", True))
-    norm_sd = raw.get("obs_normalizer")
-    if not use_obs_norm or not isinstance(norm_sd, Mapping) or "_mean" not in norm_sd:
+    if not use_obs_norm:
         return nn.Identity(), False, 0
+    norm_sd = raw.get("obs_normalizer")
+    if not isinstance(norm_sd, Mapping) or "_mean" not in norm_sd:
+        raise ValueError(
+            "obs_normalization is enabled in config, but checkpoint is missing obs_normalizer statistics ('_mean')"
+        )
 
     _check_finite_state(norm_sd, "obs_normalizer")
     std = norm_sd.get("_std")
@@ -208,6 +212,13 @@ def load_actor_checkpoint(
     actor = _build_actor_from_semantics(semantics, actor_state, device=dev)
     obs_norm, use_obs_norm, obs_count = _build_obs_normalizer(raw, cfg, device=dev)
 
+    if ema_half_life is not None:
+        resolved_method = f"ema_{ema_half_life:g}"
+    elif raw.get("method") is not None:
+        resolved_method = raw["method"]
+    else:
+        resolved_method = "raw"
+
     metadata = {
         "checkpoint_path": str(ckpt_path),
         "checkpoint_sha256": sha256_file(ckpt_path),
@@ -215,7 +226,7 @@ def load_actor_checkpoint(
         "schema": raw.get("schema"),
         "variant": raw.get("variant"),
         "seed": raw.get("seed"),
-        "method": raw.get("method") or (f"ema_{ema_half_life:g}" if ema_half_life else "actor"),
+        "method": resolved_method,
         "update_count": raw.get("update_count"),
         "actor_semantics": semantics,
         "obs_normalizer_enabled": use_obs_norm,
@@ -279,20 +290,40 @@ def export_actor_pack(
     )
     _check_finite_state(actor_state, "actor")
 
+    use_obs_norm = bool(cfg.get("algo", {}).get("obs_normalization", True))
     obs_norm_sd: dict[str, torch.Tensor] | None = None
-    if isinstance(raw.get("obs_normalizer"), Mapping):
+    raw_norm = raw.get("obs_normalizer")
+    if isinstance(raw_norm, Mapping):
         obs_norm_sd = {
             k: v.detach().cpu().clone()
-            for k, v in raw["obs_normalizer"].items()
+            for k, v in raw_norm.items()
             if isinstance(v, torch.Tensor)
         }
         _check_finite_state(obs_norm_sd, "obs_normalizer")
+    if use_obs_norm:
+        if (
+            obs_norm_sd is None
+            or "_mean" not in obs_norm_sd
+            or ("_std" not in obs_norm_sd and "_var" not in obs_norm_sd)
+        ):
+            raise ValueError(
+                "obs_normalization is enabled in config, but checkpoint is missing obs_normalizer statistics ('_mean' and '_std'/'_var')"
+            )
+
+    if method is not None:
+        resolved_method = method
+    elif ema_half_life is not None:
+        resolved_method = f"ema_{ema_half_life:g}"
+    elif raw.get("method") is not None:
+        resolved_method = raw["method"]
+    else:
+        resolved_method = "raw"
 
     payload: dict[str, Any] = {
         "schema": ACTOR_PACK_SCHEMA,
         "variant": variant or raw.get("variant"),
         "seed": raw.get("seed"),
-        "method": method or raw.get("method") or (f"ema_{ema_half_life:g}" if ema_half_life else "ema"),
+        "method": resolved_method,
         "update_count": raw.get("update_count"),
         "actor_semantics": semantics,
         "actor": {k: v.detach().cpu().clone() for k, v in actor_state.items()},

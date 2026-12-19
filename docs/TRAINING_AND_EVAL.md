@@ -57,7 +57,7 @@ flashmimic-train \
 
 `flashmimic-eval` evaluates both full FlashSAC learner checkpoints (`model_*.pt`, with optional `--ema-half-life`) and compact portable actor packs (`*.pt`) under either:
 - **`supermimic`** *(default)*: deterministic noiseless rollout, sliding friction `1.0`, unified pelvis height (`|Δz| > 0.25 m`) and tilt (`|ΔR22| > 0.8`) termination criteria.
-- **`strict`**: preserves training termination & native tracking protocol.
+- **`strict`**: deterministic noiseless rollout at sliding friction `1.0` with the 4-term SONIC Strict failure union (`anchor_pos`, `anchor_ori`, `ee_body_pos`, `foot_pos_xyz`) intersected with unified success (`Nat ⊆ Uni`).
 
 ```bash
 flashmimic-eval \
