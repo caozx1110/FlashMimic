@@ -382,6 +382,71 @@ def quat_to_rpy_xyz(q: np.ndarray) -> np.ndarray:
 # 3. SuperMimic 730D goal computation (pure NumPy, reference-only)
 # ---------------------------------------------------------------------------
 
+def _validate_future_frame_offsets(raw_offsets: Sequence[int] | np.ndarray) -> list[int]:
+    if isinstance(raw_offsets, np.ndarray):
+        if raw_offsets.ndim != 1:
+            raise ValueError(
+                f"future_frame_offsets must be 1-D of length {SUPERMIMIC_GOAL_FRAMES}, got {raw_offsets.shape}"
+            )
+        raw_offsets = raw_offsets.tolist()
+    if isinstance(raw_offsets, (str, bytes)) or not isinstance(raw_offsets, Sequence):
+        raise TypeError(
+            f"future_frame_offsets must be a sequence of ints, got {type(raw_offsets).__name__}"
+        )
+    if len(raw_offsets) != SUPERMIMIC_GOAL_FRAMES:
+        raise ValueError(
+            f"future_frame_offsets must have length {SUPERMIMIC_GOAL_FRAMES}, got {len(raw_offsets)}"
+        )
+    offsets: list[int] = []
+    for idx, raw in enumerate(raw_offsets):
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise TypeError(f"future_frame_offsets[{idx}] must be an int, got {raw!r}")
+        val = int(raw)
+        if val < 1:
+            raise ValueError(
+                f"future_frame_offsets[{idx}] must be >= 1 (1-indexed future frames), got {val}"
+            )
+        if offsets and val <= offsets[-1]:
+            raise ValueError(
+                f"future_frame_offsets must be strictly increasing, got {list(raw_offsets)}"
+            )
+        offsets.append(val)
+    return offsets
+
+
+def extract_future_frame_offsets(
+    run_config: Mapping[str, Any] | None,
+    *,
+    fps: float = 50.0,
+) -> list[int]:
+    """Extract 1-indexed 10-frame supermimic_goal offsets from run_config (default [1..10])."""
+    if not isinstance(run_config, Mapping):
+        return list(range(1, SUPERMIMIC_GOAL_FRAMES + 1))
+    cfg = run_config.get("config", run_config)
+    env = cfg.get("env", {}) if isinstance(cfg, Mapping) else {}
+    commands = env.get("commands", {}) if isinstance(env, Mapping) else {}
+    motion = commands.get("motion", {}) if isinstance(commands, Mapping) else {}
+    params = motion.get("params", {}) if isinstance(motion, Mapping) else {}
+    raw_offsets = params.get("future_frame_offsets") if isinstance(params, Mapping) else None
+    dt = params.get("supermimic_goal_dt") if isinstance(params, Mapping) else None
+    if raw_offsets is None and isinstance(run_config.get("flashmimic_v2"), Mapping):
+        raw_offsets = run_config["flashmimic_v2"].get("future_frame_offsets")
+    if raw_offsets is not None:
+        if dt is not None and abs(float(dt) - 0.02) > 1e-9:
+            raise ValueError(
+                "Cannot combine explicit future_frame_offsets with non-default supermimic_goal_dt"
+            )
+        return _validate_future_frame_offsets(raw_offsets)
+    dt_val = 0.02 if dt is None else dt
+    if isinstance(dt_val, bool) or not isinstance(dt_val, (int, float)) or not 0.02 <= float(dt_val) <= 0.2:
+        raise ValueError("supermimic_goal_dt must be None or in [0.02, 0.2] s")
+    steps = float(dt_val) * float(fps)
+    step = int(round(steps))
+    if step < 1 or abs(steps - step) > 1e-6:
+        raise ValueError(f"SuperMimic goal needs integral control-step frames, fps={fps}")
+    return [step * k for k in range(1, SUPERMIMIC_GOAL_FRAMES + 1)]
+
+
 def compute_supermimic_goal_at_frame(
     frame_idx: int,
     root_pos_w: np.ndarray,
@@ -392,12 +457,17 @@ def compute_supermimic_goal_at_frame(
     joint_vel_policy: np.ndarray,
     *,
     frame_step: int = 1,
+    future_frame_offsets: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute 730D SuperMimic goal vector for a single clip frame index."""
     num_frames = int(root_pos_w.shape[0])
     last = num_frames - 1
     t0 = min(max(int(frame_idx), 0), last)
-    future_idx = np.minimum(t0 + np.arange(1, SUPERMIMIC_GOAL_FRAMES + 1) * frame_step, last)
+    if future_frame_offsets is None:
+        offsets_arr = np.arange(1, SUPERMIMIC_GOAL_FRAMES + 1, dtype=np.int64) * int(frame_step)
+    else:
+        offsets_arr = np.asarray(_validate_future_frame_offsets(future_frame_offsets), dtype=np.int64)
+    future_idx = np.minimum(t0 + offsets_arr, last)
 
     heading = yaw_only_quat(root_quat_w[t0])
     inv_heading = quat_conjugate(heading)
@@ -427,6 +497,7 @@ def compute_supermimic_goal_sequence(
     joint_vel_policy: np.ndarray,
     *,
     frame_step: int = 1,
+    future_frame_offsets: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Vectorized 730D SuperMimic goal computation for all T frames in a clip."""
     num_frames = int(root_pos_w.shape[0])
@@ -441,6 +512,7 @@ def compute_supermimic_goal_sequence(
             joint_pos_policy,
             joint_vel_policy,
             frame_step=frame_step,
+            future_frame_offsets=future_frame_offsets,
         )
     return out
 

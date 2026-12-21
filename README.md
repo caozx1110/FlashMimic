@@ -12,7 +12,19 @@ FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement lear
 
 ## FlashMimic v2 (`1.50 h` Single-GPU Pure Model-Free RL)
 
-Two ready-to-use recipes share the exact same `src/flashmimic_v2/` engine (`1,749`-D pure onboard proprioceptive actor, `2,043`-D CSH critic, `A1-Lookahead` offsets `[1,2,3,5,8,12,18,26,37,50]`, `v2_dual_ee` reward, `v3` hard-tail sampling, and `c51_per` `alpha_start: 0.25 -> 0.60` curriculum; `src/flashmimic_v2` targets MJWarp/MuJoCo `4.2.0` while the default `flashmimic` CLI targets official PyPI `unilab==1.7.0` / `mujoco==4.1.0`):
+Two recipe configs share the exact same `src/flashmimic_v2/` engine (`1,749`-D pure onboard proprioceptive actor, `2,043`-D CSH critic, `A1-Lookahead` offsets `[1,2,3,5,8,12,18,26,37,50]`, `v2_dual_ee` reward, `v3` hard-tail sampling, and `c51_per` `alpha_start: 0.25 -> 0.60` curriculum). `src/flashmimic_v2` targets the flat MJWarp/MuJoCo `4.2.0` engine and requires binding `source_core_index` (via `FLASHMIMIC_CORE_INDEX` or `load_config(..., core_index=...)`, verified against `source_core_sha256`), whereas `flashmimic-train` targets official PyPI `unilab==1.7.0` / `mujoco==4.1.0` configs and explicitly refuses to silently drop `flashmimic_v2` settings:
+
+```python
+from flashmimic.config import load_config, validate_flashmimic_v2_config
+from flashmimic_v2.algo import FlashSAC, learner_config
+from flashmimic_v2.motion import PrototypeCriticalSampling
+from flashmimic_v2.sim import TrainingWorld
+
+# Validates schema, source_core_index existence, and source_core_sha256.
+cfg = load_config("configs/flashmimic_v2_f5.yaml", core_index="/path/to/core-v1/index.json")
+validate_flashmimic_v2_config(cfg, require_core_index=True)
+# Execute on MJWarp/MuJoCo 4.2.0 via TrainingWorld + PrototypeCriticalSampling + FlashSAC.
+```
 
 1. **Default Best — `F5 EMA`** ([`configs/flashmimic_v2_f5.yaml`](configs/flashmimic_v2_f5.yaml)): Best nominal accuracy, local tracking, BONES/LAFAN pass rates, and OOD stability.
 2. **All-Weather / High-C7 Variant — `F6`** ([`configs/flashmimic_v2_f6_robust.yaml`](configs/flashmimic_v2_f6_robust.yaml)): Stronger low-friction stratification (`[16, 0.22, 0.56, 0.85, 1.45]`), wrist-load DR (`[0.25, 0.90]`), and late control-delay curriculum (`0 -> 15%`), pushing composite stress `C7` to `301.0` (`s10 = 310`).

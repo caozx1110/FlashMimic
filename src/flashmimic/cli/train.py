@@ -9,7 +9,7 @@ from pathlib import Path
 
 from omegaconf import OmegaConf
 
-from flashmimic.config import load_config
+from flashmimic.config import load_config, validate_flashmimic_v2_config
 from flashmimic.registration import ensure_registered
 from flashmimic.runtime import apply_runtime_config, current_runtime_summary
 from flashmimic.utils import atomic_json, require_physics_step_contract
@@ -37,6 +37,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional global mmap sidecar directory (or set FLASHMIMIC_GLOBAL_MMAP_SIDECAR)",
+    )
+    p.add_argument(
+        "--core-index",
+        type=Path,
+        default=None,
+        help="Path to PrototypeCriticalSampling core-v1/index.json for FlashMimic v2 configs (or set FLASHMIMIC_CORE_INDEX)",
     )
     p.add_argument(
         "--mesh-dir",
@@ -93,11 +99,27 @@ def main(argv: list[str] | None = None) -> int:
         args.config,
         motion_manifest=args.motion_manifest,
         mmap_sidecar=args.mmap_sidecar,
+        core_index=args.core_index,
         seed=args.seed,
         max_iterations=args.max_iterations,
         num_envs=args.num_envs,
         output_dir=args.output_dir,
     )
+    if "flashmimic_v2" in cfg_dict:
+        try:
+            validate_flashmimic_v2_config(cfg_dict, require_core_index=True)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"ERROR: Invalid FlashMimic v2 configuration: {exc}", file=sys.stderr)
+            return 2
+        print(
+            "ERROR: Config contains 'flashmimic_v2' (MJWarp/MuJoCo 4.2.0 flat engine). "
+            "flashmimic-train targets the official PyPI unilab==1.7.0 / mujoco==4.1.0 runner and "
+            "refuses to silently drop flashmimic_v2 settings. Launch this recipe through "
+            "flashmimic_v2.sim.TrainingWorld + flashmimic_v2.algo.FlashSAC + "
+            "flashmimic_v2.motion.PrototypeCriticalSampling.",
+            file=sys.stderr,
+        )
+        return 2
     if args.motion_storage is not None:
         cfg_dict["env"]["commands"]["motion"]["params"]["motion_table_storage"] = args.motion_storage
     if args.batch_size is not None:

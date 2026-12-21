@@ -31,7 +31,7 @@ flashmimic_v2:
   control_delay_ramp: [0.30, 0.70]
   wrist_load_dr: [0.25, 0.90]
   sampler: PrototypeCriticalSampling
-  source_core_index: null  # Set via CLI or env to your local core-v1/index.json
+  source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
   source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
   source_schedule_mode: v3
   mjwarp_njmax: 768

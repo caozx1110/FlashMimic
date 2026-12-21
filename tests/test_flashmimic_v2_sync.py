@@ -27,6 +27,8 @@ from flashmimic.algorithms.c51_per import C51PrioritizedSampler, parse_c51_per_c
 from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner  # noqa: E402
 from flashmimic.algorithms.single_process_1g import parse_single_process_1g_config  # noqa: E402
 from flashmimic.algorithms.vector_c51 import parse_vector_c51_config  # noqa: E402
+from flashmimic.cli import train as train_cli  # noqa: E402
+from flashmimic.config import load_config, validate_flashmimic_v2_config  # noqa: E402
 from flashmimic_contract import (  # noqa: E402
     ACTOR_OBS_DIM,
     ActionDecoderConfig,
@@ -40,10 +42,13 @@ from flashmimic_contract import (  # noqa: E402
     SONIC_JOINT_ORDER,
     SONIC_KD_SDK,
     SONIC_KP_SDK,
+    compute_supermimic_goal_sequence,
+    extract_future_frame_offsets,
 )
 from flashmimic_v2.algo import FlashSAC  # noqa: E402
 from flashmimic_v2.motion import PrototypeCriticalSampling, WIDTH  # noqa: E402
-from flashmimic_v2.sim import MULTISCALE_1S_FUTURE_OFFSETS  # noqa: E402
+
+A1_OFFSETS = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
 
 F5_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f5.yaml"
 F6_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f6_robust.yaml"
@@ -241,7 +246,7 @@ def test_f5_and_f6_configs_parse_through_real_validators() -> None:
         assert per_cfg.alpha_anneal_steps == 93744
         sp_cfg = parse_single_process_1g_config(rec)
         assert sp_cfg.enabled is True and sp_cfg.overlap_streams is True
-        assert rec["flashmimic_v2"]["future_frame_offsets"] == list(MULTISCALE_1S_FUTURE_OFFSETS)
+        assert rec["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
         assert rec["flashmimic_v2"]["fine_local_reward"] == "v2_dual_ee"
         assert rec["flashmimic_v2"]["reward_reg_scale"] == pytest.approx(1.35)
         assert rec["flashmimic_v2"]["source_schedule_mode"] == "v3"
@@ -255,6 +260,97 @@ def test_f5_and_f6_configs_parse_through_real_validators() -> None:
     assert f6["flashmimic_v2"]["control_delay_prob"] == pytest.approx(0.15)
     assert f6["flashmimic_v2"]["control_delay_ramp"] == [0.30, 0.70]
     assert f6["flashmimic_v2"]["wrist_load_dr"] == [0.25, 0.90]
+
+
+def test_flashmimic_v2_sim_offsets_if_mjwarp_available() -> None:
+    pytest.importorskip("mujoco_warp")
+    from flashmimic_v2.sim import MULTISCALE_1S_FUTURE_OFFSETS
+
+    assert list(MULTISCALE_1S_FUTURE_OFFSETS) == A1_OFFSETS
+
+
+def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> None:
+    cfg = load_config(F5_CONFIG)
+    assert "flashmimic_v2" in cfg
+    assert cfg["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
+    assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == A1_OFFSETS
+
+    with pytest.raises(ValueError, match="source_core_index is required"):
+        validate_flashmimic_v2_config(cfg, require_core_index=True)
+
+    missing_idx = tmp_path / "missing.json"
+    with pytest.raises(FileNotFoundError):
+        load_config(F5_CONFIG, core_index=missing_idx)
+
+    bad_idx = tmp_path / "bad.json"
+    bad_idx.write_text('{"eligible": [0], "core": [0]}', encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        load_config(F5_CONFIG, core_index=bad_idx)
+
+    # flashmimic-train refuses to silently ignore flashmimic_v2 settings.
+    rc = train_cli.main(
+        [
+            "--config",
+            str(F5_CONFIG),
+            "--motion-manifest",
+            str(bad_idx),
+            "--output-dir",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert rc == 2
+
+
+def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> None:
+    import export_motion_pack as emp
+
+    t_len = 60
+    root_pos = np.zeros((t_len, 3), dtype=np.float32)
+    root_pos[:, 0] = np.arange(t_len, dtype=np.float32) * 0.01
+    root_quat = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (t_len, 1))
+    root_lin_vel = np.zeros((t_len, 3), dtype=np.float32)
+    root_ang_vel = np.zeros((t_len, 3), dtype=np.float32)
+    q_sdk = np.zeros((t_len, 29), dtype=np.float32)
+    dq_sdk = np.zeros((t_len, 29), dtype=np.float32)
+
+    goal_default = compute_supermimic_goal_sequence(
+        root_pos, root_quat, root_lin_vel, root_ang_vel, q_sdk, dq_sdk
+    )
+    goal_a1 = compute_supermimic_goal_sequence(
+        root_pos, root_quat, root_lin_vel, root_ang_vel, q_sdk, dq_sdk, future_frame_offsets=A1_OFFSETS
+    )
+    assert not np.allclose(goal_default, goal_a1)
+    # At t=0, last future frame index for A1 is 50 -> x=0.50; default is 10 -> x=0.10.
+    assert goal_a1[0, 9 * 73] == pytest.approx(0.50, abs=1e-5)
+    assert goal_default[0, 9 * 73] == pytest.approx(0.10, abs=1e-5)
+
+    assert extract_future_frame_offsets(yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))) == A1_OFFSETS
+    spec = emp.ClipSpec(
+        name="a1_unit",
+        category="unit",
+        exp_tag="unit",
+        safety_tier="low",
+        description="unit test",
+        clip_idx=0,
+    )
+    data = {
+        "clip_idx": [0],
+        "clip_id": "unit",
+        "source_path": ["unit"],
+        "source_sha256": ["0" * 64],
+        "fps": 50.0,
+        "q_sdk": q_sdk,
+        "dq_sdk": dq_sdk,
+        "root_pos": root_pos,
+        "root_quat": root_quat,
+        "root_lin_vel": root_lin_vel,
+        "root_ang_vel": root_ang_vel,
+    }
+    emp._export_single_pack(spec, data, tmp_path, future_frame_offsets=A1_OFFSETS)
+    pack = np.load(tmp_path / "a1_unit.npz")
+    assert pack["future_frame_offsets"].tolist() == A1_OFFSETS
+    assert float(pack["control_dt"]) == pytest.approx(0.02)
+    assert pack["goal_vec"][0, 9 * 73] == pytest.approx(0.50, abs=1e-5)
 
 
 def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> None:
@@ -285,6 +381,7 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
             "env": {
                 "ctrl_dt": 0.02,
                 "sim_dt": 0.005,
+                "commands": {"motion": {"params": {"future_frame_offsets": A1_OFFSETS}}},
                 "actions": {
                     "joint_pos": {
                         "normalized_action_mode": "reference_residual",
@@ -330,8 +427,6 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
                 str(cfg_path),
                 "--output-dir",
                 str(out_default),
-                "--verify-samples",
-                "8",
             ]
         )
         == 0
@@ -340,12 +435,21 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
         str(out_default / "exported/policy.onnx"), providers=["CPUExecutionProvider"]
     ).get_modelmeta().custom_metadata_map
     assert meta_default["post_norm_folded"] == "false"
+    assert json.loads(meta_default["future_frame_offsets"]) == A1_OFFSETS
+    assert float(meta_default["control_dt"]) == pytest.approx(0.02)
     rep_default = json.loads((out_default / "export_report.json").read_text(encoding="utf-8"))
+    assert rep_default["future_frame_offsets"] == A1_OFFSETS
     assert rep_default["decoder_config"]["post_norm_folded"] is False
+    assert rep_default["gate1_policy_random"]["num_samples"] == 128
     assert rep_default["gate1_policy_random"]["gate1_random_pass"] is True
+    assert rep_default["gate1_decoder_random"]["gate1_random_pass"] is True
 
     deploy_default = yaml.safe_load(
         (out_default / "params/deploy.yaml").read_text(encoding="utf-8")
+    )
+    assert (
+        deploy_default["observations"]["flashmimic_supermimic_goal"]["params"]["future_frame_offsets"]
+        == A1_OFFSETS
     )
     assert deploy_default["flashmimic_decoder"]["safety"]["joint_pos_fault_tolerance_rad"] == pytest.approx(
         DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD
@@ -365,8 +469,6 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
                 str(cfg_path),
                 "--output-dir",
                 str(out_folded),
-                "--verify-samples",
-                "8",
                 "--fold-post-norm",
             ]
         )
@@ -376,10 +478,15 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
         str(out_folded / "exported/policy.onnx"), providers=["CPUExecutionProvider"]
     ).get_modelmeta().custom_metadata_map
     assert meta_folded["post_norm_folded"] == "true"
+    assert json.loads(meta_folded["future_frame_offsets"]) == A1_OFFSETS
     rep_folded = json.loads((out_folded / "export_report.json").read_text(encoding="utf-8"))
+    assert rep_folded["future_frame_offsets"] == A1_OFFSETS
     assert rep_folded["decoder_config"]["post_norm_folded"] is True
+    assert rep_folded["gate1_policy_random"]["num_samples"] == 128
     assert rep_folded["gate1_policy_random"]["gate1_random_pass"] is True
     assert rep_folded["gate1_policy_random"]["max_abs_err"]["actions"] < 5e-6
+    assert rep_folded["gate1_decoder_random"]["gate1_random_pass"] is True
+    assert rep_folded["gate1_decoder_random"]["max_abs_err"]["joint_pos_target_sdk"] < 1e-5
 
 
 def test_python_and_cpp17_empty_intersection_guard_parity(tmp_path: Path) -> None:
