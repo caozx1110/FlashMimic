@@ -95,16 +95,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.mesh_dir is not None:
         os.environ["FLASHMIMIC_G1_MESH_DIR"] = str(args.mesh_dir.expanduser().resolve())
 
-    cfg_dict = load_config(
-        args.config,
-        motion_manifest=args.motion_manifest,
-        mmap_sidecar=args.mmap_sidecar,
-        core_index=args.core_index,
-        seed=args.seed,
-        max_iterations=args.max_iterations,
-        num_envs=args.num_envs,
-        output_dir=args.output_dir,
-    )
+    try:
+        cfg_dict = load_config(
+            args.config,
+            motion_manifest=args.motion_manifest,
+            mmap_sidecar=args.mmap_sidecar,
+            core_index=args.core_index,
+            seed=args.seed,
+            max_iterations=args.max_iterations,
+            num_envs=args.num_envs,
+            output_dir=args.output_dir,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
+        return 2
     if "flashmimic_v2" in cfg_dict:
         try:
             validate_flashmimic_v2_config(cfg_dict, require_core_index=True)
@@ -115,8 +119,7 @@ def main(argv: list[str] | None = None) -> int:
             "ERROR: Config contains 'flashmimic_v2' (MJWarp/MuJoCo 4.2.0 flat engine). "
             "flashmimic-train targets the official PyPI unilab==1.7.0 / mujoco==4.1.0 runner and "
             "refuses to silently drop flashmimic_v2 settings. Launch this recipe through "
-            "flashmimic_v2.sim.TrainingWorld + flashmimic_v2.algo.FlashSAC + "
-            "flashmimic_v2.motion.PrototypeCriticalSampling.",
+            "flashmimic_v2.sim.TrainingEngine + flashmimic_v2.algo.FlashSAC.",
             file=sys.stderr,
         )
         return 2

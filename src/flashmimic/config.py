@@ -284,13 +284,16 @@ def validate_flashmimic_v2_config(
             raise FileNotFoundError(
                 f"flashmimic_v2.source_core_index file not found: {idx_path}"
             )
-        if core_sha is not None:
-            actual_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
-            if actual_sha != str(core_sha).strip().lower():
-                raise ValueError(
-                    f"flashmimic_v2.source_core_index SHA256 mismatch for {idx_path}: "
-                    f"expected {core_sha}, got {actual_sha}"
-                )
+        if not isinstance(core_sha, str) or not core_sha.strip():
+            raise ValueError(
+                "flashmimic_v2.source_core_sha256 is required when source_core_index is set."
+            )
+        actual_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
+        if actual_sha != core_sha.strip().lower():
+            raise ValueError(
+                f"flashmimic_v2.source_core_index SHA256 mismatch for {idx_path}: "
+                f"expected {core_sha}, got {actual_sha}"
+            )
     return dict(v2)
 
 
@@ -371,6 +374,21 @@ def load_config(
         core_val = core_index or os.environ.get("FLASHMIMIC_CORE_INDEX")
         if core_val is not None:
             cfg["flashmimic_v2"]["source_core_index"] = str(Path(core_val).expanduser().resolve())
-        validate_flashmimic_v2_config(cfg, require_core_index=False)
+        v2 = validate_flashmimic_v2_config(cfg, require_core_index=False)
+        motion_params = (
+            cfg.setdefault("env", {})
+            .setdefault("commands", {})
+            .setdefault("motion", {})
+            .setdefault("params", {})
+        )
+        motion_params["future_frame_offsets"] = list(v2["future_frame_offsets"])
+        if v2.get("source_core_index") is not None:
+            resolved_idx = str(Path(v2["source_core_index"]).expanduser().resolve())
+            cfg["flashmimic_v2"]["source_core_index"] = resolved_idx
+            motion_params["source_core_index"] = resolved_idx
+        if v2.get("source_core_sha256") is not None:
+            motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+        if v2.get("source_schedule_mode") is not None:
+            motion_params["source_schedule_mode"] = str(v2["source_schedule_mode"])
 
     return cfg

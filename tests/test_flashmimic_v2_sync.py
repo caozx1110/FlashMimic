@@ -274,6 +274,8 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     assert "flashmimic_v2" in cfg
     assert cfg["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
     assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == A1_OFFSETS
+    assert cfg["env"]["commands"]["motion"]["params"]["source_schedule_mode"] == "v3"
+    assert cfg["env"]["commands"]["motion"]["params"]["source_core_sha256"] == cfg["flashmimic_v2"]["source_core_sha256"]
 
     with pytest.raises(ValueError, match="source_core_index is required"):
         validate_flashmimic_v2_config(cfg, require_core_index=True)
@@ -287,18 +289,50 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="SHA256 mismatch"):
         load_config(F5_CONFIG, core_index=bad_idx)
 
-    # flashmimic-train refuses to silently ignore flashmimic_v2 settings.
-    rc = train_cli.main(
-        [
-            "--config",
-            str(F5_CONFIG),
-            "--motion-manifest",
-            str(bad_idx),
-            "--output-dir",
-            str(tmp_path / "out"),
-        ]
-    )
-    assert rc == 2
+    # Missing source_core_sha256 MUST be rejected when source_core_index is set.
+    no_sha_cfg = load_config(F5_CONFIG)
+    no_sha_cfg["flashmimic_v2"]["source_core_index"] = str(bad_idx)
+    no_sha_cfg["flashmimic_v2"]["source_core_sha256"] = None
+    with pytest.raises(ValueError, match="source_core_sha256 is required"):
+        validate_flashmimic_v2_config(no_sha_cfg, require_core_index=True)
+
+    # Valid core index + matching SHA256 propagates into nested env.commands.motion.params.
+    good_raw = b'{"eligible": [0], "core": [0]}'
+    good_idx = tmp_path / "good.json"
+    good_idx.write_bytes(good_raw)
+    good_sha = hashlib.sha256(good_raw).hexdigest()
+    good_yaml = tmp_path / "f5_local.yaml"
+    f5_doc = yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))
+    f5_doc["flashmimic_v2"]["source_core_index"] = str(good_idx)
+    f5_doc["flashmimic_v2"]["source_core_sha256"] = good_sha
+    good_yaml.write_text(yaml.safe_dump(f5_doc), encoding="utf-8")
+    cfg_ok = load_config(good_yaml)
+    mp = cfg_ok["env"]["commands"]["motion"]["params"]
+    assert mp["source_core_index"] == str(good_idx.resolve())
+    assert mp["source_core_sha256"] == good_sha
+    assert mp["source_schedule_mode"] == "v3"
+    assert mp["future_frame_offsets"] == A1_OFFSETS
+
+    # flashmimic-train returns rc=2 for missing, nonexistent, SHA-mismatched, or valid v2 configs.
+    for extra in ([], ["--core-index", str(missing_idx)], ["--core-index", str(bad_idx)]):
+        assert (
+            train_cli.main(
+                [
+                    "--config",
+                    str(F5_CONFIG),
+                    "--motion-manifest",
+                    str(bad_idx),
+                    "--output-dir",
+                    str(tmp_path / "out"),
+                    *extra,
+                ]
+            )
+            == 2
+        )
+    assert "TrainingWorld" not in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "TrainingEngine" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "TrainingWorld" not in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+    assert "TrainingEngine" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
 
 
 def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> None:

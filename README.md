@@ -16,14 +16,17 @@ Two recipe configs share the exact same `src/flashmimic_v2/` engine (`1,749`-D p
 
 ```python
 from flashmimic.config import load_config, validate_flashmimic_v2_config
-from flashmimic_v2.algo import FlashSAC, learner_config
-from flashmimic_v2.motion import PrototypeCriticalSampling
-from flashmimic_v2.sim import TrainingWorld
+from flashmimic_v2.algo import FlashSAC
+from flashmimic_v2.sim import TrainingEngine, model
 
-# Validates schema, source_core_index existence, and source_core_sha256.
+# Validates schema, source_core_index existence, and source_core_sha256, and propagates
+# source_core_index / source_core_sha256 / source_schedule_mode into env.commands.motion.params.
 cfg = load_config("configs/flashmimic_v2_f5.yaml", core_index="/path/to/core-v1/index.json")
 validate_flashmimic_v2_config(cfg, require_core_index=True)
-# Execute on MJWarp/MuJoCo 4.2.0 via TrainingWorld + PrototypeCriticalSampling + FlashSAC.
+# Execute on MJWarp/MuJoCo 4.2.0:
+# m, drive = model(xml_path, action_cfg)
+# world = TrainingEngine(m, drive, ref_tensor, ends_tensor, cfg, fast_env=cfg["flashmimic_v2"]["fast_env"])
+# learner = FlashSAC(cfg, critic_dim=2043, direct_mirror=True, fused_add_step=True, fast_pipeline=True, updates_per_env_step=2)
 ```
 
 1. **Default Best — `F5 EMA`** ([`configs/flashmimic_v2_f5.yaml`](configs/flashmimic_v2_f5.yaml)): Best nominal accuracy, local tracking, BONES/LAFAN pass rates, and OOD stability.
