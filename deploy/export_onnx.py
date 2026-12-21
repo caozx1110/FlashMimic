@@ -19,6 +19,7 @@ Exports:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib
 import inspect
@@ -65,6 +66,7 @@ from flashmimic_contract import (  # noqa: E402
     SONIC_KP_SDK,
     SONIC_POLICY_JOINT_ORDER,
     SONIC_TORQUE_LIMIT_SDK,
+    extract_future_frame_offsets,
 )
 
 
@@ -284,6 +286,36 @@ class DeterministicPolicyExportModule(nn.Module):
         return torch.tanh(mean)
 
 
+def _fold_post_norm_for_export(actor: nn.Module) -> tuple[nn.Module, bool]:
+    """Algebraically fold `post_norm.weight` into `predictor.mean_w.w.weight` in FP64 -> FP32.
+
+    Eliminates an extra 1024-wide elementwise scale right before the final GEMM on deterministic
+    ONNX export without altering the source checkpoint or PyTorch reference semantics.
+    """
+    post_norm = getattr(actor, "post_norm", None)
+    predictor = getattr(actor, "predictor", None)
+    mean_w = getattr(predictor, "mean_w", None) if predictor is not None else None
+    linear = getattr(mean_w, "w", None) if mean_w is not None else None
+    if (
+        post_norm is None
+        or not hasattr(post_norm, "weight")
+        or not isinstance(linear, nn.Linear)
+        or post_norm.weight.ndim != 1
+        or linear.weight.ndim != 2
+        or int(linear.weight.shape[1]) != int(post_norm.weight.shape[0])
+    ):
+        return actor, False
+    folded = copy.deepcopy(actor).eval()
+    with torch.no_grad():
+        pw = folded.post_norm.weight.detach().to(torch.float64)
+        mw = folded.predictor.mean_w.w.weight.detach().to(torch.float64)
+        folded.predictor.mean_w.w.weight.copy_(
+            (mw * pw.unsqueeze(0)).to(folded.predictor.mean_w.w.weight.dtype)
+        )
+        folded.post_norm.weight.fill_(1.0)
+    return folded, True
+
+
 class DeterministicPolicyWithDecoderExportModule(nn.Module):
     """Optional ONNX module embedding reference_residual + soft-knee + VFF + clip(±20) + SDK target."""
 
@@ -446,6 +478,7 @@ def _export_onnx_static(
     input_names: list[str],
     output_names: list[str],
     opset: int,
+    metadata_props: Mapping[str, str] | None = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     export_kwargs: dict[str, Any] = {
@@ -463,6 +496,13 @@ def _export_onnx_static(
     import onnx
 
     model = onnx.load(str(output_path))
+    if metadata_props:
+        for key, value in metadata_props.items():
+            entry = model.metadata_props.add()
+            entry.key = str(key)
+            entry.value = str(value)
+        onnx.save(model, str(output_path))
+        model = onnx.load(str(output_path))
     onnx.checker.check_model(model)
     # Verify static [1, 1749] input shape (mandatory for unitree_rl_lab OrtRunner).
     in_dims = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim]
@@ -480,6 +520,7 @@ def _verify_onnx_parity(
     seed: int = 20261216,
     multi_output: bool = False,
     atol: float = 1e-5,
+    atol_by_output: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     import onnxruntime as ort
 
@@ -530,12 +571,17 @@ def _verify_onnx_parity(
                 max_abs_by_out[name] = max(max_abs_by_out[name], max_abs)
                 max_rel_by_out[name] = max(max_rel_by_out[name], max_rel)
 
+    tol_map = {
+        name: float(atol_by_output[name]) if (atol_by_output and name in atol_by_output) else float(atol)
+        for name in out_names
+    }
     all_within_tol = bool(max_abs_by_out) and all(
-        math.isfinite(err) and err < float(atol) for err in max_abs_by_out.values()
+        math.isfinite(err) and err < tol_map[name] for name, err in max_abs_by_out.items()
     )
     return {
         "num_samples": num_samples,
         "atol": float(atol),
+        "atol_by_output": tol_map,
         "onnx_inputs": [{"name": i.name, "shape": list(i.shape), "type": i.type} for i in sess.get_inputs()],
         "onnx_outputs": [{"name": o.name, "shape": list(o.shape), "type": o.type} for o in sess.get_outputs()],
         "max_abs_err": max_abs_by_out,
@@ -554,6 +600,7 @@ def _build_deploy_yaml(
     env_cfg = run_doc["config"]["env"] if "config" in run_doc else run_doc["env"]
     step_dt = float(env_cfg.get("ctrl_dt", 0.02))
     sim_dt = float(env_cfg.get("sim_dt", 0.005))
+    future_offsets = extract_future_frame_offsets(run_doc, fps=1.0 / step_dt)
 
     return {
         # Exact unitree_rl_lab deploy/robots/g1_29dof/config/policy/*/params/deploy.yaml top-level fields:
@@ -620,7 +667,12 @@ def _build_deploy_yaml(
                 "history_length": 1,
             },
             "flashmimic_supermimic_goal": {
-                "params": {"num_future_frames": 10, "dt_future_frames": 0.02},
+                "params": {
+                    "num_future_frames": len(future_offsets),
+                    "dt_future_frames": step_dt,
+                    "control_dt": step_dt,
+                    "future_frame_offsets": [int(x) for x in future_offsets],
+                },
                 "clip": None,
                 "scale": [1.0] * 730,
                 "history_length": 1,
@@ -658,6 +710,10 @@ def _build_deploy_yaml(
                 "use_hw_88nm_hip_pitch_limit": not bool(hip_pitch_139nm),
                 "torque_limit_sonic_model12_sdk": [float(x) for x in SONIC_TORQUE_LIMIT_SDK],
                 "torque_limit_g1_hw_88nm_hip_pitch_sdk": [float(x) for x in G1_HW_TORQUE_LIMIT_SDK],
+                "joint_pos_fault_tolerance_rad": float(decoder_cfg.joint_pos_fault_tolerance_rad),
+                "max_consecutive_empty_intersection_steps": int(
+                    decoder_cfg.max_consecutive_empty_intersection_steps
+                ),
                 "bad_orientation_limit_rad": 1.0,
             },
         },
@@ -674,6 +730,8 @@ def _build_deploy_meta_yaml(
     load_meta: Mapping[str, Any],
     gate1_policy: Mapping[str, Any],
     gate1_decoder: Mapping[str, Any] | None,
+    control_dt: float = 0.02,
+    future_frame_offsets: list[int] | None = None,
 ) -> dict[str, Any]:
     offset = 0
     obs_slices = []
@@ -751,10 +809,13 @@ def _build_deploy_meta_yaml(
             ),
         },
         "control_contract": {
-            "control_dt_s": 0.02,
-            "control_hz": 50.0,
+            "control_dt_s": float(control_dt),
+            "control_hz": round(1.0 / float(control_dt), 4),
             "sim_dt_s": 0.005,
-            "sim_substeps": 4,
+            "sim_substeps": int(round(float(control_dt) / 0.005)),
+            "future_frame_offsets": (
+                list(range(1, 11)) if future_frame_offsets is None else [int(x) for x in future_frame_offsets]
+            ),
             "anchor_body": "pelvis",
             "pure_proprioception_no_mocap": True,
             "imu_yaw_alignment_formula": "q_align = yaw_only(q_pelvis_imu_t0) * conj(yaw_only(q_ref_t0)); root_rot6 = rot6(conj(q_pelvis_imu_t) * q_align * q_ref_t)",
@@ -825,6 +886,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Opt-in to 139 Nm SONIC model-12 hip-pitch torque limit instead of standard 88 Nm G1 hardware limit",
     )
+    parser.add_argument(
+        "--fold-post-norm",
+        action="store_true",
+        help="Opt-in: algebraically fold post_norm.weight into predictor.mean_w.w.weight in FP64->FP32 during ONNX export (default OFF)",
+    )
     args = parser.parse_args(argv)
 
     torch.set_num_threads(2)
@@ -834,6 +900,9 @@ def main(argv: list[str] | None = None) -> int:
         ema_half_life=args.ema_half_life,
     )
     decoder_cfg = ActionDecoderConfig.from_run_config(run_doc)
+    env_cfg = run_doc["config"]["env"] if "config" in run_doc else run_doc["env"]
+    control_dt = float(env_cfg.get("ctrl_dt", 0.02))
+    future_frame_offsets = extract_future_frame_offsets(run_doc, fps=1.0 / control_dt)
 
     out_dir = args.output_dir.resolve()
     exported_dir = out_dir / "exported"
@@ -843,15 +912,27 @@ def main(argv: list[str] | None = None) -> int:
 
     dummy_obs = torch.zeros((1, ACTOR_OBS_DIM), dtype=torch.float32)
 
+    export_actor, post_norm_folded = (
+        _fold_post_norm_for_export(actor) if args.fold_post_norm else (actor, False)
+    )
+    onnx_meta_props = {
+        "control_dt": str(control_dt),
+        "future_frame_offsets": json.dumps(future_frame_offsets),
+        "post_norm_folded": str(post_norm_folded).lower(),
+    }
+
+    # Reference PyTorch module ALWAYS stays unmodified for honest Gate 1 parity verification.
     policy_module = DeterministicPolicyExportModule(actor, obs_norm).eval()
+    policy_export_module = DeterministicPolicyExportModule(export_actor, obs_norm).eval()
     policy_onnx_path = exported_dir / "policy.onnx"
     _export_onnx_static(
-        policy_module,
+        policy_export_module,
         dummy_obs,
         policy_onnx_path,
         input_names=["obs"],
         output_names=["actions"],
         opset=args.opset,
+        metadata_props=onnx_meta_props,
     )
     gate1_policy = _verify_onnx_parity(
         policy_module,
@@ -866,9 +947,12 @@ def main(argv: list[str] | None = None) -> int:
     gate1_decoder: dict[str, Any] | None = None
     if not args.no_decoder_onnx:
         decoder_module = DeterministicPolicyWithDecoderExportModule(actor, obs_norm, decoder_cfg).eval()
+        decoder_export_module = DeterministicPolicyWithDecoderExportModule(
+            export_actor, obs_norm, decoder_cfg
+        ).eval()
         decoder_onnx_path = exported_dir / "policy_with_decoder.onnx"
         _export_onnx_static(
-            decoder_module,
+            decoder_export_module,
             dummy_obs,
             decoder_onnx_path,
             input_names=["obs"],
@@ -879,12 +963,17 @@ def main(argv: list[str] | None = None) -> int:
                 "joint_pos_target_sdk",
             ],
             opset=args.opset,
+            metadata_props=onnx_meta_props,
         )
+        # physical_actions spans [-20, 20] with soft-knee Jacobian up to g0 + 3*(g1 - g0) = 9.0,
+        # so pure FP32 ATen<->ORT actions diffs (~1.5e-6) amplify to ~1.4e-5 in u_phys while
+        # actions and joint_pos_target_{policy,sdk} stay strictly within 1e-5.
         gate1_decoder = _verify_onnx_parity(
             decoder_module,
             decoder_onnx_path,
             num_samples=args.verify_samples,
             multi_output=True,
+            atol_by_output={"physical_actions": 2.5e-5},
         )
         if not gate1_decoder["gate1_random_pass"]:
             raise RuntimeError(f"Gate 1 random parity failed for policy_with_decoder.onnx: {gate1_decoder}")
@@ -910,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         load_meta=load_meta,
         gate1_policy=gate1_policy,
         gate1_decoder=gate1_decoder,
+        control_dt=control_dt,
+        future_frame_offsets=future_frame_offsets,
     )
     deploy_meta_path.write_text(
         yaml.safe_dump(meta_doc, sort_keys=False, default_flow_style=None, width=120),
@@ -919,6 +1010,8 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "schema": "flashmimic.onnx_export_report.v1",
         "output_dir": str(out_dir),
+        "control_dt": control_dt,
+        "future_frame_offsets": [int(x) for x in future_frame_offsets],
         "policy_onnx": {
             "path": str(policy_onnx_path),
             "sha256": sha256_file(policy_onnx_path),
@@ -944,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
             "reference_velocity_feedforward": decoder_cfg.reference_velocity_feedforward,
             "action_clip_value": decoder_cfg.action_clip_value,
             "use_hw_88nm_hip_pitch_limit": not bool(args.hip_pitch_139nm),
+            "post_norm_folded": bool(post_norm_folded),
         },
         "source_meta": {k: v for k, v in load_meta.items() if k != "validation"},
         "gate1_policy_random": gate1_policy,

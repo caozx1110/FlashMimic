@@ -215,6 +215,17 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
             if (safe["use_hw_88nm_hip_pitch_limit"]) {
                 decoder_params_.use_hw_88nm_hip_pitch_limit = safe["use_hw_88nm_hip_pitch_limit"].as<bool>();
             }
+            if (safe["joint_pos_fault_tolerance_rad"]) {
+                decoder_params_.joint_pos_fault_tolerance_rad = safe["joint_pos_fault_tolerance_rad"].as<float>();
+            }
+            if (safe["max_consecutive_empty_intersection_steps"]) {
+                const int max_consec = safe["max_consecutive_empty_intersection_steps"].as<int>();
+                if (max_consec < 0) {
+                    throw std::runtime_error(
+                        "State_FlashMimic deploy.yaml 'max_consecutive_empty_intersection_steps' must be >= 0");
+                }
+                decoder_params_.max_consecutive_empty_intersection_steps = static_cast<uint32_t>(max_consec);
+            }
             if (safe["bad_orientation_limit_rad"]) {
                 decoder_params_.bad_orientation_limit_rad = safe["bad_orientation_limit_rad"].as<float>();
             }
@@ -223,6 +234,10 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
 
     if (!std::isfinite(decoder_params_.joint_limit_margin_rad) || decoder_params_.joint_limit_margin_rad < 0.0f) {
         throw std::runtime_error("State_FlashMimic deploy.yaml 'joint_limit_margin_rad' must be finite and >= 0");
+    }
+    if (!std::isfinite(decoder_params_.joint_pos_fault_tolerance_rad) ||
+        decoder_params_.joint_pos_fault_tolerance_rad < 0.0f) {
+        throw std::runtime_error("State_FlashMimic deploy.yaml 'joint_pos_fault_tolerance_rad' must be finite and >= 0");
     }
     if (!std::isfinite(decoder_params_.torque_guard_ratio) || decoder_params_.torque_guard_ratio <= 0.0f) {
         throw std::runtime_error("State_FlashMimic deploy.yaml 'torque_guard_ratio' must be finite and > 0");
@@ -382,6 +397,7 @@ void State_FlashMimic::enter()
             flashmimic::compute_safe_lead_in_steps(q0_start, q0_ref_sdk, step_dt_);
         const uint32_t lead_in_steps = std::max(configured_lead_in_steps, required_lead_in_steps);
 
+        controller_->reset_safety_guard_state();
         for (uint32_t s = 0; s < lead_in_steps && policy_thread_running_.load(std::memory_order_acquire); ++s) {
             read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
             const float u = static_cast<float>(s + 1) / static_cast<float>(lead_in_steps);
@@ -394,10 +410,15 @@ void State_FlashMimic::enter()
             const auto safe = controller_->clamp_and_verify_target_sdk(q_blend, q_sdk, dq_sdk);
             if (!safe.ok) {
                 spdlog::error(
-                    "[State_FlashMimic:{}] Lead-in command safety fault on joint {} at step {}/{}; entering Passive.",
-                    state_name_, safe.fault_joint, s, lead_in_steps);
+                    "[State_FlashMimic:{}] Lead-in command safety fault on joint {} at step {}/{} (consec_empty={}); entering Passive.",
+                    state_name_, safe.fault_joint, s, lead_in_steps, safe.consecutive_empty_intersection_steps);
                 fault_triggered_.store(true, std::memory_order_release);
                 break;
+            }
+            if (safe.empty_intersection_clamped) {
+                spdlog::warn(
+                    "[State_FlashMimic:{}] Transient empty-intersection clamped to safe pos boundary during lead-in step {} (joint_mask=0x{:x}, consec={}).",
+                    state_name_, s, safe.empty_intersection_joint_mask, safe.consecutive_empty_intersection_steps);
             }
             {
                 std::lock_guard<std::mutex> lock(cmd_mtx_);
@@ -438,10 +459,17 @@ void State_FlashMimic::enter()
             const auto decoded = controller_->decode_action(norm_action, obs, q_sdk, dq_sdk);
             if (!decoded.finite_ok || decoded.safety_fault) {
                 spdlog::error(
-                    "[State_FlashMimic:{}] Command safety/finiteness fault (joint {}) at step {}; entering Passive.",
-                    state_name_, decoded.fault_joint, step_idx);
+                    "[State_FlashMimic:{}] Command safety/finiteness fault (joint {}) at step {} (consec_empty={}); entering Passive.",
+                    state_name_, decoded.fault_joint, step_idx, decoded.consecutive_empty_intersection_steps);
                 fault_triggered_.store(true, std::memory_order_release);
                 break;
+            }
+            if (decoded.empty_intersection_clamped) {
+                spdlog::warn(
+                    "[State_FlashMimic:{}] Transient empty-intersection clamped to safe pos boundary at step {} (joint_mask=0x{:x}, consec={}, total={}).",
+                    state_name_, step_idx, decoded.empty_intersection_joint_mask,
+                    decoded.consecutive_empty_intersection_steps,
+                    controller_->empty_intersection_clamped_steps());
             }
 
             {
@@ -464,6 +492,7 @@ void State_FlashMimic::enter()
             row.imu_gyro = gyro_b;
             row.action = norm_action;
             row.infer_ms = infer_ms;
+            row.empty_intersection_clamped = decoded.empty_intersection_clamped ? 1u : 0u;
             telemetry_.append(row);
 
             std::this_thread::sleep_until(next_tick);
@@ -501,8 +530,11 @@ void State_FlashMimic::exit()
         std::filesystem::create_directories(log_output_dir_, ec);
         const auto log_path = log_output_dir_ / (state_name_ + "_" + make_timestamp_slug() + ".csv");
         if (telemetry_.flush_csv(log_path.string())) {
-            spdlog::info("[State_FlashMimic:{}] Saved {} telemetry frames to {}",
-                         state_name_, telemetry_.size(), log_path.string());
+            spdlog::info(
+                "[State_FlashMimic:{}] Saved {} telemetry frames to {} (empty_intersection_clamped_steps={}, max_consec_empty={})",
+                state_name_, telemetry_.size(), log_path.string(),
+                controller_ ? controller_->empty_intersection_clamped_steps() : 0u,
+                controller_ ? controller_->max_consecutive_empty_intersection_steps_seen() : 0u);
         } else {
             spdlog::warn("[State_FlashMimic:{}] Failed to write telemetry CSV to {}",
                          state_name_, log_path.string());

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
 import sys
 from typing import Any
@@ -30,6 +31,7 @@ from flashmimic_contract import (  # noqa: E402
     SONIC_JOINT_ORDER,
     SONIC_POLICY_JOINT_ORDER,
     compute_supermimic_goal_sequence,
+    extract_future_frame_offsets,
     quat_apply,
     quat_conjugate,
     quat_mul,
@@ -337,10 +339,16 @@ def _export_single_pack(
     spec: ClipSpec,
     data: dict[str, Any],
     output_dir: Path,
+    *,
+    future_frame_offsets: Sequence[int] | None = None,
 ) -> dict[str, Any]:
     fps = float(data["fps"])
     if abs(fps - 50.0) > 1e-3:
         raise ValueError(f"Expected 50 Hz motion data for {spec.name}, got fps={fps}")
+    offsets_used = extract_future_frame_offsets(
+        {"env": {"commands": {"motion": {"params": {"future_frame_offsets": future_frame_offsets}}}}},
+        fps=fps,
+    )
 
     q_sdk = np.ascontiguousarray(data["q_sdk"], dtype=np.float32)
     dq_sdk = np.ascontiguousarray(data["dq_sdk"], dtype=np.float32)
@@ -352,7 +360,14 @@ def _export_single_pack(
     root_ang_vel = np.ascontiguousarray(data["root_ang_vel"], dtype=np.float32)
 
     goal_vec = compute_supermimic_goal_sequence(
-        root_pos, root_quat, root_lin_vel, root_ang_vel, q_pol, dq_pol, frame_step=1
+        root_pos,
+        root_quat,
+        root_lin_vel,
+        root_ang_vel,
+        q_pol,
+        dq_pol,
+        frame_step=1,
+        future_frame_offsets=offsets_used,
     )
 
     # Safe neutral-stance cosine lead-in recommendation:
@@ -380,6 +395,8 @@ def _export_single_pack(
         root_lin_vel_ref=root_lin_vel,
         root_ang_vel_ref=root_ang_vel,
         goal_vec=goal_vec,
+        future_frame_offsets=np.asarray(offsets_used, dtype=np.int32),
+        control_dt=np.float32(1.0 / fps),
         fps=np.float32(fps),
         stand_q_sdk=SONIC_DEFAULT_JOINT_POS_SDK,
         recommended_lead_in_frames=np.int32(recommended_lead_in_frames),
@@ -452,7 +469,36 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional subset of clip names from DEFAULT_G1_SUITE to export",
     )
+    parser.add_argument(
+        "--run-config",
+        type=Path,
+        default=None,
+        help="Optional run_config.json or YAML recipe to dynamically read future_frame_offsets",
+    )
+    parser.add_argument(
+        "--future-frame-offsets",
+        type=int,
+        nargs="+",
+        default=None,
+        help="Explicit 1-indexed future frame offsets (10 strictly increasing ints; overrides --run-config)",
+    )
     args = parser.parse_args(argv)
+
+    if args.future_frame_offsets is not None:
+        future_offsets = extract_future_frame_offsets(
+            {"env": {"commands": {"motion": {"params": {"future_frame_offsets": args.future_frame_offsets}}}}}
+        )
+    elif args.run_config is not None:
+        rc_text = args.run_config.read_text(encoding="utf-8")
+        if args.run_config.suffix.lower() in (".yaml", ".yml"):
+            import yaml
+
+            run_doc = yaml.safe_load(rc_text)
+        else:
+            run_doc = json.loads(rc_text)
+        future_offsets = extract_future_frame_offsets(run_doc)
+    else:
+        future_offsets = list(range(1, 11))
 
     manifest_path = args.source_manifest.resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -484,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError(
                     f"Clip index {spec.clip_idx} expected id={spec.clip_id!r}, got {data['clip_id']!r}"
                 )
-        entry = _export_single_pack(spec, data, out_dir)
+        entry = _export_single_pack(spec, data, out_dir, future_frame_offsets=future_offsets)
         entries.append(entry)
         print(
             f"Exported {entry['name']}: frames={entry['num_frames']} ({entry['duration_s']:.1f}s) "
@@ -494,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
     pack_manifest = {
         "schema": "flashmimic.motion_pack.v1",
         "fps": 50.0,
+        "control_dt": 0.02,
+        "future_frame_offsets": [int(x) for x in future_offsets],
         "binary_format": {
             "magic": "FBM1",
             "version": 1,

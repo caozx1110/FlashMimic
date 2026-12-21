@@ -45,7 +45,7 @@ flashmimic = "flashmimic.registration"
 dev = ["pytest>=8", "ruff>=0.11", "build"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/flashmimic"]
+packages = ["src/flashmimic", "src/flashmimic_v2"]
 
 [tool.hatch.build.targets.sdist]
 include = [

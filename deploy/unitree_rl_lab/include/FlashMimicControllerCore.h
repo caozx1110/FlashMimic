@@ -29,6 +29,8 @@ constexpr size_t kHistoryLength = 10;
 constexpr double kPiDouble = 3.14159265358979323846;
 constexpr float kDefaultMaxLeadInVelRadS = 0.8f;
 constexpr uint32_t kMinLeadInSteps = 50u;
+constexpr float kDefaultJointPosFaultToleranceRad = 0.25f;
+constexpr uint32_t kDefaultMaxConsecutiveEmptyIntersectionSteps = 5u;
 
 // Exact policy -> SDK index map (identical to unitree_rl_lab joint_ids_map & SONIC_POLICY_TO_JOINT).
 constexpr std::array<int, kNumJoints> kJointIdsMap = {
@@ -294,6 +296,8 @@ struct DecoderParams
     bool enable_torque_guard = false;
     float torque_guard_ratio = 0.90f;
     bool use_hw_88nm_hip_pitch_limit = true;
+    float joint_pos_fault_tolerance_rad = kDefaultJointPosFaultToleranceRad;
+    uint32_t max_consecutive_empty_intersection_steps = kDefaultMaxConsecutiveEmptyIntersectionSteps;
     float bad_orientation_limit_rad = 1.0f;
 
     std::array<float, kNumJoints> default_joint_pos_sdk = kDefaultJointPosSdk;
@@ -311,7 +315,11 @@ struct SafeTargetResult
     std::array<float, kNumJoints> joint_pos_target_sdk{};
     std::array<float, kNumJoints> estimated_torque_sdk{};
     bool safety_clamped = false;
+    bool empty_intersection_clamped = false;
+    uint32_t empty_intersection_joint_mask = 0u;
+    uint32_t consecutive_empty_intersection_steps = 0u;
     bool ok = true;
+    bool finite_ok = true;
     int fault_joint = -1;
 };
 
@@ -323,6 +331,9 @@ struct DecodedCommand
     std::array<float, kNumJoints> joint_pos_target_sdk{};
     std::array<float, kNumJoints> estimated_torque_sdk{};
     bool safety_clamped = false;
+    bool empty_intersection_clamped = false;
+    uint32_t empty_intersection_joint_mask = 0u;
+    uint32_t consecutive_empty_intersection_steps = 0u;
     bool finite_ok = true;
     bool safety_fault = false;
     int fault_joint = -1;
@@ -367,6 +378,7 @@ public:
             q_align_ = {1.0f, 0.0f, 0.0f, 0.0f};
         }
         last_physical_action_policy_.fill(0.0f);
+        reset_safety_guard_state();
 
         SingleFrameTerms terms = compute_terms(
             pelvis_quat_wxyz, pelvis_ang_vel_b, joint_pos_sdk, joint_vel_sdk, ref_q);
@@ -413,21 +425,61 @@ public:
         assemble_obs(ref_frame, out_obs);
     }
 
+    void reset_safety_guard_state()
+    {
+        consecutive_empty_intersection_steps_ = 0u;
+        empty_intersection_clamped_steps_ = 0u;
+        max_consecutive_empty_intersection_steps_seen_ = 0u;
+    }
+
     // Unified final command safety checker used by BOTH cosine lead-in and closed-loop RL targets.
-    // Computes the exact intersection [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] when both guards
-    // are enabled. If the intersection is empty (lo > hi) or any input/parameter/output is
-    // non-finite, returns ok=false with fault_joint set rather than allowing torque clamping to
-    // push commands outside joint position limits.
+    // Computes [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi]. When transient impact velocity
+    // (|Kd * dq| > tau_cap) makes the intersection empty while all inputs are finite and measured
+    // joint positions remain within hard limit tolerance, prioritizes strict position safety by
+    // clamping to the safe position boundary closest to the torque window (letting motor drivers
+    // naturally saturate braking torque) and records explicit empty-intersection telemetry.
+    // Flags a hard fault (ok=false -> Passive) ONLY on:
+    //   1. Non-finite inputs/parameters or invalid guard configuration (including pos_lo > pos_hi);
+    //   2. Measured joint position outside [low - joint_pos_fault_tolerance_rad, high + tol];
+    //   3. Consecutive empty-intersection steps exceeding max_consecutive_empty_intersection_steps.
     SafeTargetResult clamp_and_verify_target_sdk(
         const std::array<float, kNumJoints>& raw_target_sdk,
         const std::array<float, kNumJoints>& current_joint_pos_sdk,
-        const std::array<float, kNumJoints>& current_joint_vel_sdk) const
+        const std::array<float, kNumJoints>& current_joint_vel_sdk)
     {
+        auto make_fault = [](bool finite_ok, int fault_joint,
+                             uint32_t empty_mask = 0u, uint32_t consec = 0u) -> SafeTargetResult {
+            SafeTargetResult f{};
+            f.ok = false;
+            f.finite_ok = finite_ok;
+            f.fault_joint = fault_joint;
+            f.empty_intersection_joint_mask = empty_mask;
+            f.consecutive_empty_intersection_steps = consec;
+            return f;
+        };
+
         SafeTargetResult res{};
         const auto& tau_rated =
             params_.use_hw_88nm_hip_pitch_limit
                 ? params_.torque_limit_g1_hw_sdk
                 : params_.torque_limit_model12_sdk;
+
+        if (params_.enable_joint_limit_clamp) {
+            if (!std::isfinite(params_.joint_limit_margin_rad) || params_.joint_limit_margin_rad < 0.0f) {
+                return make_fault(false, -1);
+            }
+            if (!std::isfinite(params_.joint_pos_fault_tolerance_rad) ||
+                params_.joint_pos_fault_tolerance_rad < 0.0f) {
+                return make_fault(false, -1);
+            }
+        }
+        if (params_.enable_torque_guard &&
+            (!std::isfinite(params_.torque_guard_ratio) || params_.torque_guard_ratio <= 0.0f)) {
+            return make_fault(false, -1);
+        }
+
+        uint32_t step_empty_mask = 0u;
+        int first_empty_joint = -1;
 
         for (size_t j = 0; j < kNumJoints; ++j) {
             const float q_raw = raw_target_sdk[j];
@@ -437,79 +489,94 @@ public:
             const float kd = params_.kd_sdk[j];
             const float rated = tau_rated[j];
             if (!std::isfinite(q_raw) || !std::isfinite(q_cur) || !std::isfinite(dq_cur) ||
-                !std::isfinite(kp) || !std::isfinite(kd) || !std::isfinite(rated) || rated <= 0.0f) {
-                res.ok = false;
-                res.fault_joint = static_cast<int>(j);
-                return res;
+                !std::isfinite(kp) || !std::isfinite(kd) || !std::isfinite(rated) ||
+                kp <= 0.0f || kd < 0.0f || rated <= 0.0f) {
+                return make_fault(false, static_cast<int>(j));
             }
 
             float lo = -std::numeric_limits<float>::infinity();
             float hi = std::numeric_limits<float>::infinity();
+            float pos_lo = -std::numeric_limits<float>::infinity();
+            float pos_hi = std::numeric_limits<float>::infinity();
+            float q_tau_lo = -std::numeric_limits<float>::infinity();
 
             if (params_.enable_joint_limit_clamp) {
-                if (!std::isfinite(params_.joint_limit_margin_rad) || params_.joint_limit_margin_rad < 0.0f) {
-                    res.ok = false;
-                    res.fault_joint = static_cast<int>(j);
-                    return res;
+                const float j_low = params_.joint_limit_low_sdk[j];
+                const float j_high = params_.joint_limit_high_sdk[j];
+                pos_lo = j_low + params_.joint_limit_margin_rad;
+                pos_hi = j_high - params_.joint_limit_margin_rad;
+                if (!std::isfinite(pos_lo) || !std::isfinite(pos_hi)) {
+                    return make_fault(false, static_cast<int>(j));
                 }
-                const float pos_lo = params_.joint_limit_low_sdk[j] + params_.joint_limit_margin_rad;
-                const float pos_hi = params_.joint_limit_high_sdk[j] - params_.joint_limit_margin_rad;
-                if (!std::isfinite(pos_lo) || !std::isfinite(pos_hi) || pos_lo > pos_hi) {
-                    res.ok = false;
-                    res.fault_joint = static_cast<int>(j);
-                    return res;
+                if (pos_lo > pos_hi) {
+                    return make_fault(true, static_cast<int>(j));
+                }
+                const float hard_lo = j_low - params_.joint_pos_fault_tolerance_rad;
+                const float hard_hi = j_high + params_.joint_pos_fault_tolerance_rad;
+                if (q_cur < hard_lo || q_cur > hard_hi) {
+                    return make_fault(true, static_cast<int>(j));
                 }
                 lo = std::max(lo, pos_lo);
                 hi = std::min(hi, pos_hi);
             }
 
             if (params_.enable_torque_guard) {
-                if (kp <= 0.0f || !std::isfinite(params_.torque_guard_ratio) || params_.torque_guard_ratio <= 0.0f) {
-                    res.ok = false;
-                    res.fault_joint = static_cast<int>(j);
-                    return res;
-                }
                 const float tau_cap = params_.torque_guard_ratio * rated;
-                const float q_tau_lo = q_cur + (kd * dq_cur - tau_cap) / kp;
+                q_tau_lo = q_cur + (kd * dq_cur - tau_cap) / kp;
                 const float q_tau_hi = q_cur + (kd * dq_cur + tau_cap) / kp;
                 if (!std::isfinite(q_tau_lo) || !std::isfinite(q_tau_hi) || q_tau_lo > q_tau_hi) {
-                    res.ok = false;
-                    res.fault_joint = static_cast<int>(j);
-                    return res;
+                    return make_fault(false, static_cast<int>(j));
                 }
                 lo = std::max(lo, q_tau_lo);
                 hi = std::min(hi, q_tau_hi);
             }
 
-            if (lo > hi) {
-                // Disjoint safety intersection [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] = empty.
-                res.ok = false;
-                res.fault_joint = static_cast<int>(j);
-                return res;
-            }
-
             float q_cmd = q_raw;
-            if (q_cmd < lo) {
-                q_cmd = lo;
+            if (lo > hi) {
+                step_empty_mask |= (1u << j);
+                if (first_empty_joint < 0) {
+                    first_empty_joint = static_cast<int>(j);
+                }
+                q_cmd = (q_tau_lo > pos_hi) ? pos_hi : pos_lo;
                 res.safety_clamped = true;
-            } else if (q_cmd > hi) {
-                q_cmd = hi;
-                res.safety_clamped = true;
+            } else {
+                if (q_cmd < lo) {
+                    q_cmd = lo;
+                    res.safety_clamped = true;
+                } else if (q_cmd > hi) {
+                    q_cmd = hi;
+                    res.safety_clamped = true;
+                }
             }
             if (!std::isfinite(q_cmd)) {
-                res.ok = false;
-                res.fault_joint = static_cast<int>(j);
-                return res;
+                return make_fault(false, static_cast<int>(j));
             }
             res.joint_pos_target_sdk[j] = q_cmd;
             const float tau_raw = kp * (q_cmd - q_cur) - kd * dq_cur;
             if (!std::isfinite(tau_raw)) {
-                res.ok = false;
-                res.fault_joint = static_cast<int>(j);
-                return res;
+                return make_fault(false, static_cast<int>(j));
             }
             res.estimated_torque_sdk[j] = std::clamp(tau_raw, -rated, rated);
         }
+
+        if (step_empty_mask != 0u) {
+            const uint32_t next_consec = consecutive_empty_intersection_steps_ + 1u;
+            consecutive_empty_intersection_steps_ = next_consec;
+            if (next_consec > params_.max_consecutive_empty_intersection_steps) {
+                return make_fault(true, first_empty_joint, step_empty_mask, next_consec);
+            }
+            empty_intersection_clamped_steps_ += 1u;
+            if (next_consec > max_consecutive_empty_intersection_steps_seen_) {
+                max_consecutive_empty_intersection_steps_seen_ = next_consec;
+            }
+            res.empty_intersection_clamped = true;
+            res.empty_intersection_joint_mask = step_empty_mask;
+            res.consecutive_empty_intersection_steps = next_consec;
+            res.safety_clamped = true;
+            return res;
+        }
+
+        consecutive_empty_intersection_steps_ = 0u;
         return res;
     }
 
@@ -585,8 +652,10 @@ public:
         const SafeTargetResult safe =
             clamp_and_verify_target_sdk(q_raw_sdk, current_joint_pos_sdk, current_joint_vel_sdk);
         if (!safe.ok) {
-            out.finite_ok = false;
+            out.finite_ok = safe.finite_ok;
             out.safety_fault = true;
+            out.empty_intersection_joint_mask = safe.empty_intersection_joint_mask;
+            out.consecutive_empty_intersection_steps = safe.consecutive_empty_intersection_steps;
             out.fault_joint = safe.fault_joint;
             return out;
         }
@@ -594,6 +663,9 @@ public:
         out.joint_pos_target_sdk = safe.joint_pos_target_sdk;
         out.estimated_torque_sdk = safe.estimated_torque_sdk;
         out.safety_clamped = safe.safety_clamped;
+        out.empty_intersection_clamped = safe.empty_intersection_clamped;
+        out.empty_intersection_joint_mask = safe.empty_intersection_joint_mask;
+        out.consecutive_empty_intersection_steps = safe.consecutive_empty_intersection_steps;
         for (size_t i = 0; i < kNumJoints; ++i) {
             out.joint_pos_target_policy[i] = out.joint_pos_target_sdk[kJointIdsMap[i]];
         }
@@ -632,6 +704,18 @@ public:
         return last_physical_action_policy_;
     }
     const DecoderParams& params() const { return params_; }
+    uint32_t consecutive_empty_intersection_steps() const
+    {
+        return consecutive_empty_intersection_steps_;
+    }
+    uint32_t empty_intersection_clamped_steps() const
+    {
+        return empty_intersection_clamped_steps_;
+    }
+    uint32_t max_consecutive_empty_intersection_steps_seen() const
+    {
+        return max_consecutive_empty_intersection_steps_seen_;
+    }
 
 private:
     struct SingleFrameTerms
@@ -688,6 +772,9 @@ private:
     std::array<float, 4> q_align_{1.0f, 0.0f, 0.0f, 0.0f};
     std::array<float, 3> last_gravity_b_{0.0f, 0.0f, -1.0f};
     bool initialized_ = false;
+    uint32_t consecutive_empty_intersection_steps_ = 0u;
+    uint32_t empty_intersection_clamped_steps_ = 0u;
+    uint32_t max_consecutive_empty_intersection_steps_seen_ = 0u;
 
     RingHistoryBuffer<3, kHistoryLength> hist_ang_vel_;
     RingHistoryBuffer<kNumJoints, kHistoryLength> hist_joint_pos_;
@@ -713,6 +800,7 @@ struct TelemetryRow
     std::array<float, 3> imu_gyro{};
     std::array<float, kNumJoints> action{};
     float infer_ms = 0.0f;
+    uint8_t empty_intersection_clamped = 0u;
 };
 
 class TelemetryLogger
@@ -747,7 +835,7 @@ public:
         write_hdr("imu_rpy", 3);
         write_hdr("imu_gyro", 3);
         write_hdr("action", kNumJoints);
-        ofs << ",infer_ms\n";
+        ofs << ",infer_ms,empty_intersection_clamped\n";
 
         ofs << std::fixed << std::setprecision(6);
         for (const auto& r : rows_) {
@@ -763,7 +851,7 @@ public:
             write_arr(r.imu_rpy);
             write_arr(r.imu_gyro);
             write_arr(r.action);
-            ofs << "," << r.infer_ms << "\n";
+            ofs << "," << r.infer_ms << "," << static_cast<unsigned>(r.empty_intersection_clamped) << "\n";
         }
         return ofs.good();
     }

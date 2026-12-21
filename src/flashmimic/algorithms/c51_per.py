@@ -76,6 +76,8 @@ _ALLOWED_KEYS = frozenset(
         "is_log_weight_clip",
         "audit_interval",
         "uniform_mix",
+        "alpha_start",
+        "alpha_anneal_steps",
     }
 )
 
@@ -98,6 +100,8 @@ class C51PERConfig:
     is_log_weight_clip: float = 12.0
     audit_interval: int = 5000
     uniform_mix: float = 0.0
+    alpha_start: float | None = None
+    alpha_anneal_steps: int = 0
 
     def manifest(self) -> dict[str, Any]:
         out = {
@@ -117,6 +121,9 @@ class C51PERConfig:
         }
         if self.uniform_mix > 0.0:
             out["uniform_mix"] = float(self.uniform_mix)
+        if self.alpha_start is not None:
+            out["alpha_start"] = float(self.alpha_start)
+            out["alpha_anneal_steps"] = int(self.alpha_anneal_steps)
         return out
 
 
@@ -205,6 +212,15 @@ def parse_c51_per_config(raw: Any) -> C51PERConfig:
     uniform_mix = _require_float(raw.get("uniform_mix", 0.0), "uniform_mix", minimum=0.0)
     if not (uniform_mix < 1.0):
         raise ValueError(f"c51_per.uniform_mix must be in [0.0, 1.0), got {uniform_mix!r}")
+    raw_alpha_start = raw.get("alpha_start", None)
+    alpha_start = (
+        None
+        if raw_alpha_start is None
+        else _require_float(raw_alpha_start, "alpha_start", minimum=0.0)
+    )
+    alpha_anneal_steps = _require_int(
+        raw.get("alpha_anneal_steps", 0), "alpha_anneal_steps", minimum=0
+    )
     return C51PERConfig(
         enabled=True,
         k_cand=k_cand,
@@ -220,6 +236,8 @@ def parse_c51_per_config(raw: Any) -> C51PERConfig:
         is_log_weight_clip=is_log_weight_clip,
         audit_interval=audit_interval,
         uniform_mix=uniform_mix,
+        alpha_start=alpha_start,
+        alpha_anneal_steps=alpha_anneal_steps,
     )
 
 
@@ -263,7 +281,7 @@ def gumbel_topk_resample(
     priorities: torch.Tensor,
     *,
     sample_size: int,
-    alpha: float,
+    alpha: float | torch.Tensor,
     beta_tensor: torch.Tensor,
     eps: float = 1e-6,
     dedup_candidates: bool = True,
@@ -329,18 +347,17 @@ def gumbel_topk_resample(
     if not (0.0 <= u_mix < 1.0):
         raise ValueError(f"uniform_mix must be in [0.0, 1.0), got {uniform_mix!r}")
 
-    scaled_log_p = float(alpha) * log_cand_p
+    scaled_log_p = (alpha * log_cand_p) if isinstance(alpha, torch.Tensor) else (float(alpha) * log_cand_p)
     gumbel = -torch.log(-torch.log(u))
     if u_mix == 0.0:
-        scores = scaled_log_p + gumbel
-        q_eff = None
+        log_q_eff_all = scaled_log_p
     else:
-        # Mixture proposal P_eff = (1 - u_mix) * P_PER + u_mix * P_uniform (overflow-safe shift).
-        shift = scaled_log_p.amax(dim=-1, keepdim=True)
-        q_raw = torch.exp(scaled_log_p - shift)
-        q_mean = q_raw.mean(dim=-1, keepdim=True).clamp_min(1e-30)
-        q_eff = (1.0 - u_mix) * q_raw + u_mix * q_mean
-        scores = torch.log(q_eff.clamp_min(1e-30)) + gumbel
+        # Mixture proposal P_eff = (1 - u_mix) * P_PER + u_mix * P_uniform computed stably in log-space.
+        log_q_mean_all = torch.logsumexp(scaled_log_p, dim=-1, keepdim=True) - math.log(m_cols)
+        log_term_per = scaled_log_p + math.log(1.0 - u_mix)
+        log_term_uni = log_q_mean_all + math.log(u_mix)
+        log_q_eff_all = torch.logaddexp(log_term_per, log_term_uni.expand_as(log_term_per))
+    scores = log_q_eff_all + gumbel
 
     if dedup_candidates:
         is_dup = _dedup_mask_owner_table(
@@ -355,18 +372,12 @@ def gumbel_topk_resample(
     _, top_pos = torch.topk(scores, k=b_size, dim=-1, largest=True, sorted=False)
     chosen = torch.gather(cand_2d, dim=-1, index=top_pos)
     chosen_p = torch.gather(cand_p, dim=-1, index=top_pos)
-    if q_eff is None:
-        # Self-normalized importance-weighted approximation for finite-pool Gumbel-Top-K resampling.
-        chosen_scaled_log_p = torch.gather(scaled_log_p, dim=-1, index=top_pos)
-        log_q_mean = torch.logsumexp(chosen_scaled_log_p, dim=-1, keepdim=True) - math.log(b_size)
-        log_ratio = chosen_scaled_log_p - log_q_mean
-    else:
-        # Self-normalized importance-weighted approximation for finite-pool Gumbel-Top-K resampling
-        # under the mixed proposal P_eff: w_i = (q_eff_i / mean(q_eff))^{-beta}.
-        chosen_q_eff = torch.gather(q_eff, dim=-1, index=top_pos)
-        log_q_eff = torch.log(chosen_q_eff.clamp_min(1e-30))
-        log_q_mean = torch.log(chosen_q_eff.mean(dim=-1, keepdim=True).clamp_min(1e-30))
-        log_ratio = log_q_eff - log_q_mean
+    # Self-normalized importance-weighted approximation for finite-pool Gumbel-Top-K resampling:
+    # w_i ~ (q_eff_i / mean_chosen(q_eff))^{-beta}, where q_eff_i = (1-u_mix)*p_i^alpha + u_mix*mean(p^alpha),
+    # unifying u_mix == 0.0 and u_mix > 0.0 continuously and preserving alpha in IS weights.
+    chosen_log_q = torch.gather(log_q_eff_all, dim=-1, index=top_pos)
+    log_q_mean = torch.logsumexp(chosen_log_q, dim=-1, keepdim=True) - math.log(b_size)
+    log_ratio = chosen_log_q - log_q_mean
     log_w = (-beta_tensor * log_ratio).clamp(
         min=-float(is_log_weight_clip), max=float(is_log_weight_clip)
     )
@@ -429,6 +440,9 @@ class C51PrioritizedSampler:
             float(cfg.beta_start), dtype=torch.float32, device=self.device
         )
         self._current_beta = float(cfg.beta_start)
+        init_alpha = float(cfg.alpha if cfg.alpha_start is None else cfg.alpha_start)
+        self._alpha_tensor = torch.tensor(init_alpha, dtype=torch.float32, device=self.device)
+        self._current_alpha = init_alpha
 
         self._rng = torch.Generator(device=self.device)
         self._rng.manual_seed(int(seed))
@@ -497,7 +511,7 @@ class C51PrioritizedSampler:
             self._cand_in,
             self.priorities,
             sample_size=self.batch_size,
-            alpha=self.cfg.alpha,
+            alpha=self._alpha_tensor if self.cfg.alpha_start is not None else self.cfg.alpha,
             beta_tensor=self._beta_tensor,
             eps=self.cfg.eps,
             dedup_candidates=self.cfg.dedup_candidates,
@@ -594,6 +608,24 @@ class C51PrioritizedSampler:
             self._beta_tensor.fill_(beta)
             self._current_beta = beta
         return beta
+
+    def alpha_for_iteration(self, iteration: int) -> float:
+        if (
+            self.cfg.alpha_start is None
+            or self.cfg.alpha_anneal_steps <= 0
+            or self.cfg.alpha_start == self.cfg.alpha
+        ):
+            return float(self.cfg.alpha)
+        frac = min(1.0, max(0.0, float(iteration) / float(self.cfg.alpha_anneal_steps)))
+        return float(self.cfg.alpha_start + frac * (self.cfg.alpha - self.cfg.alpha_start))
+
+    @torch.no_grad()
+    def update_alpha_for_iteration(self, iteration: int) -> float:
+        alpha = self.alpha_for_iteration(iteration)
+        if alpha != self._current_alpha:
+            self._alpha_tensor.fill_(alpha)
+            self._current_alpha = alpha
+        return alpha
 
     @torch.no_grad()
     def initialize_ring_spans(self, start: int, end: int) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from collections.abc import Mapping, MutableMapping
@@ -141,7 +142,7 @@ def _set_dotted(root: MutableMapping[str, Any], dotted_key: str, value: Any) -> 
 
 def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> dict[str, Any]:
     """Apply flagship/ablation YAML sections cleanly onto a resolved base config."""
-    for section in ("algo", "training", "env", "reward", "runtime"):
+    for section in ("algo", "training", "env", "reward", "runtime", "flashmimic_v2"):
         if section in recipe and isinstance(recipe[section], Mapping):
             if section not in cfg or not isinstance(cfg[section], dict):
                 cfg[section] = {}
@@ -219,12 +220,90 @@ def load_yaml_or_json(path: Path | str) -> dict[str, Any]:
     return data
 
 
+def validate_flashmimic_v2_config(
+    cfg: Mapping[str, Any],
+    *,
+    require_core_index: bool = False,
+) -> dict[str, Any]:
+    """Validate ``flashmimic_v2`` section (schema + optional ``source_core_index`` existence & SHA256)."""
+    v2 = cfg.get("flashmimic_v2")
+    if not isinstance(v2, Mapping):
+        raise ValueError("Missing or non-mapping 'flashmimic_v2' section")
+
+    offsets = v2.get("future_frame_offsets")
+    if not isinstance(offsets, (list, tuple)) or len(offsets) != 10:
+        raise ValueError(
+            f"flashmimic_v2.future_frame_offsets must be a 10-element list of ints, got {offsets!r}"
+        )
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in offsets) or any(
+        b <= a for a, b in zip(offsets, offsets[1:])
+    ):
+        raise ValueError(
+            f"flashmimic_v2.future_frame_offsets must be strictly increasing ints >= 1, got {offsets!r}"
+        )
+
+    fine_mode = v2.get("fine_local_reward")
+    if fine_mode not in ("off", "v2_dual", "v2_dual_ee"):
+        raise ValueError(
+            f"flashmimic_v2.fine_local_reward must be one of ('off', 'v2_dual', 'v2_dual_ee'), got {fine_mode!r}"
+        )
+
+    fric = v2.get("friction_stratified")
+    if fric is not None and (not isinstance(fric, (list, tuple)) or len(fric) != 5):
+        raise ValueError(
+            f"flashmimic_v2.friction_stratified must be null or length-5 list, got {fric!r}"
+        )
+
+    delay_prob = float(v2.get("control_delay_prob", 0.0))
+    if not (0.0 <= delay_prob <= 1.0):
+        raise ValueError(
+            f"flashmimic_v2.control_delay_prob must be in [0, 1], got {delay_prob!r}"
+        )
+
+    wrist_dr = v2.get("wrist_load_dr")
+    if wrist_dr is not None and (not isinstance(wrist_dr, (list, tuple)) or len(wrist_dr) != 2):
+        raise ValueError(
+            f"flashmimic_v2.wrist_load_dr must be null or length-2 list, got {wrist_dr!r}"
+        )
+
+    core_index = v2.get("source_core_index")
+    core_sha = v2.get("source_core_sha256")
+    if core_index is None:
+        if require_core_index:
+            raise ValueError(
+                "flashmimic_v2.source_core_index is required to run FlashMimic v2 training; "
+                "pass --core-index /path/to/core-v1/index.json or set FLASHMIMIC_CORE_INDEX."
+            )
+    else:
+        if not isinstance(core_index, str) or not core_index.strip():
+            raise ValueError(
+                f"flashmimic_v2.source_core_index must be a non-empty path or null, got {core_index!r}"
+            )
+        idx_path = Path(core_index).expanduser().resolve()
+        if not idx_path.is_file():
+            raise FileNotFoundError(
+                f"flashmimic_v2.source_core_index file not found: {idx_path}"
+            )
+        if not isinstance(core_sha, str) or not core_sha.strip():
+            raise ValueError(
+                "flashmimic_v2.source_core_sha256 is required when source_core_index is set."
+            )
+        actual_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
+        if actual_sha != core_sha.strip().lower():
+            raise ValueError(
+                f"flashmimic_v2.source_core_index SHA256 mismatch for {idx_path}: "
+                f"expected {core_sha}, got {actual_sha}"
+            )
+    return dict(v2)
+
+
 def load_config(
     config_path: Path | str | None = None,
     *,
     base_config_path: Path | str | None = None,
     motion_manifest: Path | str | None = None,
     mmap_sidecar: Path | str | None = None,
+    core_index: Path | str | None = None,
     seed: int | None = None,
     max_iterations: int | None = None,
     num_envs: int | None = None,
@@ -251,6 +330,8 @@ def load_config(
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
         # Full run_config.json document
         cfg = normalize_config_targets(copy.deepcopy(raw["config"]))
+        if "flashmimic_v2" in raw and "flashmimic_v2" not in cfg:
+            cfg["flashmimic_v2"] = copy.deepcopy(raw["flashmimic_v2"])
     elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
         # Standalone full YAML config
         cfg = normalize_config_targets(copy.deepcopy(raw))
@@ -290,5 +371,37 @@ def load_config(
 
     if output_dir is not None:
         cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
+
+    if "flashmimic_v2" in cfg:
+        core_val = core_index or os.environ.get("FLASHMIMIC_CORE_INDEX")
+        if core_val is not None:
+            cfg["flashmimic_v2"]["source_core_index"] = str(Path(core_val).expanduser().resolve())
+        v2 = validate_flashmimic_v2_config(cfg, require_core_index=False)
+        motion_params = (
+            cfg.setdefault("env", {})
+            .setdefault("commands", {})
+            .setdefault("motion", {})
+            .setdefault("params", {})
+        )
+        motion_params["future_frame_offsets"] = list(v2["future_frame_offsets"])
+        if v2.get("source_core_index") is not None:
+            resolved_idx = str(Path(v2["source_core_index"]).expanduser().resolve())
+            cfg["flashmimic_v2"]["source_core_index"] = resolved_idx
+            motion_params["source_core_index"] = resolved_idx
+            motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+        else:
+            if motion_params.get("source_core_index") is not None:
+                raise ValueError(
+                    "Unverified nested env.commands.motion.params.source_core_index is not allowed "
+                    "when flashmimic_v2.source_core_index is null; pass --core-index or set "
+                    "flashmimic_v2.source_core_index with source_core_sha256."
+                )
+            motion_params.pop("source_core_index", None)
+            if v2.get("source_core_sha256") is not None:
+                motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+            else:
+                motion_params.pop("source_core_sha256", None)
+        if v2.get("source_schedule_mode") is not None:
+            motion_params["source_schedule_mode"] = str(v2["source_schedule_mode"])
 
     return cfg

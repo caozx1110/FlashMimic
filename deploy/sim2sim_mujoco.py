@@ -57,6 +57,8 @@ from analyze_real_g1_log import analyze_telemetry, load_telemetry_csv  # noqa: E
 from flashmimic_contract import (  # noqa: E402
     ACTOR_OBS_DIM,
     ActionDecoderConfig,
+    DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD,
+    DEFAULT_MAX_CONSECUTIVE_EMPTY_INTERSECTION_STEPS,
     FlashMimicActionDecoder,
     FlashMimicObsBuilder,
     JOINT_TO_POLICY_ARR,
@@ -170,6 +172,15 @@ def _load_decoder_from_deploy_yaml(
         ),
         torque_guard_ratio=float(safe.get("torque_guard_ratio", 0.90)),
         use_hw_88nm_hip_pitch_limit=bool(safe.get("use_hw_88nm_hip_pitch_limit", True)),
+        joint_pos_fault_tolerance_rad=float(
+            safe.get("joint_pos_fault_tolerance_rad", DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD)
+        ),
+        max_consecutive_empty_intersection_steps=int(
+            safe.get(
+                "max_consecutive_empty_intersection_steps",
+                DEFAULT_MAX_CONSECUTIVE_EMPTY_INTERSECTION_STEPS,
+            )
+        ),
     )
     kp_sdk = np.asarray(doc["stiffness"], dtype=np.float32)
     kd_sdk = np.asarray(doc["damping"], dtype=np.float32)
@@ -204,6 +215,8 @@ def make_guarded_decoder_config(
         enable_torque_guard=True,
         torque_guard_ratio=ratio,
         use_hw_88nm_hip_pitch_limit=True,
+        joint_pos_fault_tolerance_rad=raw_cfg.joint_pos_fault_tolerance_rad,
+        max_consecutive_empty_intersection_steps=raw_cfg.max_consecutive_empty_intersection_steps,
     )
 
 
@@ -363,6 +376,8 @@ def run_single_clip_sim2sim(
     terminated = False
     safety_fault = False
     safety_clamped_steps = 0
+    empty_intersection_clamped_steps = 0
+    empty_intersection_joints_seen: set[int] = set()
     termination_reason = "completed"
     completed_steps = 0
     push_impulse_ns: float | None = None
@@ -390,6 +405,9 @@ def run_single_clip_sim2sim(
             break
         if decoded.safety_clamped:
             safety_clamped_steps += 1
+        if decoded.empty_intersection_clamped:
+            empty_intersection_clamped_steps += 1
+            empty_intersection_joints_seen.update(decoded.empty_intersection_joints)
         last_u_clipped = decoded.clipped_physical_action_policy
 
         # 3. Record 50 Hz telemetry BEFORE physics step (matches State_FlashMimic RT loop).
@@ -487,6 +505,11 @@ def run_single_clip_sim2sim(
         "safety_guards_enabled": bool(decoder_cfg.enable_joint_limit_clamp or decoder_cfg.enable_torque_guard),
         "use_hw_88nm_hip_pitch_limit": bool(decoder_cfg.use_hw_88nm_hip_pitch_limit),
         "safety_clamped_steps": safety_clamped_steps,
+        "empty_intersection_clamped_steps": empty_intersection_clamped_steps,
+        "max_consecutive_empty_intersection_steps": int(
+            decoder.max_consecutive_empty_intersection_steps_seen
+        ),
+        "empty_intersection_joints": sorted(empty_intersection_joints_seen),
         "safety_fault": safety_fault,
         "completed_steps": completed_steps,
         "total_steps": num_frames,
@@ -727,7 +750,9 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"[Gate3-SafetyGuard] {name:28s} pass={sres['completed_full_clip']} "
                 f"steps={sres['completed_steps']:4d}/{sres['total_steps']:4d} "
-                f"clamped={sres['safety_clamped_steps']} fault={sres['safety_fault']} "
+                f"clamped={sres['safety_clamped_steps']} "
+                f"empty_clamped={sres['empty_intersection_clamped_steps']} "
+                f"fault={sres['safety_fault']} "
                 f"reason={sres['termination_reason']}",
                 flush=True,
             )

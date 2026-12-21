@@ -382,6 +382,71 @@ def quat_to_rpy_xyz(q: np.ndarray) -> np.ndarray:
 # 3. SuperMimic 730D goal computation (pure NumPy, reference-only)
 # ---------------------------------------------------------------------------
 
+def _validate_future_frame_offsets(raw_offsets: Sequence[int] | np.ndarray) -> list[int]:
+    if isinstance(raw_offsets, np.ndarray):
+        if raw_offsets.ndim != 1:
+            raise ValueError(
+                f"future_frame_offsets must be 1-D of length {SUPERMIMIC_GOAL_FRAMES}, got {raw_offsets.shape}"
+            )
+        raw_offsets = raw_offsets.tolist()
+    if isinstance(raw_offsets, (str, bytes)) or not isinstance(raw_offsets, Sequence):
+        raise TypeError(
+            f"future_frame_offsets must be a sequence of ints, got {type(raw_offsets).__name__}"
+        )
+    if len(raw_offsets) != SUPERMIMIC_GOAL_FRAMES:
+        raise ValueError(
+            f"future_frame_offsets must have length {SUPERMIMIC_GOAL_FRAMES}, got {len(raw_offsets)}"
+        )
+    offsets: list[int] = []
+    for idx, raw in enumerate(raw_offsets):
+        if isinstance(raw, bool) or not isinstance(raw, (int, np.integer)):
+            raise TypeError(f"future_frame_offsets[{idx}] must be an int, got {raw!r}")
+        val = int(raw)
+        if val < 1:
+            raise ValueError(
+                f"future_frame_offsets[{idx}] must be >= 1 (1-indexed future frames), got {val}"
+            )
+        if offsets and val <= offsets[-1]:
+            raise ValueError(
+                f"future_frame_offsets must be strictly increasing, got {list(raw_offsets)}"
+            )
+        offsets.append(val)
+    return offsets
+
+
+def extract_future_frame_offsets(
+    run_config: Mapping[str, Any] | None,
+    *,
+    fps: float = 50.0,
+) -> list[int]:
+    """Extract 1-indexed 10-frame supermimic_goal offsets from run_config (default [1..10])."""
+    if not isinstance(run_config, Mapping):
+        return list(range(1, SUPERMIMIC_GOAL_FRAMES + 1))
+    cfg = run_config.get("config", run_config)
+    env = cfg.get("env", {}) if isinstance(cfg, Mapping) else {}
+    commands = env.get("commands", {}) if isinstance(env, Mapping) else {}
+    motion = commands.get("motion", {}) if isinstance(commands, Mapping) else {}
+    params = motion.get("params", {}) if isinstance(motion, Mapping) else {}
+    raw_offsets = params.get("future_frame_offsets") if isinstance(params, Mapping) else None
+    dt = params.get("supermimic_goal_dt") if isinstance(params, Mapping) else None
+    if raw_offsets is None and isinstance(run_config.get("flashmimic_v2"), Mapping):
+        raw_offsets = run_config["flashmimic_v2"].get("future_frame_offsets")
+    if raw_offsets is not None:
+        if dt is not None and abs(float(dt) - 0.02) > 1e-9:
+            raise ValueError(
+                "Cannot combine explicit future_frame_offsets with non-default supermimic_goal_dt"
+            )
+        return _validate_future_frame_offsets(raw_offsets)
+    dt_val = 0.02 if dt is None else dt
+    if isinstance(dt_val, bool) or not isinstance(dt_val, (int, float)) or not 0.02 <= float(dt_val) <= 0.2:
+        raise ValueError("supermimic_goal_dt must be None or in [0.02, 0.2] s")
+    steps = float(dt_val) * float(fps)
+    step = int(round(steps))
+    if step < 1 or abs(steps - step) > 1e-6:
+        raise ValueError(f"SuperMimic goal needs integral control-step frames, fps={fps}")
+    return [step * k for k in range(1, SUPERMIMIC_GOAL_FRAMES + 1)]
+
+
 def compute_supermimic_goal_at_frame(
     frame_idx: int,
     root_pos_w: np.ndarray,
@@ -392,12 +457,17 @@ def compute_supermimic_goal_at_frame(
     joint_vel_policy: np.ndarray,
     *,
     frame_step: int = 1,
+    future_frame_offsets: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute 730D SuperMimic goal vector for a single clip frame index."""
     num_frames = int(root_pos_w.shape[0])
     last = num_frames - 1
     t0 = min(max(int(frame_idx), 0), last)
-    future_idx = np.minimum(t0 + np.arange(1, SUPERMIMIC_GOAL_FRAMES + 1) * frame_step, last)
+    if future_frame_offsets is None:
+        offsets_arr = np.arange(1, SUPERMIMIC_GOAL_FRAMES + 1, dtype=np.int64) * int(frame_step)
+    else:
+        offsets_arr = np.asarray(_validate_future_frame_offsets(future_frame_offsets), dtype=np.int64)
+    future_idx = np.minimum(t0 + offsets_arr, last)
 
     heading = yaw_only_quat(root_quat_w[t0])
     inv_heading = quat_conjugate(heading)
@@ -427,6 +497,7 @@ def compute_supermimic_goal_sequence(
     joint_vel_policy: np.ndarray,
     *,
     frame_step: int = 1,
+    future_frame_offsets: Sequence[int] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Vectorized 730D SuperMimic goal computation for all T frames in a clip."""
     num_frames = int(root_pos_w.shape[0])
@@ -441,6 +512,7 @@ def compute_supermimic_goal_sequence(
             joint_pos_policy,
             joint_vel_policy,
             frame_step=frame_step,
+            future_frame_offsets=future_frame_offsets,
         )
     return out
 
@@ -639,6 +711,11 @@ class FlashMimicObsBuilder:
 # 5. Reference-Residual + Soft-Knee + VFF Action Decoder (+ Hardware Safety)
 # ---------------------------------------------------------------------------
 
+# Default hardware safety guardrail fault thresholds (shared bit-for-bit with C++17).
+DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD = 0.25
+DEFAULT_MAX_CONSECUTIVE_EMPTY_INTERSECTION_STEPS = 5
+
+
 @dataclass(frozen=True)
 class ActionDecoderConfig:
     normalized_action_mode: str = "reference_residual"
@@ -654,6 +731,8 @@ class ActionDecoderConfig:
     enable_torque_guard: bool = False
     torque_guard_ratio: float = 0.90
     use_hw_88nm_hip_pitch_limit: bool = True
+    joint_pos_fault_tolerance_rad: float = DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD
+    max_consecutive_empty_intersection_steps: int = DEFAULT_MAX_CONSECUTIVE_EMPTY_INTERSECTION_STEPS
 
     @classmethod
     def from_run_config(cls, cfg: Mapping[str, Any]) -> "ActionDecoderConfig":
@@ -683,7 +762,12 @@ class SafeTargetResult:
     joint_pos_target_sdk: np.ndarray  # safe clamped q_target in SDK order (29,)
     estimated_torque_sdk: np.ndarray  # estimated PD torque in SDK order (29,)
     safety_clamped: bool = False
+    empty_intersection_clamped: bool = False
+    empty_intersection_joint_mask: int = 0
+    empty_intersection_joints: tuple[int, ...] = ()
+    consecutive_empty_intersection_steps: int = 0
     ok: bool = True
+    finite_ok: bool = True
     fault_joint: int = -1
     fault_reason: str | None = None
 
@@ -695,6 +779,10 @@ class DecodedAction:
     joint_pos_target_policy: np.ndarray  # q_target in policy order (29,)
     joint_pos_target_sdk: np.ndarray  # q_target in SDK/MuJoCo order (29,)
     safety_clamped: bool = False
+    empty_intersection_clamped: bool = False
+    empty_intersection_joint_mask: int = 0
+    empty_intersection_joints: tuple[int, ...] = ()
+    consecutive_empty_intersection_steps: int = 0
 
 
 class FlashMimicActionDecoder:
@@ -748,6 +836,15 @@ class FlashMimicActionDecoder:
             if torque_limit_g1_hw_sdk is None
             else np.asarray(torque_limit_g1_hw_sdk, dtype=np.float32).reshape(29).copy()
         )
+        self.consecutive_empty_intersection_steps: int = 0
+        self.empty_intersection_clamped_steps: int = 0
+        self.max_consecutive_empty_intersection_steps_seen: int = 0
+
+    def reset_safety_guard_state(self) -> None:
+        """Reset stateful safety-guard telemetry counters (mirrors C++17 reset)."""
+        self.consecutive_empty_intersection_steps = 0
+        self.empty_intersection_clamped_steps = 0
+        self.max_consecutive_empty_intersection_steps_seen = 0
 
     def clamp_and_verify_target_sdk(
         self,
@@ -756,85 +853,251 @@ class FlashMimicActionDecoder:
         current_joint_pos_sdk: np.ndarray | None = None,
         current_joint_vel_sdk: np.ndarray | None = None,
     ) -> SafeTargetResult:
-        """Unified final safety checker computing exact [pos_lo, pos_hi] ∩ [tau_lo, tau_hi]."""
+        """Unified final safety checker matching C++17 ``FlashMimicControllerCore::clamp_and_verify_target_sdk``.
+
+        When ``[pos_lo, pos_hi] ∩ [tau_lo, tau_hi]`` is empty due to a transient high-velocity
+        impact (``|Kd * dq| > tau_cap``) while all inputs are finite and measured ``q_cur`` stays
+        within the hard joint-limit tolerance, prioritizes strict position safety by clamping to the
+        safe position boundary closest to the torque window (``pos_hi`` if ``tau_lo > pos_hi``,
+        else ``pos_lo``), letting motor drivers saturate braking torque, and records telemetry.
+
+        Hard faults (``ok=False``) trigger on non-finite/invalid inputs or parameters, inverted
+        position window (``pos_lo > pos_hi``), measured over-travel outside
+        ``[j_low - joint_pos_fault_tolerance_rad, j_high + joint_pos_fault_tolerance_rad]``, or
+        consecutive empty-intersection steps exceeding ``max_consecutive_empty_intersection_steps``.
+        """
         cfg = self.cfg
-        q_raw = np.asarray(raw_target_sdk, dtype=np.float32).reshape(29)
         zeros = np.zeros(29, dtype=np.float32)
-        if not np.isfinite(q_raw).all():
-            bad = int(np.flatnonzero(~np.isfinite(q_raw))[0])
-            return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite target")
 
-        tau_rated = self.torque_limit_g1_hw_sdk if cfg.use_hw_88nm_hip_pitch_limit else self.torque_limit_model12_sdk
-        if not (np.isfinite(self.kp_sdk).all() and np.isfinite(self.kd_sdk).all() and np.isfinite(tau_rated).all() and np.all(tau_rated > 0.0)):
-            return SafeTargetResult(zeros, zeros, False, False, 0, "invalid PD gains or torque limits")
+        def _fault(
+            *,
+            finite_ok: bool,
+            fault_joint: int,
+            reason: str,
+            empty_mask: int = 0,
+            empty_joints: tuple[int, ...] = (),
+            consec: int = 0,
+        ) -> SafeTargetResult:
+            return SafeTargetResult(
+                joint_pos_target_sdk=zeros.copy(),
+                estimated_torque_sdk=zeros.copy(),
+                safety_clamped=False,
+                empty_intersection_clamped=False,
+                empty_intersection_joint_mask=empty_mask,
+                empty_intersection_joints=empty_joints,
+                consecutive_empty_intersection_steps=consec,
+                ok=False,
+                finite_ok=finite_ok,
+                fault_joint=fault_joint,
+                fault_reason=reason,
+            )
 
-        lo = np.full(29, -np.inf, dtype=np.float32)
-        hi = np.full(29, np.inf, dtype=np.float32)
+        q_raw = np.asarray(raw_target_sdk, dtype=np.float32).reshape(29)
+        tau_rated = (
+            self.torque_limit_g1_hw_sdk
+            if cfg.use_hw_88nm_hip_pitch_limit
+            else self.torque_limit_model12_sdk
+        )
+
+        margin = np.float32(cfg.joint_limit_margin_rad)
+        pos_fault_tol = np.float32(cfg.joint_pos_fault_tolerance_rad)
+        ratio = np.float32(cfg.torque_guard_ratio)
+        max_consec = cfg.max_consecutive_empty_intersection_steps
 
         if cfg.enable_joint_limit_clamp:
-            margin = float(cfg.joint_limit_margin_rad)
-            if not math.isfinite(margin) or margin < 0.0:
-                return SafeTargetResult(zeros, zeros, False, False, 0, "invalid joint_limit_margin_rad")
-            pos_lo = (self.joint_limit_low_sdk + np.float32(margin)).astype(np.float32)
-            pos_hi = (self.joint_limit_high_sdk - np.float32(margin)).astype(np.float32)
-            if not (np.isfinite(pos_lo).all() and np.isfinite(pos_hi).all()) or bool(np.any(pos_lo > pos_hi)):
-                bad_arr = np.flatnonzero((~np.isfinite(pos_lo)) | (~np.isfinite(pos_hi)) | (pos_lo > pos_hi))
-                return SafeTargetResult(zeros, zeros, False, False, int(bad_arr[0]), "invalid joint limits")
-            lo = np.maximum(lo, pos_lo)
-            hi = np.minimum(hi, pos_hi)
-
-        q_cur: np.ndarray | None = None
-        dq_cur: np.ndarray | None = None
-        if current_joint_pos_sdk is not None:
-            q_cur = np.asarray(current_joint_pos_sdk, dtype=np.float32).reshape(29)
-            if not np.isfinite(q_cur).all():
-                bad = int(np.flatnonzero(~np.isfinite(q_cur))[0])
-                return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite current_joint_pos_sdk")
-        if current_joint_vel_sdk is not None:
-            dq_cur = np.asarray(current_joint_vel_sdk, dtype=np.float32).reshape(29)
-            if not np.isfinite(dq_cur).all():
-                bad = int(np.flatnonzero(~np.isfinite(dq_cur))[0])
-                return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite current_joint_vel_sdk")
+            if not math.isfinite(float(margin)) or float(margin) < 0.0:
+                return _fault(finite_ok=False, fault_joint=-1, reason="invalid joint_limit_margin_rad")
+            if not math.isfinite(float(pos_fault_tol)) or float(pos_fault_tol) < 0.0:
+                return _fault(
+                    finite_ok=False,
+                    fault_joint=-1,
+                    reason=f"invalid joint_pos_fault_tolerance_rad={cfg.joint_pos_fault_tolerance_rad}",
+                )
 
         if cfg.enable_torque_guard:
-            if q_cur is None or dq_cur is None:
-                return SafeTargetResult(zeros, zeros, False, False, 0, "torque guard requires current q and dq")
-            ratio = float(cfg.torque_guard_ratio)
-            if not math.isfinite(ratio) or ratio <= 0.0 or bool(np.any(self.kp_sdk <= 0.0)):
-                return SafeTargetResult(zeros, zeros, False, False, 0, "invalid torque_guard_ratio or kp")
-            tau_cap = np.float32(ratio) * tau_rated
-            q_tau_lo = (q_cur + (self.kd_sdk * dq_cur - tau_cap) / self.kp_sdk).astype(np.float32)
-            q_tau_hi = (q_cur + (self.kd_sdk * dq_cur + tau_cap) / self.kp_sdk).astype(np.float32)
-            if not (np.isfinite(q_tau_lo).all() and np.isfinite(q_tau_hi).all()) or bool(np.any(q_tau_lo > q_tau_hi)):
-                bad_arr = np.flatnonzero((~np.isfinite(q_tau_lo)) | (~np.isfinite(q_tau_hi)) | (q_tau_lo > q_tau_hi))
-                return SafeTargetResult(zeros, zeros, False, False, int(bad_arr[0]), "invalid torque bounds")
-            lo = np.maximum(lo, q_tau_lo)
-            hi = np.minimum(hi, q_tau_hi)
+            if current_joint_pos_sdk is None or current_joint_vel_sdk is None:
+                return _fault(
+                    finite_ok=False,
+                    fault_joint=-1,
+                    reason="torque guard requires current q and dq",
+                )
+            if not math.isfinite(float(ratio)) or float(ratio) <= 0.0:
+                return _fault(finite_ok=False, fault_joint=-1, reason="invalid torque_guard_ratio")
+            if isinstance(max_consec, bool) or int(max_consec) < 0:
+                return _fault(
+                    finite_ok=False,
+                    fault_joint=-1,
+                    reason=(
+                        "invalid max_consecutive_empty_intersection_steps="
+                        f"{cfg.max_consecutive_empty_intersection_steps}"
+                    ),
+                )
+            max_consec = int(max_consec)
 
-        if bool(np.any(lo > hi)):
-            bad = int(np.flatnonzero(lo > hi)[0])
+        q_cur = (
+            None
+            if current_joint_pos_sdk is None
+            else np.asarray(current_joint_pos_sdk, dtype=np.float32).reshape(29)
+        )
+        dq_cur = (
+            None
+            if current_joint_vel_sdk is None
+            else np.asarray(current_joint_vel_sdk, dtype=np.float32).reshape(29)
+        )
+
+        q_out = np.empty(29, dtype=np.float32)
+        tau_out = np.zeros(29, dtype=np.float32)
+        safety_clamped = False
+        empty_mask = 0
+        empty_joints_list: list[int] = []
+        first_empty_joint = -1
+
+        for j in range(29):
+            q_r = q_raw[j]
+            kp = self.kp_sdk[j]
+            kd = self.kd_sdk[j]
+            tau_lim = tau_rated[j]
+            q_c = q_cur[j] if q_cur is not None else np.float32(0.0)
+            dq_c = dq_cur[j] if dq_cur is not None else np.float32(0.0)
+
+            if (
+                not np.isfinite(q_r)
+                or (q_cur is not None and not np.isfinite(q_c))
+                or (dq_cur is not None and not np.isfinite(dq_c))
+                or not np.isfinite(kp)
+                or not np.isfinite(kd)
+                or not np.isfinite(tau_lim)
+                or float(kp) <= 0.0
+                or float(kd) < 0.0
+                or float(tau_lim) <= 0.0
+            ):
+                return _fault(
+                    finite_ok=False,
+                    fault_joint=j,
+                    reason=f"non-finite or invalid joint state/parameter on SDK joint {j}",
+                )
+
+            lo = np.float32(-np.inf)
+            hi = np.float32(np.inf)
+            pos_lo = np.float32(-np.inf)
+            pos_hi = np.float32(np.inf)
+            tau_lo = np.float32(-np.inf)
+
+            if cfg.enable_joint_limit_clamp:
+                j_low = self.joint_limit_low_sdk[j]
+                j_high = self.joint_limit_high_sdk[j]
+                pos_lo = np.float32(j_low + margin)
+                pos_hi = np.float32(j_high - margin)
+                if not (np.isfinite(pos_lo) and np.isfinite(pos_hi)):
+                    return _fault(finite_ok=False, fault_joint=j, reason="invalid joint limits")
+                if pos_lo > pos_hi:
+                    return _fault(
+                        finite_ok=True,
+                        fault_joint=j,
+                        reason=(
+                            f"invalid empty position safety window [{float(pos_lo):.4f}, "
+                            f"{float(pos_hi):.4f}] on SDK joint {j}"
+                        ),
+                    )
+                if q_cur is not None:
+                    hard_lo = np.float32(j_low - pos_fault_tol)
+                    hard_hi = np.float32(j_high + pos_fault_tol)
+                    if q_c < hard_lo or q_c > hard_hi:
+                        return _fault(
+                            finite_ok=True,
+                            fault_joint=j,
+                            reason=(
+                                f"measured joint position q={float(q_c):.4f} rad exceeds hard limit "
+                                f"tolerance [{float(hard_lo):.4f}, {float(hard_hi):.4f}] on SDK joint {j}"
+                            ),
+                        )
+                if pos_lo > lo:
+                    lo = pos_lo
+                if pos_hi < hi:
+                    hi = pos_hi
+
+            if cfg.enable_torque_guard:
+                tau_cap = np.float32(ratio * tau_lim)
+                tau_lo = np.float32(q_c + np.float32(np.float32(kd * dq_c) - tau_cap) / kp)
+                tau_hi = np.float32(q_c + np.float32(np.float32(kd * dq_c) + tau_cap) / kp)
+                if not (np.isfinite(tau_lo) and np.isfinite(tau_hi)):
+                    return _fault(finite_ok=False, fault_joint=j, reason="invalid torque bounds")
+                if tau_lo > lo:
+                    lo = tau_lo
+                if tau_hi < hi:
+                    hi = tau_hi
+
+            if lo > hi:
+                empty_mask |= 1 << j
+                empty_joints_list.append(j)
+                if first_empty_joint < 0:
+                    first_empty_joint = j
+                q_cmd = pos_hi if tau_lo > pos_hi else pos_lo
+                safety_clamped = True
+            else:
+                q_cmd = q_r
+                if q_cmd < lo:
+                    q_cmd = lo
+                    safety_clamped = True
+                elif q_cmd > hi:
+                    q_cmd = hi
+                    safety_clamped = True
+
+            if not np.isfinite(q_cmd):
+                return _fault(finite_ok=False, fault_joint=j, reason="non-finite clamped target")
+
+            q_out[j] = q_cmd
+            if q_cur is not None and dq_cur is not None:
+                tau_raw = np.float32(np.float32(kp * np.float32(q_cmd - q_c)) - np.float32(kd * dq_c))
+                tau_out[j] = np.clip(tau_raw, np.float32(-tau_lim), tau_lim)
+
+        empty_joints = tuple(empty_joints_list)
+        if empty_mask != 0:
+            next_consec = self.consecutive_empty_intersection_steps + 1
+            self.consecutive_empty_intersection_steps = next_consec
+            if next_consec > max_consec:
+                return _fault(
+                    finite_ok=True,
+                    fault_joint=first_empty_joint,
+                    reason=(
+                        f"sustained empty intersection for {next_consec} consecutive steps "
+                        f"(limit={max_consec}) on SDK joints {list(empty_joints)}"
+                    ),
+                    empty_mask=empty_mask,
+                    empty_joints=empty_joints,
+                    consec=next_consec,
+                )
+            self.empty_intersection_clamped_steps += 1
+            if next_consec > self.max_consecutive_empty_intersection_steps_seen:
+                self.max_consecutive_empty_intersection_steps_seen = next_consec
             return SafeTargetResult(
-                zeros,
-                zeros,
-                False,
-                False,
-                bad,
-                f"disjoint safety intersection at joint {bad}: lo={float(lo[bad]):.5f} > hi={float(hi[bad]):.5f}",
+                joint_pos_target_sdk=q_out,
+                estimated_torque_sdk=tau_out,
+                safety_clamped=True,
+                empty_intersection_clamped=True,
+                empty_intersection_joint_mask=empty_mask,
+                empty_intersection_joints=empty_joints,
+                consecutive_empty_intersection_steps=next_consec,
+                ok=True,
+                finite_ok=True,
+                fault_joint=-1,
+                fault_reason=None,
             )
 
-        q_safe = np.clip(q_raw, lo, hi).astype(np.float32)
-        if not np.isfinite(q_safe).all():
-            bad = int(np.flatnonzero(~np.isfinite(q_safe))[0])
-            return SafeTargetResult(zeros, zeros, False, False, bad, "non-finite clamped target")
-        safety_clamped = not np.array_equal(q_safe, q_raw)
-
-        if q_cur is not None and dq_cur is not None:
-            tau_est = estimate_pd_torque_sdk(
-                q_safe, q_cur, dq_cur, kp_sdk=self.kp_sdk, kd_sdk=self.kd_sdk, torque_limit_sdk=tau_rated
-            )
-        else:
-            tau_est = zeros
-        return SafeTargetResult(q_safe, tau_est, safety_clamped, True, -1, None)
+        self.consecutive_empty_intersection_steps = 0
+        return SafeTargetResult(
+            joint_pos_target_sdk=q_out,
+            estimated_torque_sdk=tau_out,
+            safety_clamped=safety_clamped,
+            empty_intersection_clamped=False,
+            empty_intersection_joint_mask=0,
+            empty_intersection_joints=(),
+            consecutive_empty_intersection_steps=0,
+            ok=True,
+            finite_ok=True,
+            fault_joint=-1,
+            fault_reason=None,
+        )
 
     def decode(
         self,
@@ -931,6 +1194,10 @@ class FlashMimicActionDecoder:
             joint_pos_target_policy=q_target_policy,
             joint_pos_target_sdk=q_target_sdk,
             safety_clamped=safety_clamped,
+            empty_intersection_clamped=safe.empty_intersection_clamped,
+            empty_intersection_joint_mask=safe.empty_intersection_joint_mask,
+            empty_intersection_joints=safe.empty_intersection_joints,
+            consecutive_empty_intersection_steps=safe.consecutive_empty_intersection_steps,
         )
 
 
