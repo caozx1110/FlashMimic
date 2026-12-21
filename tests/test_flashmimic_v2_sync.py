@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -333,6 +334,69 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     assert "TrainingEngine" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingWorld" not in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
     assert "TrainingEngine" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+
+    # Regression 1: wrapped run_config.json preserves sibling flashmimic_v2 & cli/train.py rejects it (rc=2).
+    wrapped_doc = {
+        "schema": "flashmimic.run-config.v1",
+        "flashmimic_v2": copy.deepcopy(f5_doc["flashmimic_v2"]),
+        "config": {
+            "algo": copy.deepcopy(cfg["algo"]),
+            "env": copy.deepcopy(cfg["env"]),
+            "reward": copy.deepcopy(cfg["reward"]),
+            "training": copy.deepcopy(cfg["training"]),
+        },
+    }
+    wrapped_doc["flashmimic_v2"]["source_core_index"] = None
+    wrapped_doc["config"]["env"]["commands"]["motion"]["params"].pop("source_core_index", None)
+    wrapped_path = tmp_path / "wrapped_v2_run_config.json"
+    wrapped_path.write_text(json.dumps(wrapped_doc), encoding="utf-8")
+    loaded_wrapped = load_config(wrapped_path)
+    assert "flashmimic_v2" in loaded_wrapped
+    assert loaded_wrapped["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(wrapped_path),
+                "--motion-manifest",
+                str(good_idx),
+                "--output-dir",
+                str(tmp_path / "out_wrapped"),
+            ]
+        )
+        == 2
+    )
+
+    # Regression 2: unverified nested source_core_index (when top-level is null) is rejected, and
+    # stale nested source_core_sha256 (when top-level is null) is cleared.
+    stale_idx_doc = copy.deepcopy(wrapped_doc)
+    stale_idx_doc["config"]["env"]["commands"]["motion"]["params"]["source_core_index"] = str(bad_idx)
+    stale_idx_doc["config"]["env"]["commands"]["motion"]["params"].pop("source_core_sha256", None)
+    stale_idx_path = tmp_path / "stale_nested_idx.json"
+    stale_idx_path.write_text(json.dumps(stale_idx_doc), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unverified nested"):
+        load_config(stale_idx_path)
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(stale_idx_path),
+                "--motion-manifest",
+                str(good_idx),
+                "--output-dir",
+                str(tmp_path / "out_stale_idx"),
+            ]
+        )
+        == 2
+    )
+
+    stale_sha_doc = copy.deepcopy(wrapped_doc)
+    stale_sha_doc["flashmimic_v2"]["source_core_sha256"] = None
+    stale_sha_doc["config"]["env"]["commands"]["motion"]["params"]["source_core_sha256"] = "deadbeef"
+    stale_sha_path = tmp_path / "stale_nested_sha.json"
+    stale_sha_path.write_text(json.dumps(stale_sha_doc), encoding="utf-8")
+    loaded_stale_sha = load_config(stale_sha_path)
+    assert "source_core_sha256" not in loaded_stale_sha["env"]["commands"]["motion"]["params"]
 
 
 def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> None:

@@ -330,6 +330,8 @@ def load_config(
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
         # Full run_config.json document
         cfg = normalize_config_targets(copy.deepcopy(raw["config"]))
+        if "flashmimic_v2" in raw and "flashmimic_v2" not in cfg:
+            cfg["flashmimic_v2"] = copy.deepcopy(raw["flashmimic_v2"])
     elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
         # Standalone full YAML config
         cfg = normalize_config_targets(copy.deepcopy(raw))
@@ -386,8 +388,19 @@ def load_config(
             resolved_idx = str(Path(v2["source_core_index"]).expanduser().resolve())
             cfg["flashmimic_v2"]["source_core_index"] = resolved_idx
             motion_params["source_core_index"] = resolved_idx
-        if v2.get("source_core_sha256") is not None:
             motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+        else:
+            if motion_params.get("source_core_index") is not None:
+                raise ValueError(
+                    "Unverified nested env.commands.motion.params.source_core_index is not allowed "
+                    "when flashmimic_v2.source_core_index is null; pass --core-index or set "
+                    "flashmimic_v2.source_core_index with source_core_sha256."
+                )
+            motion_params.pop("source_core_index", None)
+            if v2.get("source_core_sha256") is not None:
+                motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+            else:
+                motion_params.pop("source_core_sha256", None)
         if v2.get("source_schedule_mode") is not None:
             motion_params["source_schedule_mode"] = str(v2["source_schedule_mode"])
 
