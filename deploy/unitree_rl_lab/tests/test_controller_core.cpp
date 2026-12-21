@@ -165,20 +165,31 @@ void test_safety_guards()
                 "post-guard last_physical_action_policy consistency");
     }
 
-    // Disjoint [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] must fault cleanly instead of violating limits.
-    // Joint 5 (left_ankle_roll_joint): pos limits [-0.2418, +0.2418], kp=28.501, kd=1.814, tau_cap=45 Nm.
-    // At q_cur = +0.24, dq_cur = +50 rad/s: q_tau_lo = 0.24 + (1.814*50 - 45)/28.501 = +1.843 > pos_hi (+0.2418)!
+    // Transient disjoint [q_pos_lo, q_pos_hi] ∩ [q_tau_lo, q_tau_hi] clamps to safe position
+    // boundary while recording telemetry; sustained empty intersection (>5 steps) faults cleanly.
+    // Joint 5 (left_ankle_roll_joint): pos limits [-0.2618, +0.2618], margin 0.02 -> pos_hi=0.2418.
+    // At q_cur = +0.24, dq_cur = +50 rad/s: q_tau_lo = 0.24 + (1.814*50 - 45)/28.501 = +1.843 > pos_hi!
     std::array<float, kNumJoints> dq_extreme{};
     dq_extreme[5] = 50.0f;
     std::array<float, kNumJoints> q_extreme = kDefaultJointPosSdk;
     q_extreme[5] = 0.24f;
+    core.reset_safety_guard_state();
+    for (uint32_t s = 1u; s <= params.max_consecutive_empty_intersection_steps; ++s) {
+        const auto safe_transient = core.clamp_and_verify_target_sdk(q_extreme, q_extreme, dq_extreme);
+        require(safe_transient.ok && safe_transient.empty_intersection_clamped &&
+                    safe_transient.empty_intersection_joint_mask == (1u << 5) &&
+                    safe_transient.consecutive_empty_intersection_steps == s,
+                "transient empty intersection clamps to safe pos boundary with telemetry");
+        require(near(safe_transient.joint_pos_target_sdk[5], kJointLimitHighSdk[5] - 0.02f, 1e-5f),
+                "transient empty intersection clamps strictly to pos_hi");
+    }
     const auto safe_disjoint = core.clamp_and_verify_target_sdk(q_extreme, q_extreme, dq_extreme);
-    require(!safe_disjoint.ok && safe_disjoint.fault_joint == 5,
-            "disjoint pos and torque safety interval must trigger fault on joint 5");
+    require(!safe_disjoint.ok && safe_disjoint.finite_ok && safe_disjoint.fault_joint == 5,
+            "sustained empty intersection must trigger fault on joint 5");
     const auto prev_last_act = core.last_physical_action_policy();
     const auto cmd_disjoint = core.decode_action(norm_act, obs, q_extreme, dq_extreme);
-    require(!cmd_disjoint.finite_ok && cmd_disjoint.safety_fault && cmd_disjoint.fault_joint == 5,
-            "decode_action must reject disjoint safety interval");
+    require(cmd_disjoint.finite_ok && cmd_disjoint.safety_fault && cmd_disjoint.fault_joint == 5,
+            "decode_action must reject sustained empty safety interval");
     for (size_t i = 0; i < kNumJoints; ++i) {
         require(near(core.last_physical_action_policy()[i], prev_last_act[i], 1e-6f),
                 "faulted decode_action must not mutate last_physical_action_policy");

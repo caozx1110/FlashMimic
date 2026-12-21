@@ -6,7 +6,25 @@
 [![Python](https://img.shields.io/badge/Python-3.11%E2%80%933.13-green.svg)](pyproject.toml)
 [![Robot](https://img.shields.io/badge/Robot-Unitree_G1_29DoF-orange.svg)](docs/DEPLOYMENT_G1.md)
 
-FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement learning framework for whole-body humanoid motion tracking on the **29-DoF Unitree G1**. It achieves **94.6–95.2% native strict tracking success on BONES-SEED (129,488 clips)** and **zero-mocap real-time 50 Hz Sim2Real deployment** from **pure onboard proprioception** in **< 2–3 hours on a single GPU**.
+FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement learning framework for whole-body humanoid motion tracking on the **29-DoF Unitree G1**. With **FlashMimic v2** (`src/flashmimic_v2/`, default **`F5 EMA`**), it reaches **96.52% native strict tracking success on BONES-SEED (129,488 clips)**, **9.61 mm MPJPE-L**, and **60.2 mm root drift** in **1.50 hours on a single GPU** — outperforming the differentiable world-model baseline (`PartyMimic P2`, PD-aligned protocol B-PD) with pure onboard proprioception and zero mocap.
+
+---
+
+## FlashMimic v2 (`1.50 h` Single-GPU Pure Model-Free RL)
+
+Two ready-to-use recipes share the exact same `src/flashmimic_v2/` engine (`1,749`-D pure onboard proprioceptive actor, `2,043`-D CSH critic, `A1-Lookahead` offsets `[1,2,3,5,8,12,18,26,37,50]`, `v2_dual_ee` reward, `v3` hard-tail sampling, and `c51_per` `alpha_start: 0.25 -> 0.60` curriculum; `src/flashmimic_v2` targets MJWarp/MuJoCo `4.2.0` while the default `flashmimic` CLI targets official PyPI `unilab==1.7.0` / `mujoco==4.1.0`):
+
+1. **Default Best — `F5 EMA`** ([`configs/flashmimic_v2_f5.yaml`](configs/flashmimic_v2_f5.yaml)): Best nominal accuracy, local tracking, BONES/LAFAN pass rates, and OOD stability.
+2. **All-Weather / High-C7 Variant — `F6`** ([`configs/flashmimic_v2_f6_robust.yaml`](configs/flashmimic_v2_f6_robust.yaml)): Stronger low-friction stratification (`[16, 0.22, 0.56, 0.85, 1.45]`), wrist-load DR (`[0.25, 0.90]`), and late control-delay curriculum (`0 -> 15%`), pushing composite stress `C7` to `301.0` (`s10 = 310`).
+
+### Same-Protocol Comparison (Frozen `v1510` Protocol B-PD, Dual-Seed Mean)
+
+| Recipe / Baseline | Train (`1×H200`) | BONES `Nat` / `Uni` (%) | `MPJPE-L` (mm) / `PCK@50` (%) | `Drift` (mm) | LAFAN Strict / SM (`/862`) | `C0` / `C2` / `C3` / `C4` / `C5a` / `C6` / **`C7`** | G1 4-Gate (`p50` ms) | ONNX Gate 1 `act` / `phys` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`FlashMimic v2 F5 EMA`** *(default)* | **`1.50 h`** (`269k`) | **`96.52`** / `99.85` | **`9.61`** / `97.72` | **`60.19`** | **`555.0`** / `789.5` | **`566.0`** / `312.0` / **`573.0`** / **`539.5`** / **`529.5`** / `472.0` / `243.5` | **8/8 pass** (`1.27`) | **`2.09e-6`** / `3.81e-6` |
+| **`FlashMimic v2 F6 SWA`** *(high-C7)* | **`1.50 h`** (`267k`) | `96.09` / `99.85` | `9.95` / `97.50` | `63.57` | `519.7` / `786.7` | `547.0` / **`335.5`** / `551.5` / `522.5` / `514.5` / `493.5` / **`301.0`** (`s10=310`) | **8/8 pass** (`1.24`) | `3.22e-6` / `4.77e-6` |
+| **`FlashMimic v2 F6 EMA`** *(high-C6)* | `1.50 h` (`267k`) | `96.20` / `99.85` | `9.90` / `97.53` | `62.56` | `521.3` / `790.8` | `543.5` / `331.5` / `557.0` / `521.0` / `508.5` / **`499.5`** / `291.5` | **8/8 pass** (`1.23`) | `1.56e-6` / `3.87e-6` |
+| *PartyMimic P2 W90 (PD-aligned B-PD)* | `1.50 h` | `96.30` / — | `10.38` / `97.76` | `116.92` | `527.5` / `806.0` | `526.0` / `323.0` / `449.5` / `520.5` / `321.0` / **`534.0`** / `304.5` | — | — |
 
 ---
 
@@ -20,7 +38,7 @@ FlashMimic is a standalone, single-GPU, model-free off-policy reinforcement lear
   - **SIR-PER** (Sampled Importance Resampling prioritized replay with importance-sampling weight correction)
   - **Reference-Residual + Soft-Knee + Velocity Feedforward (VFF)** action decoding (`g0=2.25`, `g1=4.5`, `τ=0.0637 s`)
   - **Late-Window Δ²a Smoothness Ramp** (75%→100% training window) for hardware-friendly joint acceleration & torque spectra
-- **Drop-In Unitree G1 29-DoF Deployment**: Static `[1, 1749] -> [1, 29]` ONNX exporter with fused frozen Welford normalizer (`<1e-5` PyTorch↔ONNX parity), standalone zero-trust CPU MuJoCo Sim2Sim 4-gate verifier (`<1 ms` CPU inference latency), 50 Hz telemetry/FFT PSD analyzer, and zero-dependency C++17 `unitree_rl_lab` FSM adapter.
+- **Drop-In Unitree G1 29-DoF Deployment**: Static `[1, 1749] -> [1, 29]` ONNX exporter with fused frozen Welford normalizer (`<1e-5` PyTorch↔ONNX parity) and opt-in `--fold-post-norm` (default OFF), standalone zero-trust CPU MuJoCo Sim2Sim verifier (`<1.3 ms` CPU inference latency), 50 Hz telemetry/FFT PSD analyzer, and zero-dependency C++17 `unitree_rl_lab` FSM adapter with synchronized Python/C++17 88 Nm wrist-impact empty-intersection safety guardrails.
 
 ---
 
@@ -135,18 +153,14 @@ For Unitree G1 29-DoF onboard C++17 deployment via `unitree_rl_lab`, see [docs/D
 
 ```text
 FlashMimic/
-├── configs/                 # Flagship W30/W90/W120/W180 & Table II ablation YAML configs
-├── deploy/                  # Zero-trust ONNX export, CPU MuJoCo Sim2Sim, telemetry FFT analyzer, C++17 unitree_rl_lab adapter
+├── configs/                 # FlashMimic v2 (F5 default, F6 robust), W30/W90/W120/W180 & ablation YAML configs
+├── deploy/                  # Zero-trust ONNX export (--fold-post-norm opt-in), CPU MuJoCo Sim2Sim, C++17 unitree_rl_lab adapter
 ├── docs/                    # Installation, data preparation, training/eval, and G1 deployment guides
-├── src/flashmimic/
-│   ├── algorithms/          # FlashSAC, SimBaV2 ResRMS, 4-ch Vector-C51, SIR-PER, FastLearner, 1-GPU dual-stream runner
-│   ├── assets/              # Unitree G1 29-DoF MJCF & scene definitions (STL meshes external)
-│   ├── cli/                 # Single-command CLIs (train, eval, export, sim2sim, prepare-data, download-weights)
-│   ├── data/                # Motion manifest & global mmap sidecar utilities
-│   ├── evaluation/          # Unified evaluation harness, Strict/SuperMimic protocols, GMT metrics
-│   └── tasks/               # G1 tracking env, 1749D actor / 2043D CSH critic obs, rewards, DR, StepGraph/ObsGraph
-├── tests/                   # Numerical parity, algorithm invariants, deploy contract, and repo hygiene tests
-└── weights/                 # Pretrained W120 & W180 registry (SHA-256 manifest & download helper)
+├── src/
+│   ├── flashmimic/          # Official PyPI FlashSAC stack, SimBaV2 ResRMS, 4-ch Vector-C51, SIR-PER (alpha curriculum), CLI & tasks
+│   └── flashmimic_v2/       # Flat MJWarp 4.2.0 training engine (F5 EMA & F6 robust, FastSys-UTD2, v3 sampling)
+├── tests/                   # Numerical parity, algorithm invariants, deploy contract, C++17 parity, and repo hygiene tests
+└── weights/                 # Pretrained registry (SHA-256 manifest & download helper)
 ```
 
 ---

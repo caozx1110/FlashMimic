@@ -19,6 +19,7 @@ Exports:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib
 import inspect
@@ -284,6 +285,36 @@ class DeterministicPolicyExportModule(nn.Module):
         return torch.tanh(mean)
 
 
+def _fold_post_norm_for_export(actor: nn.Module) -> tuple[nn.Module, bool]:
+    """Algebraically fold `post_norm.weight` into `predictor.mean_w.w.weight` in FP64 -> FP32.
+
+    Eliminates an extra 1024-wide elementwise scale right before the final GEMM on deterministic
+    ONNX export without altering the source checkpoint or PyTorch reference semantics.
+    """
+    post_norm = getattr(actor, "post_norm", None)
+    predictor = getattr(actor, "predictor", None)
+    mean_w = getattr(predictor, "mean_w", None) if predictor is not None else None
+    linear = getattr(mean_w, "w", None) if mean_w is not None else None
+    if (
+        post_norm is None
+        or not hasattr(post_norm, "weight")
+        or not isinstance(linear, nn.Linear)
+        or post_norm.weight.ndim != 1
+        or linear.weight.ndim != 2
+        or int(linear.weight.shape[1]) != int(post_norm.weight.shape[0])
+    ):
+        return actor, False
+    folded = copy.deepcopy(actor).eval()
+    with torch.no_grad():
+        pw = folded.post_norm.weight.detach().to(torch.float64)
+        mw = folded.predictor.mean_w.w.weight.detach().to(torch.float64)
+        folded.predictor.mean_w.w.weight.copy_(
+            (mw * pw.unsqueeze(0)).to(folded.predictor.mean_w.w.weight.dtype)
+        )
+        folded.post_norm.weight.fill_(1.0)
+    return folded, True
+
+
 class DeterministicPolicyWithDecoderExportModule(nn.Module):
     """Optional ONNX module embedding reference_residual + soft-knee + VFF + clip(±20) + SDK target."""
 
@@ -446,6 +477,7 @@ def _export_onnx_static(
     input_names: list[str],
     output_names: list[str],
     opset: int,
+    metadata_props: Mapping[str, str] | None = None,
 ) -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     export_kwargs: dict[str, Any] = {
@@ -463,6 +495,13 @@ def _export_onnx_static(
     import onnx
 
     model = onnx.load(str(output_path))
+    if metadata_props:
+        for key, value in metadata_props.items():
+            entry = model.metadata_props.add()
+            entry.key = str(key)
+            entry.value = str(value)
+        onnx.save(model, str(output_path))
+        model = onnx.load(str(output_path))
     onnx.checker.check_model(model)
     # Verify static [1, 1749] input shape (mandatory for unitree_rl_lab OrtRunner).
     in_dims = [d.dim_value for d in model.graph.input[0].type.tensor_type.shape.dim]
@@ -658,6 +697,10 @@ def _build_deploy_yaml(
                 "use_hw_88nm_hip_pitch_limit": not bool(hip_pitch_139nm),
                 "torque_limit_sonic_model12_sdk": [float(x) for x in SONIC_TORQUE_LIMIT_SDK],
                 "torque_limit_g1_hw_88nm_hip_pitch_sdk": [float(x) for x in G1_HW_TORQUE_LIMIT_SDK],
+                "joint_pos_fault_tolerance_rad": float(decoder_cfg.joint_pos_fault_tolerance_rad),
+                "max_consecutive_empty_intersection_steps": int(
+                    decoder_cfg.max_consecutive_empty_intersection_steps
+                ),
                 "bad_orientation_limit_rad": 1.0,
             },
         },
@@ -825,6 +868,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Opt-in to 139 Nm SONIC model-12 hip-pitch torque limit instead of standard 88 Nm G1 hardware limit",
     )
+    parser.add_argument(
+        "--fold-post-norm",
+        action="store_true",
+        help="Opt-in: algebraically fold post_norm.weight into predictor.mean_w.w.weight in FP64->FP32 during ONNX export (default OFF)",
+    )
     args = parser.parse_args(argv)
 
     torch.set_num_threads(2)
@@ -843,15 +891,23 @@ def main(argv: list[str] | None = None) -> int:
 
     dummy_obs = torch.zeros((1, ACTOR_OBS_DIM), dtype=torch.float32)
 
+    export_actor, post_norm_folded = (
+        _fold_post_norm_for_export(actor) if args.fold_post_norm else (actor, False)
+    )
+    onnx_meta_props = {"post_norm_folded": str(post_norm_folded).lower()}
+
+    # Reference PyTorch module ALWAYS stays unmodified for honest Gate 1 parity verification.
     policy_module = DeterministicPolicyExportModule(actor, obs_norm).eval()
+    policy_export_module = DeterministicPolicyExportModule(export_actor, obs_norm).eval()
     policy_onnx_path = exported_dir / "policy.onnx"
     _export_onnx_static(
-        policy_module,
+        policy_export_module,
         dummy_obs,
         policy_onnx_path,
         input_names=["obs"],
         output_names=["actions"],
         opset=args.opset,
+        metadata_props=onnx_meta_props,
     )
     gate1_policy = _verify_onnx_parity(
         policy_module,
@@ -866,9 +922,12 @@ def main(argv: list[str] | None = None) -> int:
     gate1_decoder: dict[str, Any] | None = None
     if not args.no_decoder_onnx:
         decoder_module = DeterministicPolicyWithDecoderExportModule(actor, obs_norm, decoder_cfg).eval()
+        decoder_export_module = DeterministicPolicyWithDecoderExportModule(
+            export_actor, obs_norm, decoder_cfg
+        ).eval()
         decoder_onnx_path = exported_dir / "policy_with_decoder.onnx"
         _export_onnx_static(
-            decoder_module,
+            decoder_export_module,
             dummy_obs,
             decoder_onnx_path,
             input_names=["obs"],
@@ -879,6 +938,7 @@ def main(argv: list[str] | None = None) -> int:
                 "joint_pos_target_sdk",
             ],
             opset=args.opset,
+            metadata_props=onnx_meta_props,
         )
         gate1_decoder = _verify_onnx_parity(
             decoder_module,
@@ -944,6 +1004,7 @@ def main(argv: list[str] | None = None) -> int:
             "reference_velocity_feedforward": decoder_cfg.reference_velocity_feedforward,
             "action_clip_value": decoder_cfg.action_clip_value,
             "use_hw_88nm_hip_pitch_limit": not bool(args.hip_pitch_139nm),
+            "post_norm_folded": bool(post_norm_folded),
         },
         "source_meta": {k: v for k, v in load_meta.items() if k != "validation"},
         "gate1_policy_random": gate1_policy,

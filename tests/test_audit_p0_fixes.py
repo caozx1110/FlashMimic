@@ -606,7 +606,8 @@ def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_p
     yaml_139 = _build_deploy_yaml(dec_cfg, run_doc, hip_pitch_139nm=True)
     assert yaml_139["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] is False
 
-    # 2. ActionDecoderConfig defaults to 88 Nm hip-pitch limit & rejects disjoint [pos] ∩ [tau].
+    # 2. ActionDecoderConfig defaults to 88 Nm hip-pitch limit; transient empty [pos] ∩ [tau] clamps
+    #    to the safe position boundary with telemetry, while sustained empty intersections fault.
     assert ActionDecoderConfig().use_hw_88nm_hip_pitch_limit is True
     safe_dec = FlashMimicActionDecoder(
         ActionDecoderConfig(
@@ -620,10 +621,18 @@ def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_p
     q_extreme[5] = 0.24
     dq_extreme = np.zeros(29, dtype=np.float32)
     dq_extreme[5] = 50.0  # pushes q_tau_lo > joint_limit_high_sdk[5] - margin
+    for step in range(1, safe_dec.cfg.max_consecutive_empty_intersection_steps + 1):
+        res_empty = safe_dec.clamp_and_verify_target_sdk(
+            q_extreme, current_joint_pos_sdk=q_extreme, current_joint_vel_sdk=dq_extreme
+        )
+        assert res_empty.ok is True
+        assert res_empty.empty_intersection_clamped is True
+        assert res_empty.empty_intersection_joints == (5,)
+        assert res_empty.consecutive_empty_intersection_steps == step
     res_disjoint = safe_dec.clamp_and_verify_target_sdk(
         q_extreme, current_joint_pos_sdk=q_extreme, current_joint_vel_sdk=dq_extreme
     )
-    assert res_disjoint.ok is False and res_disjoint.fault_joint == 5
+    assert res_disjoint.ok is False and res_disjoint.finite_ok is True and res_disjoint.fault_joint == 5
     with pytest.raises(ValueError, match="safety fault on joint 5"):
         safe_dec.decode(
             np.ones(29, dtype=np.float32),
