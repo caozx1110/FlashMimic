@@ -2260,4 +2260,3 @@ def test_config_schedule_preservation_empty_cwd_and_public_cli_dispatch(
     assert captured["assets"].backend == "native"
     assert captured["max_updates"] == 8
     assert captured["max_env_steps"] == 4
-
