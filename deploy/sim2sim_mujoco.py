@@ -62,13 +62,9 @@ from flashmimic_contract import (  # noqa: E402
     FlashMimicActionDecoder,
     FlashMimicObsBuilder,
     JOINT_TO_POLICY_ARR,
-    SONIC_DEFAULT_JOINT_POS_SDK,
     SONIC_JOINT_LIMIT_HIGH_SDK,
     SONIC_JOINT_LIMIT_LOW_SDK,
     SONIC_JOINT_ORDER,
-    SONIC_KD_SDK,
-    SONIC_KP_SDK,
-    SONIC_TORQUE_LIMIT_SDK,
     estimate_pd_torque_sdk,
     quat_apply,
     quat_apply_inverse,
@@ -76,7 +72,6 @@ from flashmimic_contract import (  # noqa: E402
     quat_normalize,
     quat_to_rpy_xyz,
     read_motion_pack_bin,
-    yaw_only_quat,
 )
 
 assert_zero_trust_imports()

@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import importlib
 import inspect
 import json
 import math
@@ -48,7 +47,6 @@ from flashmimic_contract import (  # noqa: E402
     ActionDecoderConfig,
     G1_HW_TORQUE_LIMIT_SDK,
     JOINT_TO_POLICY_ARR,
-    POLICY_TO_JOINT_ARR,
     SLICE_JOINT_POS_NEWEST,
     SLICE_REFERENCE_JOINT_POS,
     SLICE_VFF_DQ_SCALED,
