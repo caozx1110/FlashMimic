@@ -63,8 +63,7 @@ from flashmimic.evaluation.protocols import (
     materialize_friction_scene,
     strict_failure_terms,
 )
-from flashmimic.tasks.domain_randomization import ParitySlidingFriction
-from flashmimic.tasks.step_graph import ReadBoundaryGraph, _max_abs_diff
+
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +359,7 @@ def test_evaluator_low_root_nat_subset_uni_and_configure_strict(tmp_path: Path) 
     assert summary["native_success_count"] == 0  # Nat ⊆ Uni preserved even in adaptive 0.75m regime!
 
     # Verify configure_strict strips all noise, DR, reset perturbations, and action latency.
-    cfg = OmegaConf.create(load_config("configs/flashmimic_w120.yaml"))
+    cfg = OmegaConf.create(load_config("configs/flashmimic_v2_f5.yaml"))
     record = configure_strict(cfg)
     assert record["obs_noise_enabled"] is False
     assert record["sliding_friction"] == 1.0
@@ -508,44 +507,6 @@ def test_g1_xml_all_sole_geoms_have_priority_1_and_coherent_friction_dr() -> Non
                     capsule_contacts += 1
     assert capsule_contacts > 0, "Expected active foot_capsule contacts with floor at mu=0.35"
 
-    # Verify ParitySlidingFriction samples one coherent bucket per environment broadcast across all geoms.
-    num_envs = 16
-    num_geoms = 22
-    written: dict[str, torch.Tensor] = {}
-
-    class _MockRobot:
-        def bind_geom_friction_write(self, *, term_name: str):
-            assert term_name == "flashmimic_friction_dr"
-            defaults = torch.tensor([[0.6, 0.005, 0.0001]] * num_geoms, dtype=torch.float32)
-            return list(range(num_geoms)), defaults
-
-        def write_geom_friction_to_sim(self, values, *, geom_ids, env_ids, term_name: str):
-            del geom_ids, env_ids, term_name
-            written["values"] = values.clone()
-
-    gen = torch.Generator(device="cpu").manual_seed(1234)
-    mock_env = SimpleNamespace(
-        num_envs=num_envs,
-        device=torch.device("cpu"),
-        scene={"robot": _MockRobot()},
-        rng=SimpleNamespace(device=torch.device("cpu"), generator=gen),
-    )
-    cfg = SimpleNamespace(mode="startup", params={"sliding_range": [0.3, 1.6], "num_buckets": 64})
-    term = ParitySlidingFriction(cfg, mock_env)
-    term(mock_env)
-
-    vals = written["values"]
-    assert vals.shape == (num_envs, num_geoms, 3)
-    # Every geom within each env shares the EXACT same sliding friction coefficient.
-    per_env_first = vals[:, :1, 0].expand(num_envs, num_geoms)
-    torch.testing.assert_close(vals[..., 0], per_env_first, atol=0.0, rtol=0.0)
-    # Different envs sample across [0.3, 1.6].
-    assert float(vals[..., 0].min()) >= 0.3 and float(vals[..., 0].max()) <= 1.6
-    assert int(torch.unique(vals[:, 0, 0]).numel()) > 1
-    # Torsional & rolling axes remain untouched.
-    torch.testing.assert_close(vals[..., 1], torch.full((num_envs, num_geoms), 0.005))
-    torch.testing.assert_close(vals[..., 2], torch.full((num_envs, num_geoms), 0.0001))
-
 
 def test_materialize_friction_scene_accepts_explicit_friction(tmp_path: Path) -> None:
     mini_xml = tmp_path / "mini.xml"
@@ -599,7 +560,7 @@ def test_cpp17_controller_core_and_motion_pack_audit_invariants(tmp_path: Path) 
 
 def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_path: Path) -> None:
     # 1. deploy.yaml default emits use_hw_88nm_hip_pitch_limit: True; opt-in flag flips it to False.
-    run_doc = load_config("configs/flashmimic_w120.yaml")
+    run_doc = load_config("configs/flashmimic_v2_f5.yaml")
     dec_cfg = ActionDecoderConfig.from_run_config(run_doc)
     yaml_default = _build_deploy_yaml(dec_cfg, run_doc)
     assert yaml_default["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] is True
@@ -800,101 +761,3 @@ def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_
         load_actor_checkpoint(missing_norm_ckpt, device="cpu")
     with pytest.raises(ValueError, match="obs_normalizer"):
         export_actor_pack(missing_norm_ckpt, tmp_path / "should_fail.pt")
-
-
-def test_step_graph_single_sided_nan_rejection_and_read_boundary_recapture() -> None:
-    # Single-sided NaN in either argument must return +inf so diff > tol NEVER silently passes!
-    finite = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float32)
-    with_nan = torch.tensor([1.0, float("nan"), 3.0], dtype=torch.float32)
-    with_inf = torch.tensor([1.0, float("inf"), 3.0], dtype=torch.float32)
-
-    assert math.isinf(_max_abs_diff(with_nan, finite)) and _max_abs_diff(with_nan, finite) > 0.0
-    assert math.isinf(_max_abs_diff(finite, with_nan)) and _max_abs_diff(finite, with_nan) > 0.0
-    assert math.isinf(_max_abs_diff(with_nan, with_nan))
-    assert math.isinf(_max_abs_diff(with_inf, with_inf))
-    assert _max_abs_diff(finite, finite) == 0.0
-
-    # Verify ReadBoundaryGraph resets first_replay=True and invokes _shadow_refresh on recapture.
-    num_envs = 2
-    body_names = ("pelvis", "torso_link")
-    qpos = torch.zeros((num_envs, 7), dtype=torch.float32)
-    qvel = torch.zeros((num_envs, 6), dtype=torch.float32)
-    sens = torch.zeros((num_envs, 26), dtype=torch.float32)
-    buffers = {
-        "body_pos_w": torch.empty((num_envs, 6), dtype=torch.float32),
-        "body_quat_w": torch.empty((num_envs, 8), dtype=torch.float32),
-        "body_lin_vel_w": torch.empty((num_envs, 6), dtype=torch.float32),
-        "body_ang_vel_w": torch.empty((num_envs, 6), dtype=torch.float32),
-    }
-
-    class _MockBackend:
-        backend_type = "mjwarp"
-
-        def __init__(self) -> None:
-            self._num_envs = num_envs
-            self._mujoco_warp = object()
-            self._tracked_body_names = body_names
-            self._tracked_sensor_slots = {
-                "track_pos_w": (0, 6),
-                "track_quat_w": (6, 8),
-                "track_linvel_w": (14, 6),
-                "track_angvel_w": (20, 6),
-            }
-            self._host_cache_stale = False
-            self._tracked_body_state_dirty = False
-            self._authored_sensor_state_dirty = False
-            self._contact_record_frozen = False
-            self._mocap_tensor_pending = False
-            self._sens = sens
-
-        def _stable_tensor_field_view(self, name: str) -> torch.Tensor:
-            return {"qpos": qpos, "qvel": qvel, "sensordata": self._sens}[name]
-
-    backend = _MockBackend()
-    rp = SimpleNamespace(
-        _host_plan_value=None,
-        _body_pair_contact_names=(),
-        _packet_sensor_owners={},
-        _site_names={},
-        _packet_body_blocks=True,
-        _packet_names=("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w"),
-        _packet_body_axes={
-            k: tuple(f"robot/{b}" for b in body_names)
-            for k in ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w")
-        },
-        _body_packet_buffers=buffers,
-        _packet={},
-        _aggregate_body_views={},
-        _refreshed=False,
-        _contact_reads_ready=False,
-    )
-    env = SimpleNamespace(
-        device=torch.device("cpu"),
-        backend=backend,
-        scene=SimpleNamespace(read_plan=rp),
-        event_manager=None,
-    )
-    graph = ReadBoundaryGraph(env, capture_stream=None, shadow=False, warmup=0)  # type: ignore[arg-type]
-    shadow_calls: list[bool] = []
-    capture_calls = 0
-
-    def _fake_capture_warp() -> None:
-        nonlocal capture_calls
-        capture_calls += 1
-        graph._warp_graph = object()
-        graph.stats.captures += 1
-
-    graph._capture_warp_kinematics = _fake_capture_warp  # type: ignore[method-assign]
-    graph._capture_gather_if_needed = lambda: None  # type: ignore[method-assign]
-    graph._shadow_refresh = lambda *, run_kinematics: shadow_calls.append(run_kinematics)  # type: ignore[method-assign]
-
-    # First call captures & runs first-replay shadow verification.
-    assert graph.refresh_read_boundary() is True
-    assert capture_calls == 1 and len(shadow_calls) == 1
-
-    # Simulate upstream pointer relocation -> must recapture AND run shadow verification again!
-    backend._sens = torch.zeros((num_envs, 26), dtype=torch.float32)
-    assert graph.refresh_read_boundary() is True
-    assert graph.stats.recaptures == 1
-    assert capture_calls == 2
-    assert len(shadow_calls) == 2, "Recaptured ReadBoundaryGraph must run first-replay shadow verification!"

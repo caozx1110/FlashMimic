@@ -1,8 +1,7 @@
 """Lossless Learner throughput optimizations for FlashSAC + 4-channel Vector-C51.
 
 Enabled by default in FlashMimic training (``FLASHMIMIC_FAST_LEARNER=1``; set
-``0`` or pass ``--no-fast-learner`` / ``configs/ablations/wo_fastlearner.yaml``
-for ablations or debugging). Individual toggles override the umbrella when
+``0`` for ablations or debugging). Individual toggles override the umbrella when
 explicitly set to ``0`` or ``1``:
 
   - L1 ``FLASHMIMIC_FREEZE_CRITIC_IN_ACTOR``:

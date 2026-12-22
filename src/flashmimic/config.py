@@ -62,7 +62,7 @@ def normalize_target_string(value: str) -> str:
     if value == "sonic://scene_sonic.xml":
         return "flashmimic://scene_flashmimic.xml"
     if value == "SonicTorchFlashSACG1Tracking":
-        return "FlashMimicG1Tracking"
+        return "FlashMimicV2DirectG1Tracking"
 
     # Builder syntax: ``pkg.mod:fn``
     if ":" in value:
@@ -266,6 +266,31 @@ def validate_flashmimic_v2_config(
             f"flashmimic_v2.wrist_load_dr must be null or length-2 list, got {wrist_dr!r}"
         )
 
+    # Validate optional analytical terrain settings (default OFF).
+    terrain_slots = v2.get("terrain_box_slots", 0)
+    if (
+        isinstance(terrain_slots, bool)
+        or not isinstance(terrain_slots, int)
+        or not (0 <= terrain_slots <= 12)
+    ):
+        raise ValueError(
+            f"flashmimic_v2.terrain_box_slots must be an integer in [0, 12], got {terrain_slots!r}"
+        )
+    terrain_knots = v2.get("terrain_prob_knots")
+    if terrain_knots is not None:
+        if not isinstance(terrain_knots, (list, tuple)) or len(terrain_knots) < 1:
+            raise ValueError(
+                f"flashmimic_v2.terrain_prob_knots must be null or non-empty list of [frac, prob], got {terrain_knots!r}"
+            )
+        prev_frac = -1.0
+        for knot in terrain_knots:
+            if not isinstance(knot, (list, tuple)) or len(knot) != 2:
+                raise ValueError(f"Invalid terrain_prob_knots entry: {knot!r}")
+            frac, prob = float(knot[0]), float(knot[1])
+            if not (0.0 <= frac <= 1.0) or frac < prev_frac or not (0.0 <= prob <= 1.0):
+                raise ValueError(f"Invalid terrain_prob_knots schedule point: {knot!r}")
+            prev_frac = frac
+
     core_index = v2.get("source_core_index")
     core_sha = v2.get("source_core_sha256")
     if core_index is None:
@@ -312,15 +337,15 @@ def load_config(
     """Load and resolve a complete FlashMimic training/evaluation config.
 
     Accepts:
-      - A flagship/ablation overlay YAML (merged onto ``configs/base.yaml``)
+      - A flagship overlay YAML (merged onto ``configs/base.yaml``)
       - A full resolved config YAML or ``run_config.json`` (including ``{"config": ...}``)
-      - ``None`` (defaults to ``configs/flashmimic_w120.yaml``)
+      - ``None`` (defaults to ``configs/flashmimic_v2_f5.yaml``)
     """
     cfg_dir = default_configs_dir()
     base_path = Path(base_config_path) if base_config_path is not None else cfg_dir / "base.yaml"
 
     if config_path is None:
-        config_path = cfg_dir / "flashmimic_w120.yaml"
+        config_path = cfg_dir / "flashmimic_v2_f5.yaml"
     else:
         p = Path(config_path)
         if not p.exists() and (cfg_dir / config_path).exists():

@@ -44,8 +44,9 @@ from torch import optim
 from unilab.rl.algos.flash_sac.layers import EnsembleCategoricalValue, EnsembleUnitLinear
 from unilab.rl.algos.flash_sac.objectives import select_min_q_log_probs
 
-from ..tasks.actions import SONIC_ACTION_DIM, SONIC_POLICY_JOINT_ORDER
-from ..tasks.constants import SONIC_JOINT_ORDER
+from ..robots.g1 import SONIC_JOINT_ORDER, SONIC_POLICY_JOINT_ORDER
+
+SONIC_ACTION_DIM = len(SONIC_POLICY_JOINT_ORDER)
 
 NUM_VECTOR_CHANNELS = 4
 

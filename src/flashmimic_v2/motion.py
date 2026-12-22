@@ -2,33 +2,110 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 
-BODIES = (
-    "pelvis left_hip_roll_link left_knee_link left_ankle_roll_link "
-    "right_hip_roll_link right_knee_link right_ankle_roll_link torso_link "
-    "left_shoulder_roll_link left_elbow_link left_wrist_yaw_link "
-    "right_shoulder_roll_link right_elbow_link right_wrist_yaw_link"
-).split()
-ORDER = [
-    0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10, 16, 23,
-    5, 11, 17, 24, 18, 25, 19, 26, 20, 27, 21, 28,
-]
-# 14 x (xyz wxyz v omega), q, dq
-WIDTH = 240
+from flashmimic.robots import G1, RobotSpec, from_cfg
+
+BODIES = list(G1.bodies)
+ORDER = list(G1.policy_to_joint)
+# 14 x (xyz wxyz v omega), q, dq (G1 29-DoF default)
+WIDTH = G1.ref_width
 
 
-def pack(fields):
+def pack(fields, spec: RobotSpec = G1):
     body = np.concatenate(
         [fields["body_" + k + "_w"] for k in ("pos", "quat", "lin_vel", "ang_vel")], axis=-1
     )
-    if body.shape[1:] != (14, 13):
-        raise ValueError(body.shape)
+    nb, dof = len(spec.bodies), spec.dof
+    if body.shape[1:] != (nb, 13) or fields["joint_pos"].shape[-1] != dof or fields["joint_vel"].shape[-1] != dof:
+        raise ValueError((body.shape, fields["joint_pos"].shape, dof))
     return np.concatenate(
-        (body.reshape(len(body), 182), fields["joint_pos"], fields["joint_vel"]), axis=-1
+        (body.reshape(len(body), 13 * nb), fields["joint_pos"], fields["joint_vel"]), axis=-1
     )
+
+
+def load_clip_blacklist(path, *, expected_sha256: str | None = None) -> set[int]:
+    """Load training-only excluded clip indices from a JSONL or JSON blacklist file."""
+    p = Path(path)
+    raw = p.read_bytes()
+    if expected_sha256 is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError(f"clip blacklist sha256 mismatch: {p}")
+    text = raw.decode("utf-8").strip()
+    if not text:
+        return set()
+    if p.suffix == ".jsonl":
+        out: set[int] = set()
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if isinstance(row, int):
+                out.add(int(row))
+            elif "clip_idx" in row:
+                out.add(int(row["clip_idx"]))
+            elif "idx" in row:
+                out.add(int(row["idx"]))
+            elif "index" in row:
+                out.add(int(row["index"]))
+            elif "id" in row and isinstance(row["id"], int):
+                out.add(int(row["id"]))
+            else:
+                raise ValueError(f"blacklist entry missing clip_idx/idx/index: {row!r}")
+        return out
+    doc = json.loads(text)
+    items = doc.get("excluded_clips", doc.get("clip_indices", [])) if isinstance(doc, dict) else doc
+    return {int(x) for x in items}
+
+
+def load_store_tensor(store_dir, manifest_path, *, spec: RobotSpec = G1, device="cpu", chunk_frames: int = 262144):
+    """Stream a RobotSpec mmap store directly into a contiguous float32 tensor without writing an extra .npy copy."""
+    import torch
+
+    store, manifest = Path(store_dir), Path(manifest_path)
+    meta = json.loads((store / "metadata.json").read_text())
+    if tuple(meta["effective_body_order"]) != spec.bodies or tuple(meta["effective_joint_order"]) != spec.joints:
+        raise ValueError(f"store order mismatch for {spec.name}")
+    ends = np.cumsum([int(c["num_frames"]) for c in json.loads(manifest.read_text())["clips"]], dtype=np.int64)
+    total = int(ends[-1])
+    keys = ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w", "joint_pos", "joint_vel")
+    arrays = {k: np.load(store / "arrays" / f"{k}.npy", mmap_mode="r") for k in keys}
+    out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
+    for a in range(0, total, int(chunk_frames)):
+        b = min(a + int(chunk_frames), total)
+        chunk = pack({k: v[a:b] for k, v in arrays.items()}, spec=spec).astype(np.float32, copy=False)
+        out[a:b].copy_(torch.from_numpy(np.ascontiguousarray(chunk)), non_blocking=False)
+    return out, ends
+
+
+def pack_store(path, store_dir, manifest_path, *, spec: RobotSpec = G1, create=False):
+    """Pack or load a flat float32 motion array from a RobotSpec mmap store + manifest."""
+    store, manifest, path = Path(store_dir), Path(manifest_path), Path(path)
+    meta = json.loads((store / "metadata.json").read_text())
+    if tuple(meta["effective_body_order"]) != spec.bodies or tuple(meta["effective_joint_order"]) != spec.joints:
+        raise ValueError(f"store order mismatch for {spec.name}")
+    ends = np.cumsum([int(c["num_frames"]) for c in json.loads(manifest.read_text())["clips"]], dtype=np.int64)
+    if create:
+        tmp = path.with_suffix(".partial.npy")
+        if path.exists() or tmp.exists():
+            raise FileExistsError(path)
+        keys = ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w", "joint_pos", "joint_vel")
+        arrays = {k: np.load(store / "arrays" / f"{k}.npy", mmap_mode="r") for k in keys}
+        out = np.lib.format.open_memmap(tmp, "w+", np.float32, (int(ends[-1]), spec.ref_width))
+        for a in range(0, int(ends[-1]), 65536):
+            b = min(a + 65536, int(ends[-1]))
+            out[a:b] = pack({k: v[a:b] for k, v in arrays.items()}, spec=spec)
+        out.flush()
+        del out
+        tmp.rename(path)
+    data = np.load(path, mmap_mode="r")
+    if data.shape != (int(ends[-1]), spec.ref_width) or data.dtype != np.float32:
+        raise ValueError(f"packed layout {data.shape}")
+    return data, ends
 
 
 def sources(seed, native):
@@ -111,7 +188,7 @@ def bones(path, seed, native, create=False):
 class Sampling:
     """50-frame failure bins, mixed 1:1 with inverse sqrt coverage, 24-step refresh."""
 
-    def __init__(self, ref, ends, fail_mix=0.5):
+    def __init__(self, ref, ends, fail_mix=0.5, excluded_clips=None, clip_balance_weights=None):
         import torch
 
         self.fail_mix = float(fail_mix)
@@ -134,21 +211,38 @@ class Sampling:
         self.weights = self.sizes.double() / tensor(count[ids])
         self.fail = torch.ones(len(ids), device=self.device)
         self.visit = torch.ones_like(self.fail)
-        height = self.fail.double().zero_()
-        speed = self.fail.clone().zero_()
-        for a in range(0, len(ref), 1 << 20):
-            piece = ref[a : a + (1 << 20)]
-            f = torch.arange(a, a + len(piece), device=self.device)
-            idx = self.bin(f)
-            height.scatter_add_(0, idx, piece[:, 2].double())
-            speed.scatter_reduce_(0, idx, piece[:, 7:9].norm(dim=1), "amax")
-        z = (height / self.sizes).float()
-        cell = (z / 0.1).floor().clamp(0, 10).long() * 11 + (speed / 0.5).floor().clamp(
-            0, 10
-        ).long()
-        mass = height.new_zeros(121).scatter_add_(0, cell, self.sizes.double())
-        weight = self.sizes / mass[cell].sqrt()
-        self.balance = weight / weight.sum()
+        if clip_balance_weights is not None:
+            cbw = np.asarray(clip_balance_weights, dtype=np.float64)
+            if cbw.shape != (len(ends),) or np.any(cbw < 0.0) or not np.isfinite(cbw).all():
+                raise ValueError("invalid clip_balance_weights")
+            weight = tensor(cbw)[self.ids] * self.weights
+        else:
+            height = self.fail.double().zero_()
+            speed = self.fail.clone().zero_()
+            for a in range(0, len(ref), 1 << 20):
+                piece = ref[a : a + (1 << 20)]
+                f = torch.arange(a, a + len(piece), device=self.device)
+                idx = self.bin(f)
+                height.scatter_add_(0, idx, piece[:, 2].double())
+                speed.scatter_reduce_(0, idx, piece[:, 7:9].norm(dim=1), "amax")
+            z = (height / self.sizes).float()
+            cell = (z / 0.1).floor().clamp(0, 10).long() * 11 + (speed / 0.5).floor().clamp(
+                0, 10
+            ).long()
+            mass = height.new_zeros(121).scatter_add_(0, cell, self.sizes.double())
+            weight = self.sizes / mass[cell].sqrt()
+        if excluded_clips is not None:
+            excl_set = set(int(c) for c in excluded_clips)
+            if excl_set:
+                excl_mask = torch.as_tensor(
+                    np.isin(ids, list(excl_set)), dtype=torch.bool, device=self.device
+                )
+                self.weights = torch.where(excl_mask, torch.zeros_like(self.weights), self.weights)
+                weight = torch.where(excl_mask, torch.zeros_like(weight), weight)
+        total_w = float(weight.sum().item())
+        if total_w <= 0.0:
+            raise ValueError("all clips excluded from Sampling")
+        self.balance = weight / total_w
         self.cdf = torch.empty_like(self.fail)
         self.reset()
 
@@ -169,10 +263,15 @@ class Sampling:
         c = torch.searchsorted(self.base, frame.long(), right=True) - 1
         return self.offset[c] + (frame - self.base[c]) // 50
 
-    def observe(self, frame, failed):
+    def observe(self, frame, failed, mask=None):
         b = self.bin(frame)
-        self.visit.scatter_add_(0, b, 1.0 / self.sizes[b])
-        self.fail.scatter_add_(0, b, failed.float())
+        if mask is None:
+            self.visit.scatter_add_(0, b, 1.0 / self.sizes[b])
+            self.fail.scatter_add_(0, b, failed.float())
+        else:
+            m = mask.float()
+            self.visit.scatter_add_(0, b, m / self.sizes[b])
+            self.fail.scatter_add_(0, b, (failed & mask).float())
 
     def refresh(self):
         import torch
@@ -215,6 +314,7 @@ class PrototypeCriticalSampling(Sampling):
         core_sha256=None,
         rewind=(15, 75),
         schedule_mode="v1",
+        excluded_clips=None,
     ):
         import torch
 
@@ -237,9 +337,14 @@ class PrototypeCriticalSampling(Sampling):
         pos = {int(src_id): idx for idx, src_id in enumerate(eligible)}
         if len(pos) != len(eligible) or not all(int(c) in pos for c in core):
             raise ValueError("core clips outside eligible corpus")
-        self._core_list = [pos[int(c)] for c in core]
+        excl_set = set(int(c) for c in (excluded_clips or ()))
+        self._core_list = [pos[int(c)] for c in core if pos[int(c)] not in excl_set]
+        if not self._core_list:
+            raise ValueError("all core clips excluded")
         self._lengths_arr = np.diff(np.r_[0, ends])
-        super().__init__(ref, ends, fail_mix=0.65 if self.schedule_mode == "v3" else 0.5)
+        super().__init__(
+            ref, ends, fail_mix=0.65 if self.schedule_mode == "v3" else 0.5, excluded_clips=excl_set
+        )
         self.core_clips = torch.as_tensor(self._core_list, dtype=torch.long, device=self.device)
         self.clip_lengths = torch.as_tensor(self._lengths_arr, dtype=torch.long, device=self.device)
         self.critical = torch.full((self.num_envs,), -1, dtype=torch.int32, device=self.device)
@@ -287,11 +392,12 @@ class PrototypeCriticalSampling(Sampling):
         self.p_core.fill_(pc)
         self.p_crit.fill_(pr)
 
-    def observe(self, frame, failed):
+    def observe(self, frame, failed, mask=None):
         import torch
 
-        super().observe(frame, failed)
-        self.critical.copy_(torch.where(failed, frame.int(), self.critical))
+        super().observe(frame, failed, mask=mask)
+        hit = failed if mask is None else (failed & mask)
+        self.critical.copy_(torch.where(hit, frame.int(), self.critical))
 
     def sample(self, n):
         import torch
@@ -319,3 +425,212 @@ class PrototypeCriticalSampling(Sampling):
         c_out = torch.where(use_crit, c_crit, c_mix)
         f_out = torch.where(use_crit, f_crit, f_mix)
         return c_out.int(), f_out.int()
+
+
+class SourceBalancedCriticalSampling(Sampling):
+    """Family-balanced failure + critical-point rewind sampler for paired terrain corpora."""
+
+    def __init__(
+        self,
+        ref,
+        ends,
+        num_envs,
+        *,
+        family_ids=None,
+        family_weights=None,
+        fail_mix=0.65,
+        rewind=(15, 75),
+        p_crit=0.25,
+    ):
+        import torch
+
+        self.num_envs = int(num_envs)
+        self.rewind_min, self.rewind_max = int(rewind[0]), int(rewind[1])
+        clip_bal = None
+        if family_ids is not None:
+            fids = np.asarray(family_ids, dtype=np.int64)
+            if fids.shape != (len(ends),):
+                raise ValueError("family_ids shape mismatch")
+            lengths = np.diff(np.r_[0, ends]).astype(np.float64)
+            unique_fams = sorted(int(x) for x in np.unique(fids))
+            clip_bal = np.zeros(len(ends), dtype=np.float64)
+            for fam in unique_fams:
+                m = fids == fam
+                target_mass = (
+                    float(family_weights[fam])
+                    if family_weights is not None and fam in family_weights
+                    else 1.0 / len(unique_fams)
+                )
+                clip_bal[m] = target_mass / max(float(lengths[m].sum()), 1.0)
+        super().__init__(ref, ends, fail_mix=fail_mix, clip_balance_weights=clip_bal)
+        self.critical = torch.full((self.num_envs,), -1, dtype=torch.int32, device=self.device)
+        self.p_crit_val = float(p_crit)
+        self.p_crit = torch.tensor(self.p_crit_val, dtype=torch.float32, device=self.device)
+
+    def reset(self):
+        super().reset()
+        if hasattr(self, "critical"):
+            self.critical.fill_(-1)
+            self.p_crit.fill_(self.p_crit_val)
+
+    def observe(self, frame, failed, mask=None):
+        import torch
+
+        super().observe(frame, failed, mask=mask)
+        hit = failed if mask is None else (failed & mask)
+        self.critical.copy_(torch.where(hit, frame.int(), self.critical))
+
+    def sample(self, n):
+        import torch
+
+        c_base, f_base = super().sample(n)
+        src_env = torch.randint(self.num_envs, (n,), device=self.device)
+        last = self.critical[src_env].long()
+        has_crit = last >= 0
+        safe_last = last.clamp_min(0)
+        c_crit = (torch.searchsorted(self.base, safe_last, right=True) - 1).clamp(
+            0, len(self.base) - 1
+        )
+        rewind = torch.randint(self.rewind_min, self.rewind_max + 1, (n,), device=self.device)
+        f_crit = torch.maximum(safe_last - rewind, self.base[c_crit])
+        use_crit = has_crit & (torch.rand(n, device=self.device) < self.p_crit)
+        return (
+            torch.where(use_crit, c_crit, c_base.long()).int(),
+            torch.where(use_crit, f_crit, f_base.long()).int(),
+        )
+
+
+class FlatTerrainMixedSampling:
+    """CUDA-graph-safe stratified mixer combining full BONES-129k flat + paired terrain samplers.
+
+    Supports either the legacy single-ramp interface (``terrain_prob_start``,
+    ``terrain_prob_end``, ``terrain_ramp_frac``) or a general piecewise-linear
+    knot schedule ``terrain_prob_knots`` of strictly increasing ``(frac, prob)``
+    pairs (e.g., mid-training terrain plateau followed by tail flat-polishing
+    anneal). All schedule updates mutate the scalar GPU tensor ``p_terrain``
+    in-place to remain 100% static-shape CUDA-graph safe.
+    """
+
+    def __init__(
+        self,
+        flat_sampler,
+        terrain_sampler,
+        *,
+        flat_clip_count: int,
+        flat_total_frames: int,
+        terrain_prob_start: float = 0.5,
+        terrain_prob_end: float | None = None,
+        terrain_ramp_frac: tuple[float, float] | None = None,
+        terrain_prob_knots: Sequence[tuple[float, float]] | None = None,
+    ):
+        import torch
+
+        self.flat_sampler = flat_sampler
+        self.terrain_sampler = terrain_sampler
+        self.flat_clip_count = int(flat_clip_count)
+        self.flat_total_frames = int(flat_total_frames)
+        self.device = flat_sampler.device
+
+        if terrain_prob_knots is not None:
+            if terrain_ramp_frac is not None:
+                raise ValueError("specify either terrain_prob_knots or terrain_ramp_frac, not both")
+            knots = tuple((float(f), float(p)) for f, p in terrain_prob_knots)
+            if not knots:
+                raise ValueError("terrain_prob_knots must be non-empty")
+            prev_f = -1.0
+            for f, p in knots:
+                if not (math.isfinite(f) and 0.0 <= f <= 1.0):
+                    raise ValueError(f"invalid knot frac: {f!r}")
+                if not (math.isfinite(p) and 0.0 <= p <= 1.0):
+                    raise ValueError(f"invalid knot prob: {p!r}")
+                if f <= prev_f:
+                    raise ValueError("terrain_prob_knots fractions must be strictly increasing")
+                prev_f = f
+            self.prob_knots: tuple[tuple[float, float], ...] | None = knots
+            self.ramp_frac = None
+            self.p_start = self.eval_terrain_prob(0.0)
+            self.p_end = self.eval_terrain_prob(1.0)
+        else:
+            self.prob_knots = None
+            self.p_start = float(terrain_prob_start)
+            self.p_end = self.p_start if terrain_prob_end is None else float(terrain_prob_end)
+            self.ramp_frac = None if terrain_ramp_frac is None else (
+                float(terrain_ramp_frac[0]), float(terrain_ramp_frac[1])
+            )
+            if not (
+                math.isfinite(self.p_start)
+                and math.isfinite(self.p_end)
+                and 0.0 <= self.p_start <= 1.0
+                and 0.0 <= self.p_end <= 1.0
+            ):
+                raise ValueError("terrain_prob must be finite and in [0, 1]")
+            if self.ramp_frac is not None:
+                a, b = self.ramp_frac
+                if not (math.isfinite(a) and math.isfinite(b) and 0.0 <= a <= b <= 1.0):
+                    raise ValueError(f"invalid terrain_ramp_frac: {self.ramp_frac!r}")
+
+        self.p_terrain = torch.tensor(self.p_start, dtype=torch.float32, device=self.device)
+        self.steps = 0
+
+    def eval_terrain_prob(self, frac: float) -> float:
+        if not math.isfinite(frac):
+            raise ValueError(f"non-finite schedule frac: {frac!r}")
+        f = min(1.0, max(0.0, float(frac)))
+        if self.prob_knots is not None:
+            if f <= self.prob_knots[0][0]:
+                return self.prob_knots[0][1]
+            if f >= self.prob_knots[-1][0]:
+                return self.prob_knots[-1][1]
+            for (f0, p0), (f1, p1) in zip(self.prob_knots[:-1], self.prob_knots[1:]):
+                if f <= f1:
+                    return p0 + (p1 - p0) * (f - f0) / (f1 - f0)
+            return self.prob_knots[-1][1]
+        if self.ramp_frac is None:
+            return self.p_end
+        a, b = self.ramp_frac
+        if f <= a:
+            return self.p_start
+        if f >= b:
+            return self.p_end
+        return self.p_start + (self.p_end - self.p_start) * (f - a) / max(b - a, 1e-9)
+
+    def reset(self):
+        self.steps = 0
+        self.flat_sampler.reset()
+        self.terrain_sampler.reset()
+        self.p_terrain.fill_(self.p_start)
+
+    def advance(self):
+        self.steps += 1
+        self.flat_sampler.steps = self.steps
+        self.terrain_sampler.steps = self.steps
+        return self.steps % 24 == 0
+
+    def set_schedule(self, frac: float):
+        if not math.isfinite(frac):
+            raise ValueError(f"non-finite schedule frac: {frac!r}")
+        f = min(1.0, max(0.0, float(frac)))
+        if hasattr(self.flat_sampler, "set_schedule"):
+            self.flat_sampler.set_schedule(f)
+        self.p_terrain.fill_(self.eval_terrain_prob(f))
+
+    def observe(self, frame, failed):
+        is_terr = frame >= self.flat_total_frames
+        flat_frame = frame.clamp_max(self.flat_total_frames - 1)
+        terr_frame = (frame - self.flat_total_frames).clamp_min(0)
+        self.flat_sampler.observe(flat_frame, failed, mask=~is_terr)
+        self.terrain_sampler.observe(terr_frame, failed, mask=is_terr)
+
+    def refresh(self):
+        self.flat_sampler.refresh()
+        self.terrain_sampler.refresh()
+
+    def sample(self, n):
+        import torch
+
+        cf, ff = self.flat_sampler.sample(n)
+        ct, ft = self.terrain_sampler.sample(n)
+        ct = ct + self.flat_clip_count
+        ft = ft + self.flat_total_frames
+        use_terr = torch.rand(n, device=self.device) < self.p_terrain
+        return torch.where(use_terr, ct, cf).int(), torch.where(use_terr, ft, ff).int()

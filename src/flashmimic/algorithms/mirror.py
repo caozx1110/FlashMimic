@@ -261,7 +261,7 @@ class ReplayMirrorTransform:
 
 def transform_spec(config: dict) -> dict:
     """从 S 的 resolved config 读取布局；不维护易漂移的第二份观测顺序。"""
-    from flashmimic.tasks.actions import SONIC_POLICY_JOINT_ORDER
+    from flashmimic.robots.g1 import SONIC_POLICY_JOINT_ORDER
 
     observations = config['env']['observations']
     command = config['env']['commands']['motion']['params']

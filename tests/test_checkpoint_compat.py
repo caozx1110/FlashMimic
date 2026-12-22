@@ -38,7 +38,7 @@ def _make_synthetic_actor_and_norm():
 
 def test_legacy_actor_pack_loading_and_sanitized_roundtrip(tmp_path: Path) -> None:
     actor, obs_norm_sd = _make_synthetic_actor_and_norm()
-    base_cfg = load_config("configs/flashmimic_w120.yaml")
+    base_cfg = load_config("configs/flashmimic_v2_f5.yaml")
     base_cfg["training"]["log_dir"] = "/tmp/machine-local/runs/exp"
     base_cfg["env"]["commands"]["motion"]["params"]["motion_file"] = "/tmp/machine-local/manifest.json"
     base_cfg["env"]["scene"]["model_file"] = "sonic://scene_sonic.xml"
