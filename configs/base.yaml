@@ -1,10 +1,10 @@
 # Canonical FlashMimic Unitree G1 29-DoF whole-body motion tracking base configuration.
-# Single-GPU FlashMimic v0.1 architecture:
+# Single-GPU FlashMimic architecture:
 #   - 1749D pure proprioceptive Actor (zero mocap / linear velocity / root height)
 #   - 2043D asymmetric Contact-Shock History (CSH) Critic
 #   - SimBaV2 hyperspherical ResRMS-1024x3 Actor & ResRMS-1024 Critic
 #   - 4-channel Vector-C51 distributional critic + SIR-PER importance-sampled replay
-#   - Constant gamma=0.96, FastTempLR, FusedMirror, 3-step Triton gather, Late-Window Delta2a
+#   - Constant gamma=0.96, FastTempLR, FusedMirror, 3-step Triton gather, late-window second-order smoothness
 #   - Single-process 1-GPU zero-MPS dual-stream overlap + lossless FastLearner ops (ON by default)
 #
 # Motion data paths are supplied at runtime via `--motion-manifest` (or FLASHMIMIC_MOTION_MANIFEST)

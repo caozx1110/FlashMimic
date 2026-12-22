@@ -29,7 +29,7 @@ import os
 import statistics
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -60,7 +60,6 @@ from unilab.rl.runtime.offpolicy.warmup import (
 )
 from unilab.rl.runtime.offpolicy.worker import (
     COLLECTOR_TIMING_KEYS,
-    _record_phase_ms,
     _record_timing_ms,
     sample_offpolicy_actions,
     timeout_bootstrap_mask,
@@ -780,6 +779,74 @@ class InProcessDeviceReplayBuffer:
             indices = self._c51_per.resample_candidates(indices)
         return indices
 
+    def _filter_fused_mirror_mask(
+        self,
+        indices: torch.Tensor,
+        mask: torch.Tensor,
+        mirror,
+        vis_ptr: int,
+    ) -> torch.Tensor:
+        """Pre-filter fused 3-step mirror mask against asymmetric joint symmetric sub-ranges.
+
+        Mirrors ``pack_three_mirror_direct``'s exact row indexing (obs, next_obs, critic,
+        next_critic, active n-step mid_obs slots, and tail nstep_next_obs/critic) with zero
+        host synchronization so fused and eager paths remain bitwise identical.
+        """
+        checks = getattr(mirror, "_sym_checks", None)
+        if not checks:
+            return mask
+        cap = self.capacity
+        envs = self.num_envs
+        frontier = (vis_ptr - 1) % cap
+        initialized = vis_ptr > 0
+        s1 = (indices + envs) % cap
+        s2 = (indices + 2 * envs) % cap
+        distance = (frontier - indices + cap) % cap
+        if self._gpu_scalars is not None:
+            done0 = self._gpu_scalars.index_select(0, indices)[:, 1]
+            active1 = (distance >= envs) & ~(done0 > 0.5) if initialized else torch.zeros_like(mask)
+            done1 = torch.where(active1, self._gpu_scalars.index_select(0, s1)[:, 1], 0.0)
+            active2 = active1 & (distance >= 2 * envs) & ~(done1 > 0.5)
+        else:
+            done0 = self._gpu_storage.index_select(0, indices)[:, self._done_col].to(torch.float32)
+            active1 = (distance >= envs) & ~(done0 > 0.5) if initialized else torch.zeros_like(mask)
+            done1 = torch.where(
+                active1, self._gpu_storage.index_select(0, s1)[:, self._done_col].to(torch.float32), 0.0
+            )
+            active2 = active1 & (distance >= 2 * envs) & ~(done1 > 0.5)
+        tail_idx = torch.where(active2, s2, torch.where(active1, s1, indices))
+
+        valid = torch.ones_like(mask, dtype=torch.bool)
+        storage = self._gpu_storage
+        if "actor" in checks:
+            cols, lows, highs, _ = checks["actor"]
+            obs_cols = self._obs_sl.start + cols
+            nobs_cols = self._nobs_sl.start + cols
+            for row_idx, col_idx in (
+                (indices, obs_cols),
+                (indices, nobs_cols),
+                (tail_idx, nobs_cols),
+            ):
+                vals = storage[row_idx.unsqueeze(1), col_idx.unsqueeze(0)].to(torch.float32)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+            for mid_idx, mid_active in ((s1, active1), (s2, active2)):
+                raw_vals = storage[mid_idx.unsqueeze(1), obs_cols.unsqueeze(0)].to(torch.float32)
+                vals = torch.where(mid_active.unsqueeze(1), raw_vals, 0.0)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+        if "critic" in checks and self._critic_dim > 0:
+            assert self._critic_sl is not None and self._ncritic_sl is not None
+            cols, lows, highs, _ = checks["critic"]
+            crit_cols = self._critic_sl.start + cols
+            ncrit_cols = self._ncritic_sl.start + cols
+            for row_idx, col_idx in (
+                (indices, crit_cols),
+                (indices, ncrit_cols),
+                (tail_idx, ncrit_cols),
+            ):
+                vals = storage[row_idx.unsqueeze(1), col_idx.unsqueeze(0)].to(torch.float32)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+        return mask & valid
+
     @torch.no_grad()
     def try_sample_mirror_into_static(
         self, tick_id: int, sample_count: int, target: dict[str, torch.Tensor] | None, *,
@@ -809,6 +876,8 @@ class InProcessDeviceReplayBuffer:
             mask = (torch.rand((b, 1), device=self._device, generator=mirror._generator) < mirror.probability).squeeze(-1)
         else:
             mask = torch.cat([torch.rand((b, 1), device=self._device, generator=mirror._generator) < mirror.probability for _ in range(n_slices)], dim=0).squeeze(-1)
+        if mirror.has_asymmetric_joint_bounds:
+            mask = self._filter_fused_mirror_mask(indices, mask, mirror, vis_ptr)
         gather_three_step_mirror_direct(
             self._gpu_storage, indices, mask, mirror._tables, target,
             pointer=vis_ptr, envs=self.num_envs, rb=self, scalars=self._gpu_scalars,

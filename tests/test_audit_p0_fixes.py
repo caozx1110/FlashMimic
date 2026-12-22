@@ -25,12 +25,12 @@ DEPLOY_DIR = REPO_ROOT / "deploy"
 if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
-from export_onnx import (
+from export_onnx import (  # noqa: E402
     _build_deploy_yaml,
     _export_onnx_static,
     _verify_onnx_parity,
 )
-from flashmimic_contract import (
+from flashmimic_contract import (  # noqa: E402
     ACTOR_OBS_DIM,
     ActionDecoderConfig,
     FBM1_HEADER_STRUCT,
@@ -47,17 +47,17 @@ from flashmimic_contract import (
     read_motion_pack_bin,
     write_motion_pack_bin,
 )
-from flashmimic.algorithms.actor_ema import average_actor_states_swa
-from flashmimic.algorithms.actors import build_resrms_actor
-from flashmimic.algorithms.c51_per import gumbel_topk_resample
-from flashmimic.algorithms.checkpoint import (
+from flashmimic.algorithms.actor_ema import average_actor_states_swa  # noqa: E402
+from flashmimic.algorithms.actors import build_resrms_actor  # noqa: E402
+from flashmimic.algorithms.c51_per import gumbel_topk_resample  # noqa: E402
+from flashmimic.algorithms.checkpoint import (  # noqa: E402
     export_actor_pack,
     load_actor_checkpoint,
 )
-from flashmimic.config import load_config
-from flashmimic.evaluation.evaluator import evaluate_policy, run_evaluation_rollout
-from flashmimic.evaluation.gmt_metrics import ANKLES, BODY_NAMES, PELVIS
-from flashmimic.evaluation.protocols import (
+from flashmimic.config import load_config  # noqa: E402
+from flashmimic.evaluation.evaluator import evaluate_policy, run_evaluation_rollout  # noqa: E402
+from flashmimic.evaluation.gmt_metrics import ANKLES, BODY_NAMES, PELVIS  # noqa: E402
+from flashmimic.evaluation.protocols import (  # noqa: E402
     STRICT_TERMINATION_NAMES,
     configure_strict,
     materialize_friction_scene,
@@ -359,7 +359,7 @@ def test_evaluator_low_root_nat_subset_uni_and_configure_strict(tmp_path: Path) 
     assert summary["native_success_count"] == 0  # Nat ⊆ Uni preserved even in adaptive 0.75m regime!
 
     # Verify configure_strict strips all noise, DR, reset perturbations, and action latency.
-    cfg = OmegaConf.create(load_config("configs/flashmimic_v2_f5.yaml"))
+    cfg = OmegaConf.create(load_config("configs/g1_default.yaml"))
     record = configure_strict(cfg)
     assert record["obs_noise_enabled"] is False
     assert record["sliding_friction"] == 1.0
@@ -560,7 +560,7 @@ def test_cpp17_controller_core_and_motion_pack_audit_invariants(tmp_path: Path) 
 
 def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_path: Path) -> None:
     # 1. deploy.yaml default emits use_hw_88nm_hip_pitch_limit: True; opt-in flag flips it to False.
-    run_doc = load_config("configs/flashmimic_v2_f5.yaml")
+    run_doc = load_config("configs/g1_default.yaml")
     dec_cfg = ActionDecoderConfig.from_run_config(run_doc)
     yaml_default = _build_deploy_yaml(dec_cfg, run_doc)
     assert yaml_default["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] is True

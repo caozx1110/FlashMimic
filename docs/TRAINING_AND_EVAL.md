@@ -1,52 +1,90 @@
-# Training & Evaluation Guide (`FlashMimic v2`)
+# Training & Evaluation Guide
 
-`main` runs **`FlashMimic v2`** on **UniLab `TorchEnv` (Direct mode)** (`unilab==1.7.0`, `unisim-core==2.11.1`, `mujoco>=4.1.0,<4.3`, `mujoco-warp>=4.1.0,<4.3`).
+FlashMimic trains whole-body humanoid motion tracking policies on **UniLab `TorchEnv` (Direct mode)** or the standalone MJWarp `TrainingEngine` (`unilab==1.7.0`, `unisim-core==2.11.1`, `mujoco>=4.1.0,<4.3`, `mujoco-warp>=4.1.0,<4.3`).
 
-> For the frozen `v1` Manager-Based (MBA) configs (`w30`/`w90`/`w120`/`w180`), historical single-variable ablations, and `v1` training loop, switch to the read-only **`legacy/v1-unilab-mba`** branch (`git checkout legacy/v1-unilab-mba`).
-
-## Available v2 Recipes
+## Available Presets
 
 | Config | Robot | Role | Key Settings |
 | :--- | :--- | :--- | :--- |
-| `configs/flashmimic_v2_f5.yaml` | Unitree G1 (29-DoF) | Default best (`F5 EMA`) | `A1-Lookahead`, `v2_dual_ee`, `v3` hard-tail, `c51_per` alpha curriculum |
-| `configs/flashmimic_v2_f6_robust.yaml` | Unitree G1 (29-DoF) | Robust / high-C7 (`F6`) | Stronger low-friction stratification, wrist-load DR, late delay ramp |
-| `configs/flashmimic_v2_f5_terrain.yaml` | Unitree G1 (29-DoF) | Terrain template (default OFF) | `terrain_box_slots: 0`, `terrain_elevation_grid: false`, `terrain_prob_knots: null` |
-| `configs/flashmimic_v2_t800_f5.yaml` | EngineAI T800 (25-DoF) | Multi-robot migration (`RobotSpec`) | 25-DoF ABI, per-joint VFF (`kd/kp`), symmetric `J12_TORSO_YAW` mirror guard |
+| `configs/g1_default.yaml` | Unitree G1 (29-DoF) | Default **FlashMimic** (EMA) | 1.0 s 10-frame lookahead, dual-channel EE refinement, prototype hard-tail sampling, PER alpha curriculum |
+| `configs/g1_robust.yaml` | Unitree G1 (29-DoF) | All-weather **FlashMimic-Robust** (SWA) | Stronger low-friction stratification, wrist-load DR, late control-delay ramp `[0.30, 0.70]` |
+| `configs/g1_terrain.yaml` | Unitree G1 (29-DoF) | **FlashMimic-Terrain** template (default OFF) | `terrain_enabled: false`, `terrain_box_slots: 0`, `terrain_prob_knots: null` |
+| `configs/t800_default.yaml` | EngineAI T800 (25-DoF) | Multi-robot preset (`RobotSpec`) | 25-DoF ABI, per-joint VFF (`kd/kp`), per-DoF target entropy (`final_sigma: 0.12`), symmetric `J12_TORSO_YAW` mirror guard |
 
-## Config Validation
+## 0-GPU Validation & Preflight
+
+All presets fail closed when `source_core_index` is unset unless `--core-index` (verified against `source_core_sha256`) or explicit `--allow-uniform-fallback` is supplied:
 
 ```bash
+# Validate full merged runnable config, RobotSpec, curriculum schedule & core-index SHA-256
 flashmimic-train \
-  --config configs/flashmimic_v2_f5.yaml \
+  --config configs/g1_default.yaml \
+  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --output-dir runs/g1_default \
+  --validate-only
+
+# Standalone 0-GPU contract check via the bundled Agent Skill
+python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_default.yaml \
+  --base-config configs/base.yaml \
+  --allow-uniform-fallback \
+  --require-runnable
+```
+
+## Launching Training
+
+```bash
+# Default: UniLab TorchEnv Direct backend
+flashmimic-train \
+  --config configs/g1_default.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
   --core-index "$FLASHMIMIC_CORE_INDEX" \
-  --output-dir runs/v2_f5 \
-  --validate-only
+  --progress-clock wall_clock \
+  --seed 42 \
+  --output-dir runs/g1_default
+
+# Optional: cap update count or switch to standalone native MJWarp TrainingEngine
+flashmimic-train \
+  --config configs/g1_robust.yaml \
+  --backend native \
+  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --allow-uniform-fallback \
+  --progress-clock updates \
+  --max-updates 1000 \
+  --output-dir runs/g1_robust_smoke
 ```
 
-## Launching via UniLab `TorchEnv` Direct
+Key runtime CLI flags:
+- `--backend {direct,native}` — Choose UniLab `TorchEnv` Direct (default) or native `TrainingEngine`.
+- `--progress-clock {wall_clock,updates}` — Declare a single authoritative clock for curriculum progression.
+- `--core-index <path>` / `--allow-uniform-fallback` — Bind verified prototype core index or explicitly opt into failure-bin + inverse-sqrt coverage sampling.
+- `--max-updates <int>` / `--max-env-steps <int>` — Bound the timed training window for short probes or smoke runs.
+
+## Programmatic Runner Entry Point
 
 ```python
-from flashmimic.config import load_config, validate_flashmimic_v2_config
-from flashmimic_v2.algo import FlashSAC
-from flashmimic_v2.unilab_direct import FlashMimicV2DirectEnvCfg, make_direct_env
+from flashmimic.config import load_config
+from flashmimic_v2.runner import V2AssetSpec, run_v2_training
 
-cfg = load_config("configs/flashmimic_v2_f5.yaml", core_index="/path/to/core-v1/index.json")
-validate_flashmimic_v2_config(cfg, require_core_index=True)
-
-env_cfg = FlashMimicV2DirectEnvCfg(robot="g1_29dof", run_config=cfg)
-# env = make_direct_env(env_cfg, num_envs=cfg["algo"]["num_envs"], backend_type="mjwarp")
-# learner = FlashSAC(cfg, critic_dim=2043, direct_mirror=True, fused_add_step=True, fast_pipeline=True, updates_per_env_step=2)
+cfg = load_config("configs/g1_default.yaml", core_index="/path/to/core_index.json")
+assets = V2AssetSpec(
+    backend="direct",
+    motion_store_dir="/path/to/motion_store",
+    motion_manifest_path="/path/to/motion_store/manifest.json",
+)
+# result = run_v2_training(cfg, assets=assets, output_dir="runs/g1_default")
 ```
 
-## Evaluation Protocols
+## Evaluation Protocols & Audit
 
 ```bash
 flashmimic-eval \
-  --checkpoint runs/v2_f5/model_ema.pt \
+  --checkpoint runs/g1_default/actor_ema.pt \
   --manifest /path/to/eval_manifest.json \
   --protocol supermimic \
-  --output-dir evals/v2_f5
+  --output-dir evals/g1_default
+
+# Verify evaluation summary conservation, PD alignment, and single-weight-type integrity
+python3 .agents/skills/flashmimic/scripts/check_eval.py evals/g1_default/eval_summary.json --require-pd-aligned
 ```
 
 - **SuperMimic (`Uni`)**: Unified tracking success threshold, pelvis-local `MPJPE-L`, `PCK@50`, and mean pelvis `Drift`.

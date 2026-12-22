@@ -50,6 +50,21 @@ _LOGGER = logging.getLogger(__name__)
 _BASE_ACTOR_METRICS = ("Loss/actor", "Loss/entropy", "Policy/temperature", "Loss/temperature")
 
 
+def target_entropy_from_sigma(action_dim: int, sigma: float) -> float:
+    """Compute per-DoF isotropic Gaussian target entropy ``D * 0.5 * ln(2 * pi * e * sigma^2)``.
+
+    Examples at ``sigma=0.12``: 29-DoF G1 -> ``-20.338425``, 25-DoF T800 -> ``-17.533125``.
+    """
+    if isinstance(action_dim, bool) or not isinstance(action_dim, int) or action_dim <= 0:
+        raise ValueError(f"action_dim must be a positive int, got {action_dim!r}")
+    if isinstance(sigma, bool) or not isinstance(sigma, (int, float)):
+        raise TypeError(f"final_sigma must be a real number, got {sigma!r}")
+    s = float(sigma)
+    if not (math.isfinite(s) and s > 0.0):
+        raise ValueError(f"final_sigma must be finite and positive, got {sigma!r}")
+    return float(action_dim) * 0.5 * math.log(2.0 * math.pi * math.e * s * s)
+
+
 @torch.compiler.disable()
 def _native_batch_norm(
     x: torch.Tensor,
@@ -2244,14 +2259,19 @@ class SonicFlashSACLearner(FlashSACLearner):
     def configure_target_entropy_anneal(self, spec: Mapping[str, Any]) -> None:
         """Install opt-in linear target-entropy annealing backed by a 0-D device tensor.
 
+        Accepts either per-DoF ``final_sigma`` (preferred, robot-agnostic:
+        ``final = action_dim * 0.5 * ln(2 * pi * e * final_sigma^2)``) or explicit total
+        entropy ``final`` (emits a warning on non-29-DoF robots).
         Using a persistent 0-D tensor (``self._target_entropy_tensor``) updated in place
         guarantees ``whole_cycle_cuda_graph`` reads the live per-step target entropy
         with zero recompilations and zero graph breaks.
         """
-        if set(spec) != {"start", "end", "final"}:
-            raise ValueError("temp_target_entropy_anneal needs start < end and final")
+        keys = set(spec)
+        if keys not in ({"start", "end", "final"}, {"start", "end", "final_sigma"}):
+            raise ValueError(
+                "temp_target_entropy_anneal needs start < end and exactly one of final or final_sigma"
+            )
         start, end = spec["start"], spec["end"]
-        final = float(spec["final"])
         if (
             isinstance(start, bool)
             or isinstance(end, bool)
@@ -2260,11 +2280,44 @@ class SonicFlashSACLearner(FlashSACLearner):
             or not 0 <= start < end
         ):
             raise ValueError("temp_target_entropy_anneal needs integer start < end with start >= 0")
-        if getattr(self, "explicit_target_entropy", None) is not None or not math.isfinite(final):
+        if getattr(self, "explicit_target_entropy", None) is not None:
             raise ValueError(
-                "temp_target_entropy_anneal starts from the protocol target and needs a finite final"
+                "temp_target_entropy_anneal starts from the protocol target and cannot be combined with explicit temp_target_entropy"
             )
-        self.target_entropy_anneal = {"start": start, "end": end, "final": final}
+        action_dim = int(self.action_dim)
+        if "final_sigma" in spec:
+            final_sigma = (
+                float(spec["final_sigma"])
+                if not isinstance(spec["final_sigma"], bool)
+                else float("nan")
+            )
+            final = target_entropy_from_sigma(action_dim, spec["final_sigma"])
+            self.target_entropy_anneal = {
+                "start": start,
+                "end": end,
+                "final": final,
+                "final_sigma": final_sigma,
+            }
+        else:
+            raw_final = spec["final"]
+            if isinstance(raw_final, bool) or not isinstance(raw_final, (int, float)):
+                raise ValueError(
+                    "temp_target_entropy_anneal starts from the protocol target and needs a finite final"
+                )
+            final = float(raw_final)
+            if not math.isfinite(final):
+                raise ValueError(
+                    "temp_target_entropy_anneal starts from the protocol target and needs a finite final"
+                )
+            if action_dim != 29:
+                msg = (
+                    f"temp_target_entropy_anneal uses explicit total final={final:.6g} on "
+                    f"action_dim={action_dim} (non-29-DoF robot); prefer per-DoF 'final_sigma' "
+                    "to avoid leaking G1's 29-DoF target entropy onto other robots."
+                )
+                warnings.warn(msg, UserWarning, stacklevel=2)
+                _LOGGER.warning(msg)
+            self.target_entropy_anneal = {"start": start, "end": end, "final": final}
         self._target_entropy_tensor = torch.tensor(
             float(self.target_entropy), device=self.device, dtype=torch.float32
         )

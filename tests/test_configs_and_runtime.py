@@ -17,22 +17,22 @@ from flashmimic.runtime import RUNTIME_FLAG_SPECS, apply_runtime_config, current
 
 
 @pytest.mark.parametrize(
-    ("name", "expected_iters", "expected_robot", "expected_arm"),
+    ("name", "expected_iters", "expected_robot", "expected_variant"),
     [
-        ("flashmimic_v2_f5.yaml", 267840, "g1_29dof", "F5"),
-        ("flashmimic_v2_f6_robust.yaml", 267840, "g1_29dof", "F6"),
-        ("flashmimic_v2_f5_terrain.yaml", 267840, "g1_29dof", "F5"),
-        ("flashmimic_v2_t800_f5.yaml", 267840, "engineai_t800_25dof", "F5"),
+        ("g1_default.yaml", 267840, "g1_29dof", "g1_default"),
+        ("g1_robust.yaml", 267840, "g1_29dof", "g1_robust"),
+        ("g1_terrain.yaml", 267840, "g1_29dof", "g1_terrain_default_off"),
+        ("t800_default.yaml", 267840, "engineai_t800_25dof", "t800_default"),
     ],
 )
 def test_v2_configs_resolve_cleanly(
-    name: str, expected_iters: int, expected_robot: str, expected_arm: str
+    name: str, expected_iters: int, expected_robot: str, expected_variant: str
 ) -> None:
     from flashmimic.robots import from_cfg
 
     cfg = load_config(name)
     assert cfg["algo"]["max_iterations"] == expected_iters
-    assert cfg["flashmimic_v2"]["arm"] == expected_arm
+    assert cfg["flashmimic_v2"]["variant"] == expected_variant
     assert from_cfg(cfg).name == expected_robot
     assert cfg["algo"]["algo_params"]["vector_c51"]["enabled"] is True
     assert cfg["algo"]["algo_params"]["c51_per"]["enabled"] is True
@@ -46,10 +46,10 @@ def test_v2_configs_resolve_cleanly(
 
 
 def test_v2_terrain_config_defaults_off() -> None:
-    cfg = load_config(default_configs_dir() / "flashmimic_v2_f5_terrain.yaml")
+    cfg = load_config(default_configs_dir() / "g1_terrain.yaml")
     v2 = cfg["flashmimic_v2"]
+    assert v2["terrain_enabled"] is False
     assert v2["terrain_box_slots"] == 0
-    assert v2["terrain_elevation_grid"] is False
     assert v2["terrain_prob_knots"] is None
 
 
@@ -142,7 +142,7 @@ def test_load_config_cli_overrides(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}", encoding="utf-8")
     cfg = load_config(
-        "configs/flashmimic_v2_f5.yaml",
+        "configs/g1_default.yaml",
         motion_manifest=manifest,
         seed=123,
         max_iterations=60,

@@ -2,7 +2,7 @@
 
 Default OFF: when ``terrain_table_path`` is ``None`` and ``terrain_box_slots == 0``,
 no scene XML changes, no MJWarp model-field writes, and no height-scan computation occur,
-preserving exact bitwise equivalence with flat ``recipes/best/``.
+preserving exact bitwise equivalence with flat-ground FlashMimic training.
 
 Design invariants:
   - Fixed ``MAX_TERRAIN_BOXES = 12`` static box geoms (``terrain_box_00..11``) attached

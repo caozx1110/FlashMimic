@@ -1,18 +1,18 @@
-# FlashMimic v2 — EngineAI T800 25-DoF F5 Recipe (W90 1.50 h on 1xH200)
-# Reuses the exact same pure model-free RL algorithm & src/flashmimic_v2/ engine as
-# configs/flashmimic_v2_f5.yaml (G1 F5 EMA), adapted strictly via RobotSpec (engineai_t800_25dof):
-#   - 25-DoF serial joint ABI (1,545D pure-proprio Actor / 1,879D CSH Critic / 650D 10-frame A1-Lookahead goal)
-#   - serial_t800.xml dynamics/PD & per-joint VFF (kd/kp) & asymmetric J12_TORSO_YAW [-4.381, 1.2392] clamp
-#   - 25-DoF target entropy final_sigma=0.12 (-17.533125)
-#   - T800 mass DR (LINK_WAIST_YAW 0.8-1.5x, LINK_ELBOW_YAW_L/R 0.8-2.5x + wrist load DR on LINK_ELBOW_YAW)
+# FlashMimic-Robust — Unitree G1 29-DoF All-Weather Variant (1.50 h on 1xH200)
+# Built on the same training engine as configs/g1_default.yaml (FlashMimic),
+# changing ONLY domain randomization & curriculum delay parameters for combined stress robustness:
+#   - friction_stratified: [16, 0.22, 0.56, 0.85, 1.45] (25% low/icy friction)
+#   - control_delay_prob: 0.0 -> 0.15 over [0.30, 0.70] of training progress
+#   - wrist_load_dr: [0.25, 0.90] (25% envs up to 0.90 kg wrist load)
+# Verified dual-seed SWA mean in 1.50 h (1xH200, PD-aligned protocol):
+#   Combined Stress Strict 301.0 | BONES-129k Nat 96.09% (SWA) / 96.20% (EMA) | MPJPE-L 9.90 mm (EMA)
 
 flashmimic_v2:
-  robot: engineai_t800_25dof
-  arm: F5
-  variant: t800_f5_default
-  checkpoint_selection: ema
+  variant: g1_robust
+  checkpoint_selection: swa
   engine: src/flashmimic_v2
   wall_clock_minutes: 90
+  updates_per_minute: 2976
   schedule_steps: 267840
   lr_scale: 0.95
   fast_env: true
@@ -23,18 +23,15 @@ flashmimic_v2:
   future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
   fine_local_reward: v2_dual_ee
   reward_reg_scale: 1.35
-  friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
-  control_delay_prob: 0.0
-  control_delay_ramp: null
-  wrist_load_dr: [0.20, 0.85]
+  friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
+  control_delay_prob: 0.15
+  control_delay_prob_start: 0.0
+  control_delay_ramp: [0.30, 0.70]
+  wrist_load_dr: [0.25, 0.90]
   sampler: PrototypeCriticalSampling
   source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
-  source_core_sha256: 50241538a276624ddaa9d1f06da1d41b5bb221df98b1a62acef2d139e8be26fd
+  source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
   source_schedule_mode: v3
-  clip_blacklist_path: null  # Optional local path to clip blacklist JSONL
-  clip_blacklist_sha256: 4a99633ee5f326ae6c1902cc5203a7cacf816b5f6ffd415ab5b7000fac10dc83
-  data_root: null  # Optional local T800 motion dataset root directory
-  mjwarp_nconmax: 128
   mjwarp_njmax: 768
 
 algo:
@@ -58,7 +55,7 @@ algo:
     actor_config:
       builder: flashmimic.algorithms.actors:build_resrms_actor
       kwargs:
-        goal_dim: 650
+        goal_dim: 730
         hidden_dim: 1024
         num_blocks: 3
         alpha_init: 0.2
@@ -88,7 +85,7 @@ algo:
     temp_target_entropy_anneal:
       start: 80352
       end: 241056
-      final_sigma: 0.12
+      final: -20.3384
     c51_audit_iteration: 267840
     vector_c51:
       enabled: true
@@ -146,46 +143,19 @@ algo:
       max_autotune_gemm_backends: "ATEN,TRITON"
 
 action_overrides:
-  env.actions.joint_pos.robot: engineai_t800_25dof
-  env.actions.joint_pos.reference_velocity_feedforward:
-    - 0.027777777777777776
-    - 0.03
-    - 0.03
-    - 0.027777777777777776
-    - 0.05
-    - 0.05
-    - 0.027777777777777776
-    - 0.03
-    - 0.03
-    - 0.027777777777777776
-    - 0.05
-    - 0.05
-    - 0.03
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
-    - 0.006
+  env.actions.joint_pos.reference_velocity_feedforward: 0.0637
 
 env_overrides:
-  env.commands.motion.params.robot: engineai_t800_25dof
-  env.commands.motion.params.motion_file: null  # Bind via --motion-manifest / FLASHMIMIC_MOTION_MANIFEST
-  env.commands.motion.params.global_mmap_sidecar: null  # Optional: bind via --mmap-sidecar / FLASHMIMIC_GLOBAL_MMAP_SIDECAR
   env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
-  env.mjwarp_nconmax: 128
+  env.mjwarp_nconmax: 64
   env.mjwarp_njmax: 768
   env.fine_local_reward: v2_dual_ee
   env.reward_reg_scale: 1.35
-  env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
-  env.control_delay_prob: 0.0
-  env.wrist_load_dr: [0.20, 0.85]
+  env.friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
+  env.control_delay_prob: 0.15
+  env.control_delay_prob_start: 0.0
+  env.control_delay_ramp: [0.30, 0.70]
+  env.wrist_load_dr: [0.25, 0.90]
 
 critic_observations:
   robot_body_support:
@@ -211,9 +181,8 @@ reward_overrides:
     weight: -2.5
     params:
       command_name: motion
-      body_names: [LINK_ANKLE_ROLL_L, LINK_ANKLE_ROLL_R]
-      contact_body_names: [LINK_FOOT_L, LINK_FOOT_R]
-      upright_anchor_z: 0.72
+      body_names: [left_ankle_roll_link, right_ankle_roll_link]
+      upright_anchor_z: 0.55
       upright_temp: 0.04
       swing_z_min: 0.12
       swing_z_span: 0.08
@@ -231,11 +200,6 @@ reward_overrides:
     weight: 1.0
     params:
       command_name: motion
-      segment_pairs:
-        - [LINK_KNEE_PITCH_L, LINK_ANKLE_ROLL_L]
-        - [LINK_KNEE_PITCH_R, LINK_ANKLE_ROLL_R]
-        - [LINK_ELBOW_PITCH_L, LINK_WRIST_END_L]
-        - [LINK_ELBOW_PITCH_R, LINK_WRIST_END_R]
   reward.joint_limit.params.reference_aware: true
   reward.joint_limit.params.command_name: motion
   reward.joint_limit.params.reference_margin: 0.03
@@ -259,5 +223,5 @@ training:
     overlap_streams: true
 
 seeds:
-  s9: 42
-  s10: 43
+  seed0: 42
+  seed1: 43

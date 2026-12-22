@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from flashmimic.config import load_config
-from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, T800, from_cfg, robot_spec
-from flashmimic_v2 import mdp, motion
+from flashmimic.config import load_config  # noqa: E402
+from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, T800, from_cfg, robot_spec  # noqa: E402
+from flashmimic_v2 import mdp, motion  # noqa: E402
 
 
 def test_robotspec_dimensions_and_config_resolution() -> None:
@@ -42,8 +42,8 @@ def test_robotspec_dimensions_and_config_resolution() -> None:
 
 
 def test_t800_recipe_config_and_vff_bounds() -> None:
-    g1_cfg = load_config(ROOT / "configs/flashmimic_v2_f5.yaml")
-    t800_cfg = load_config(ROOT / "configs/flashmimic_v2_t800_f5.yaml")
+    g1_cfg = load_config(ROOT / "configs/g1_default.yaml")
+    t800_cfg = load_config(ROOT / "configs/t800_default.yaml")
 
     assert from_cfg(g1_cfg) is G1
     assert from_cfg(t800_cfg) is T800

@@ -1,17 +1,19 @@
-# FlashMimic v2 — F5 EMA + Analytical 12-Box Terrain Example (Default OFF)
-# Extends F5 EMA (1,749D pure-proprio Actor / 2,043D CSH Critic) with optional
-# analytical 12-box terrain slots (terrain_box_slots: 0..12), 11x11 elevation scan,
-# and CUDA-graph-safe piecewise terrain_prob_knots schedule (M5-AnnealFlat).
-# All terrain hooks default to OFF (terrain_box_slots: 0, terrain_prob_knots: null).
-# To enable analytical terrain, set terrain_box_slots: 12 and provide terrain_prob_knots, e.g.:
-#   terrain_prob_knots: [[0.0, 0.25], [0.5, 0.25], [0.85, 0.05], [1.0, 0.05]]
+# FlashMimic-Terrain — Unitree G1 29-DoF Analytical 12-Box Terrain Template (Default OFF)
+# Extends configs/g1_default.yaml (1,749D pure-proprioceptive Actor / 2,043D CSH Critic) with
+# optional analytical 12-box terrain slots (terrain_box_slots: 0..12), 11x11 pelvis-yaw-aligned
+# height scan, privileged Critic geometry, and CUDA-graph-safe piecewise flat-polish annealing
+# via terrain_prob_knots.
+# All terrain hooks default strictly to OFF (terrain_enabled: false, terrain_box_slots: 0,
+# terrain_prob_knots: null). To enable flat+terrain co-training, set terrain_enabled: true,
+# terrain_box_slots: 12, sampler: FlatTerrainMixedSampling, height_scan_dim: 121 (unless blind),
+# terrain observation/mirror terms, and piecewise knots, e.g.:
+#   terrain_prob_knots: [[0.0, 0.15], [0.06, 0.15], [0.20, 0.30], [0.60, 0.30], [0.85, 0.08], [1.0, 0.08]]
 
 flashmimic_v2:
-  arm: F5
-  variant: f5_analytical_terrain_default_off
+  variant: g1_terrain_default_off
+  terrain_enabled: false        # Set to true (with sampler: FlatTerrainMixedSampling) to enable terrain co-training
   terrain_box_slots: 0          # Set to 12 to enable analytical 12-box terrain geoms
-  terrain_elevation_grid: false # Set to true for 11x11 local elevation scan
-  terrain_prob_knots: null      # Optional piecewise schedule, e.g. [[0.0, 0.25], [0.85, 0.05]]
+  terrain_prob_knots: null      # Optional piecewise flat-polish schedule knots
   checkpoint_selection: ema
   engine: src/flashmimic_v2
   wall_clock_minutes: 90
@@ -223,5 +225,5 @@ training:
     overlap_streams: true
 
 seeds:
-  s9: 42
-  s10: 43
+  seed0: 42
+  seed1: 43

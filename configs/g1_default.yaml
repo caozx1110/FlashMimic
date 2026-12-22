@@ -1,17 +1,16 @@
-# FlashMimic v2 — F6 All-Weather / High-C7 Variant (W90 1.50 h on 1xH200)
-# Built on the exact same src/flashmimic_v2/ codebase as configs/flashmimic_v2_f5.yaml (F5 EMA),
-# changing ONLY domain randomization & curriculum delay parameters for extreme combined perturbation (C7):
-#   - friction_stratified: [16, 0.22, 0.56, 0.85, 1.45] (25% icy/low friction)
-#   - control_delay_prob: 0.0 -> 0.15 over [0.30, 0.70] of W90 wall-clock progress
-#   - wrist_load_dr: [0.25, 0.90] (25% envs up to 0.90 kg wrist load)
-# Headline dual-seed (s9=42 / s10=43) SWA means in 1.50 h:
-#   C7 301.0 (s10=310 > PartyMimic P2 304.5) | C2 335.5 | C5a 514.5 | C6 499.5 (EMA)
-#   BONES-129k Nat 96.20% (EMA) / 96.09% (SWA) | MPJPE-L 9.90 mm (EMA) | Drift 62.6 mm
+# FlashMimic — Unitree G1 29-DoF Default Recipe (1.50 h on 1xH200)
+# Pure model-free RL recipe (1,749D pure-proprioceptive Actor / 2,043D CSH Critic):
+# contention-amortized UTD=2, 1.0 s 10-frame multi-scale lookahead [1,2,3,5,8,12,18,26,37,50],
+# dual-channel end-effector refinement, prototype-warmup + hard-tail critical rewind sampling,
+# PER alpha curriculum, 1.35x smoothness regularization, 0% delay DR, 20% [0, 0.85 kg] wrist
+# load DR, and 18.75% low-friction stratification [12, 0.25, 0.62, 0.85, 1.45].
+# Verified dual-seed EMA mean in 1.50 h (1xH200, PD-aligned protocol):
+#   BONES-129k Nat 96.52% | MPJPE-L 9.61 mm | Drift 60.2 mm | LAFAN-862 Strict 555.0
+# All-weather high-perturbation variant (FlashMimic-Robust): see configs/g1_robust.yaml.
 
 flashmimic_v2:
-  arm: F6
-  variant: all_weather_high_c7_robust
-  checkpoint_selection: swa
+  variant: g1_default
+  checkpoint_selection: ema
   engine: src/flashmimic_v2
   wall_clock_minutes: 90
   updates_per_minute: 2976
@@ -25,11 +24,10 @@ flashmimic_v2:
   future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
   fine_local_reward: v2_dual_ee
   reward_reg_scale: 1.35
-  friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
-  control_delay_prob: 0.15
-  control_delay_prob_start: 0.0
-  control_delay_ramp: [0.30, 0.70]
-  wrist_load_dr: [0.25, 0.90]
+  friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
+  control_delay_prob: 0.0
+  control_delay_ramp: null
+  wrist_load_dr: [0.20, 0.85]
   sampler: PrototypeCriticalSampling
   source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
   source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
@@ -153,11 +151,9 @@ env_overrides:
   env.mjwarp_njmax: 768
   env.fine_local_reward: v2_dual_ee
   env.reward_reg_scale: 1.35
-  env.friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
-  env.control_delay_prob: 0.15
-  env.control_delay_prob_start: 0.0
-  env.control_delay_ramp: [0.30, 0.70]
-  env.wrist_load_dr: [0.25, 0.90]
+  env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
+  env.control_delay_prob: 0.0
+  env.wrist_load_dr: [0.20, 0.85]
 
 critic_observations:
   robot_body_support:
@@ -225,5 +221,5 @@ training:
     overlap_streams: true
 
 seeds:
-  s10: 43
-  s9: 42
+  seed0: 42
+  seed1: 43

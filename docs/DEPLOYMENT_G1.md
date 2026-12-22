@@ -8,14 +8,14 @@ FlashMimic deploys directly to the **29-DoF Unitree G1** at **50 Hz** using **pu
 
 ```bash
 flashmimic-export \
-  --checkpoint /path/to/flashmimic_w120.pt \
-  --output-dir bundles/w120_g1
+  --checkpoint runs/g1_default/actor_ema.pt \
+  --output-dir bundles/g1_default
 ```
 
 This produces:
-- `exported/policy.onnx`: static `obs: float32[1, 1749] -> actions: float32[1, 29]` with the frozen Welford observation normalizer fused inside ONNX (static batch=1 is required by `unitree_rl_lab`'s `OrtRunner`).
+- `exported/policy.onnx`: static `obs: float32[1, 1749] -> actions: float32[1, 29]` with the frozen Welford observation normalizer fused inside ONNX (static batch=1 is required by `unitree_rl_lab`'s `OrtRunner`). Pass `--fold-post-norm` to fold `post_norm` scale into the output linear layer in FP64 for tighter export parity.
 - `exported/policy_with_decoder.onnx`: optional graph embedding the exact `reference_residual + soft-knee + VFF + clip(±20) + SDK target` action decoder.
-- `params/deploy.yaml`: drop-in `unitree_rl_lab` G1 29-DoF config with exact model-12 `kp`/`kd`, action scales, `joint_ids_map`, and `flashmimic_decoder` parameters.
+- `params/deploy.yaml`: drop-in `unitree_rl_lab` G1 29-DoF config with exact `kp`/`kd`, action scales, `joint_ids_map`, and `flashmimic_decoder` parameters.
 - `export_report.json`: immediate **Gate 1** PyTorch↔ONNX numerical parity receipt (asserts `max_abs < 1e-5` across 128 samples).
 
 ---
@@ -26,17 +26,17 @@ This produces:
 
 ```bash
 flashmimic-sim2sim \
-  --policy-dir bundles/w120_g1 \
+  --policy-dir bundles/g1_default \
   --motion-dir bundles/motions \
   --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
-  --output-dir bundles/w120_g1/sim2sim_report
+  --output-dir bundles/g1_default/sim2sim_report
 ```
 
 Verification gates checked automatically:
-1. **Nominal & 45 s Continuous Medley Clips**: full-clip completion at `dt=0.005 × 4` substeps (`50 Hz`), joint RMSE, IMU roll/pitch RMSE, peak torque margin (both model-12 and standard G1 88 Nm hip-pitch rating).
+1. **Nominal & 45 s Continuous Medley Clips**: full-clip completion at `dt=0.005 × 4` substeps (`50 Hz`), joint RMSE, IMU roll/pitch RMSE, peak torque margin (including standard G1 88 Nm hip-pitch and 5 Nm wrist-pitch/yaw ratings).
 2. **Yaw Alignment Invariance (`+73°`)**: validates onboard IMU `t=0` heading alignment (`q_align = yaw(q_imu_0) * conj(yaw(q_ref_0))`) with zero mocap.
 3. **3-Direction Push Recovery (`+X`, `-X`, `+Y`)**: instantaneous pelvis velocity impulse (`0.50 m/s` at `t=2.0 s`) recovery time and peak tilt error.
-4. **Single-Thread CPU ONNX Latency**: verifies P99 inference time is well below the 20 ms (50 Hz) real-time budget.
+4. **Single-Thread CPU ONNX Latency**: verifies P99 inference time on an idle dedicated host is well below the 20 ms (50 Hz) real-time budget.
 
 ---
 
@@ -46,11 +46,11 @@ Analyze 50 Hz CSV logs from either `flashmimic-sim2sim` or real Unitree G1 hardw
 
 ```bash
 python deploy/analyze_real_g1_log.py \
-  --csv bundles/w120_g1/sim2sim_report/telemetry/01_walk_turn_steady.csv \
-  --output bundles/w120_g1/sim2sim_report/analysis.json
+  --csv bundles/g1_default/sim2sim_report/telemetry/01_walk_turn_steady.csv \
+  --output bundles/g1_default/sim2sim_report/analysis.json
 ```
 
-Reports joint tracking RMSE, IMU tilt, peak torque utilization (`%` of model-12 and 88 Nm G1 hardware limits), joint-limit margins, and Hann-windowed FFT Power Spectral Density (`<5 Hz`, `5–10 Hz`, `>10 Hz`) for joint acceleration, action acceleration, and estimated motor torque.
+Reports joint tracking RMSE, IMU tilt, peak torque utilization (`%` of actuator and 88 Nm G1 hardware limits), joint-limit margins, and Hann-windowed FFT Power Spectral Density (`<5 Hz`, `5–10 Hz`, `>10 Hz`) for joint acceleration, action acceleration, and estimated motor torque.
 
 ---
 

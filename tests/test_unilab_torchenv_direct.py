@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import sys
 from pathlib import Path
 from unittest import mock
@@ -17,8 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from flashmimic_v2 import sim
-from flashmimic.robots import G1, T800
+from flashmimic_v2 import sim  # noqa: E402
+from flashmimic.robots import G1, T800  # noqa: E402
 
 
 def test_version_guard_accepts_410_and_420_and_rejects_older() -> None:
@@ -59,7 +58,7 @@ def test_prepare_mjcf_xml_handles_includes_and_noslip_compat(tmp_path: Path) -> 
     scene_xml = tmp_path / "scene.xml"
     scene_xml.write_text("<mujoco><include file='robot.xml'/><worldbody/></mujoco>", encoding="utf-8")
     from flashmimic.config import load_config
-    rc = load_config(ROOT / "configs/flashmimic_v2_f5.yaml")
+    rc = load_config(ROOT / "configs/g1_default.yaml")
     action_cfg = rc["env"]["actions"]["joint_pos"]
 
     out_xml, spec = sim.prepare_mjcf_xml(scene_xml, action_cfg, terrain_box_slots=2, spec=G1)
@@ -115,12 +114,14 @@ def test_unilab_direct_gpu_contract_and_native_parity() -> None:
     if sim._parse_version_tuple(mj.__version__) < sim.MIN_MUJOCO_VERSION:
         pytest.skip(f"requires MuJoCo >= 4.1.0, got {mj.__version__}")
 
+    from flashmimic.config import load_config
+
     wp.init()
     n = 16
-    rc = copy.deepcopy(json.loads((ROOT / "configs/flashmimic_v2_f5.yaml").read_text(encoding="utf-8")))
-    cfg = rc["config"]
+    cfg = copy.deepcopy(load_config(ROOT / "configs/g1_default.yaml"))
     cfg["algo"]["num_envs"] = n
     cfg["algo"]["seed"] = 42
+    rc = {"config": cfg}
 
     # Build a synthetic valid reference clip (standing pose)
     xml_path = materialize_scene(robot="g1_29dof", terrain_box_slots=0)

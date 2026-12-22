@@ -224,16 +224,23 @@ class FlashMimicV2DirectEnvCfg(EnvCfg):
     finite_validation_mode: str = "deferred"
     finite_validation_interval: int = 1000
     sampler: Any = None
+    pre_capture_check: Callable[[Any], None] | None = None
 
 
 def _resolve_run_config(cfg: FlashMimicV2DirectEnvCfg) -> dict[str, Any]:
     raw = cfg.run_config
     if raw is None:
-        repo_root = Path(__file__).resolve().parents[2]
-        rel = "recipes/t800/run_config.json" if from_cfg(cfg.robot) is T800 else "recipes/best/run_config.json"
-        raw = repo_root / rel
+        from flashmimic.config import load_config
+
+        name = "t800_default.yaml" if from_cfg(cfg.robot) is T800 else "g1_default.yaml"
+        return load_config(name)
     if isinstance(raw, (str, Path)):
-        doc = json.loads(Path(raw).read_text(encoding="utf-8"))
+        path = Path(raw)
+        if path.suffix.lower() in (".yaml", ".yml"):
+            from flashmimic.config import load_config
+
+            return load_config(path)
+        doc = json.loads(path.read_text(encoding="utf-8"))
     elif isinstance(raw, dict):
         doc = deepcopy(raw)
     else:
@@ -336,21 +343,36 @@ class FlashMimicV2DirectEnv(TorchEnv):
         )
 
         self._step_graphs: _DirectStepGraphs | None = None
+        if cfg.pre_capture_check is not None:
+            cfg.pre_capture_check(self.world)
+        if (
+            float(self._run_cfg.get("env", {}).get("control_delay_prob", 0.0)) > 0.0
+            or self._run_cfg.get("env", {}).get("control_delay_ramp") is not None
+        ) and getattr(self.world, "delay_prob_t", None) is None:
+            raise RuntimeError(
+                "Control-delay schedule is active, but world.delay_prob_t is None before CUDA graph capture."
+            )
         if self._use_cuda_graph:
-            if self.device.type != "cuda":
-                raise ValueError(f"use_cuda_graph=True requires CUDA device, got {self.device}")
-            capture_scope = _UnisimMjwarpDirectAdapter.capture_scope(backend)
-            cur = torch.cuda.current_stream(self.device)
-            if cur == torch.cuda.default_stream(self.device):
-                cap_stream = torch.cuda.Stream(device=self.device)
-                cap_stream.wait_stream(cur)
-                with torch.cuda.stream(cap_stream), wp.ScopedStream(wp.stream_from_torch(cap_stream)):
-                    self._step_graphs = _DirectStepGraphs(self, capture_scope)
-                cur.wait_stream(cap_stream)
-                torch.cuda.synchronize(self.device)
-            else:
+            self.capture_step_graphs()
+
+    def capture_step_graphs(self) -> _DirectStepGraphs:
+        """Capture static step CUDA graphs after verifying world buffers and sampler state."""
+        if self.device.type != "cuda":
+            raise ValueError(f"use_cuda_graph=True requires CUDA device, got {self.device}")
+        capture_scope = _UnisimMjwarpDirectAdapter.capture_scope(self._backend)
+        cur = torch.cuda.current_stream(self.device)
+        if cur == torch.cuda.default_stream(self.device):
+            cap_stream = torch.cuda.Stream(device=self.device)
+            cap_stream.wait_stream(cur)
+            with torch.cuda.stream(cap_stream), wp.ScopedStream(wp.stream_from_torch(cap_stream)):
                 self._step_graphs = _DirectStepGraphs(self, capture_scope)
-            self.reset()
+            cur.wait_stream(cap_stream)
+            torch.cuda.synchronize(self.device)
+        else:
+            self._step_graphs = _DirectStepGraphs(self, capture_scope)
+        self._use_cuda_graph = True
+        self.reset()
+        return self._step_graphs
 
     @property
     def obs_groups_spec(self) -> dict[str, int]:
@@ -548,18 +570,23 @@ def make_direct_env(
         mjwarp_overflow_check_interval=0,
         mjwarp_skip_intermediate_sensors=False,
     )
-    device = torch.device("cuda", torch.cuda.current_device())
-    ref, ends = _resolve_motion_tensors(cfg, spec, device)
-    return FlashMimicV2DirectEnv(
-        cfg,
-        backend,
-        int(num_envs),
-        run_cfg=run_cfg,
-        ref=ref,
-        ends=ends,
-        spec=spec,
-        device=device,
-    )
+    try:
+        device = torch.device("cuda", torch.cuda.current_device())
+        ref, ends = _resolve_motion_tensors(cfg, spec, device)
+        return FlashMimicV2DirectEnv(
+            cfg,
+            backend,
+            int(num_envs),
+            run_cfg=run_cfg,
+            ref=ref,
+            ends=ends,
+            spec=spec,
+            device=device,
+        )
+    except Exception:
+        if hasattr(backend, "close"):
+            backend.close()
+        raise
 
 
 def register_direct_tasks() -> None:

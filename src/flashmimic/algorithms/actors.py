@@ -335,9 +335,23 @@ class ResRMSSuperMimicActor(FlashSACActor):
         hyperspherical_norm: bool = False,
         hs_eps: float = 1e-6,
         hs_lerp_init: float = 0.2,
+        height_scan_dim: int = 0,
+        height_hidden_dim: int = 256,
+        height_gate_init: float = 0.0,
     ):
-        if not 0 < goal_dim < input_dim:
-            raise ValueError("ResRMS actor goal must be a strict trailing part of the input")
+        if isinstance(height_scan_dim, bool) or not isinstance(height_scan_dim, int) or height_scan_dim < 0:
+            raise ValueError(f"height_scan_dim must be a non-negative int, got {height_scan_dim!r}")
+        if isinstance(height_hidden_dim, bool) or not isinstance(height_hidden_dim, int) or height_hidden_dim <= 0:
+            raise ValueError(f"height_hidden_dim must be a positive int, got {height_hidden_dim!r}")
+        if (
+            isinstance(height_gate_init, bool)
+            or not isinstance(height_gate_init, (int, float))
+            or not math.isfinite(float(height_gate_init))
+        ):
+            raise ValueError(f"height_gate_init must be a finite float, got {height_gate_init!r}")
+        proprio_dim = int(input_dim) - int(height_scan_dim)
+        if not 0 < goal_dim < proprio_dim:
+            raise ValueError("ResRMS actor goal must be a strict trailing part of the proprio+goal input")
         if (
             isinstance(mean_init_scale, bool)
             or not isinstance(mean_init_scale, (int, float))
@@ -404,7 +418,11 @@ class ResRMSSuperMimicActor(FlashSACActor):
         )
         del self.embedder
         self.goal_dim = int(goal_dim)
-        self.obs_dim = int(input_dim) - self.goal_dim
+        self.height_scan_dim = int(height_scan_dim)
+        self.height_hidden_dim = int(height_hidden_dim)
+        self.height_gate_init = float(height_gate_init)
+        self.proprio_dim = proprio_dim
+        self.obs_dim = proprio_dim - self.goal_dim
         self.goal_bottleneck = False
         self.hidden_dim = int(hidden_dim)
         self.num_blocks = int(num_blocks)
@@ -416,10 +434,29 @@ class ResRMSSuperMimicActor(FlashSACActor):
         self.hyperspherical_norm = bool(hyperspherical_norm)
         self.hs_eps = float(hs_eps)
         self.hs_lerp_init = float(hs_lerp_init)
+        in_width = self.proprio_dim if self.height_scan_dim > 0 else int(input_dim)
         if self.hyperspherical_norm:
-            self.in_proj: nn.Module = UnitLinear(int(input_dim), self.hidden_dim)
+            self.in_proj: nn.Module = UnitLinear(in_width, self.hidden_dim)
         else:
-            self.in_proj = nn.Linear(int(input_dim), self.hidden_dim)
+            self.in_proj = nn.Linear(in_width, self.hidden_dim)
+        if self.height_scan_dim > 0:
+            # Opt-in zero-initialized height residual gate: preserves exact flat-ground
+            # representation at init while opening smoothly during terrain co-training.
+            if self.hyperspherical_norm:
+                self.height_in: nn.Module | None = UnitLinear(self.height_scan_dim, self.height_hidden_dim)
+                self.height_proj: nn.Module | None = UnitLinear(self.height_hidden_dim, self.hidden_dim)
+            else:
+                self.height_in = nn.Linear(self.height_scan_dim, self.height_hidden_dim)
+                self.height_proj = nn.Linear(self.height_hidden_dim, self.hidden_dim)
+            self.height_norm: nn.Module | None = UnitRMSNorm(self.height_hidden_dim)
+            self.height_gate: nn.Parameter | None = nn.Parameter(
+                torch.full((self.hidden_dim,), self.height_gate_init)
+            )
+        else:
+            self.height_in = None
+            self.height_norm = None
+            self.height_proj = None
+            self.height_gate = None
         self.in_norm = UnitRMSNorm(self.hidden_dim)
         self.encoder = nn.ModuleList(
             [
@@ -455,7 +492,20 @@ class ResRMSSuperMimicActor(FlashSACActor):
 
     def _encode(self, observations: torch.Tensor, training: bool) -> torch.Tensor:
         del training  # Zero BatchNorm: train == eval identically
-        h = F.silu(self.in_norm(self.in_proj(observations)))
+        if self.height_scan_dim > 0:
+            assert (
+                self.height_in is not None
+                and self.height_norm is not None
+                and self.height_proj is not None
+                and self.height_gate is not None
+            )
+            h_main = self.in_proj(observations[:, : self.proprio_dim])
+            h_terr = self.height_proj(
+                F.silu(self.height_norm(self.height_in(observations[:, self.proprio_dim :])))
+            )
+            h = F.silu(self.in_norm(h_main + self.height_gate * h_terr))
+        else:
+            h = F.silu(self.in_norm(self.in_proj(observations)))
         if self.hyperspherical_norm:
             h = _l2_normalize(h, self.hs_eps)
         for block in self.encoder:
@@ -587,6 +637,9 @@ def build_resrms_actor(
     hyperspherical_norm=False,
     hs_eps=1e-6,
     hs_lerp_init=0.2,
+    height_scan_dim=0,
+    height_hidden_dim=256,
+    height_gate_init=0.0,
 ):
     return ResRMSSuperMimicActor(
         input_dim=obs_dim,
@@ -606,6 +659,9 @@ def build_resrms_actor(
         hyperspherical_norm=bool(hyperspherical_norm),
         hs_eps=float(hs_eps),
         hs_lerp_init=float(hs_lerp_init),
+        height_scan_dim=int(height_scan_dim),
+        height_hidden_dim=int(height_hidden_dim),
+        height_gate_init=float(height_gate_init),
     )
 
 

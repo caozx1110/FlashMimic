@@ -51,13 +51,13 @@ from flashmimic_v2.motion import PrototypeCriticalSampling, WIDTH  # noqa: E402
 
 A1_OFFSETS = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
 
-F5_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f5.yaml"
-F6_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f6_robust.yaml"
+DEFAULT_CONFIG = REPO_ROOT / "configs/g1_default.yaml"
+ROBUST_CONFIG = REPO_ROOT / "configs/g1_robust.yaml"
 
 
 def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
     v2_dir = REPO_ROOT / "src/flashmimic_v2"
-    expected_files = {
+    core_files = {
         "__init__.py",
         "algo.py",
         "eval_deploy.py",
@@ -69,13 +69,19 @@ def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
         "terrain.py",
         "unilab_direct.py",
     }
+    ext_files = {"runner.py", "schedule.py"}
+    expected_files = core_files | ext_files
     actual_files = {p.name for p in v2_dir.glob("*.py")}
     assert actual_files == expected_files
 
-    total_lines = sum(
-        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in expected_files
+    core_lines = sum(
+        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in core_files
     )
-    assert total_lines < 5000, f"src/flashmimic_v2 exceeded line budget: {total_lines}"
+    ext_lines = sum(
+        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in ext_files
+    )
+    assert core_lines < 5000, f"src/flashmimic_v2 core exceeded line budget: {core_lines}"
+    assert ext_lines < 4000, f"src/flashmimic_v2 runner/schedule exceeded line budget: {ext_lines}"
     for name in expected_files:
         txt = (v2_dir / name).read_text(encoding="utf-8")
         assert "HopperFP8" not in txt
@@ -203,9 +209,9 @@ def test_v3_hard_tail_sampling_schedule(tmp_path: Path) -> None:
     assert float(sampler.p_core) == pytest.approx(0.0) and float(sampler.p_crit) == pytest.approx(0.18)
 
 
-def test_f5_and_f6_configs_parse_through_real_validators() -> None:
-    f5 = yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))
-    f6 = yaml.safe_load(F6_CONFIG.read_text(encoding="utf-8"))
+def test_default_and_robust_configs_parse_through_real_validators() -> None:
+    f5 = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    f6 = yaml.safe_load(ROBUST_CONFIG.read_text(encoding="utf-8"))
 
     for label, rec in (("F5", f5), ("F6", f6)):
         algo_node = rec["algo"]
@@ -273,7 +279,7 @@ def test_flashmimic_v2_sim_offsets_if_mjwarp_available() -> None:
 
 
 def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> None:
-    cfg = load_config(F5_CONFIG)
+    cfg = load_config(DEFAULT_CONFIG)
     assert "flashmimic_v2" in cfg
     assert cfg["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
     assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == A1_OFFSETS
@@ -285,15 +291,15 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
 
     missing_idx = tmp_path / "missing.json"
     with pytest.raises(FileNotFoundError):
-        load_config(F5_CONFIG, core_index=missing_idx)
+        load_config(DEFAULT_CONFIG, core_index=missing_idx)
 
     bad_idx = tmp_path / "bad.json"
     bad_idx.write_text('{"eligible": [0], "core": [0]}', encoding="utf-8")
     with pytest.raises(ValueError, match="SHA256 mismatch"):
-        load_config(F5_CONFIG, core_index=bad_idx)
+        load_config(DEFAULT_CONFIG, core_index=bad_idx)
 
     # Missing source_core_sha256 MUST be rejected when source_core_index is set.
-    no_sha_cfg = load_config(F5_CONFIG)
+    no_sha_cfg = load_config(DEFAULT_CONFIG)
     no_sha_cfg["flashmimic_v2"]["source_core_index"] = str(bad_idx)
     no_sha_cfg["flashmimic_v2"]["source_core_sha256"] = None
     with pytest.raises(ValueError, match="source_core_sha256 is required"):
@@ -304,8 +310,8 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     good_idx = tmp_path / "good.json"
     good_idx.write_bytes(good_raw)
     good_sha = hashlib.sha256(good_raw).hexdigest()
-    good_yaml = tmp_path / "f5_local.yaml"
-    f5_doc = yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))
+    good_yaml = tmp_path / "default_local.yaml"
+    f5_doc = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
     f5_doc["flashmimic_v2"]["source_core_index"] = str(good_idx)
     f5_doc["flashmimic_v2"]["source_core_sha256"] = good_sha
     good_yaml.write_text(yaml.safe_dump(f5_doc), encoding="utf-8")
@@ -316,26 +322,57 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     assert mp["source_schedule_mode"] == "v3"
     assert mp["future_frame_offsets"] == A1_OFFSETS
 
-    # flashmimic-train returns rc=2 for missing, nonexistent, SHA-mismatched, or valid v2 configs.
+    # flashmimic-train fails closed (rc=2) for missing, nonexistent, or SHA-mismatched core index,
+    # and succeeds (rc=0) on --validate-only with valid core index or --allow-uniform-fallback.
     for extra in ([], ["--core-index", str(missing_idx)], ["--core-index", str(bad_idx)]):
         assert (
             train_cli.main(
                 [
                     "--config",
-                    str(F5_CONFIG),
+                    str(DEFAULT_CONFIG),
                     "--motion-manifest",
                     str(bad_idx),
                     "--output-dir",
                     str(tmp_path / "out"),
+                    "--validate-only",
                     *extra,
                 ]
             )
             == 2
         )
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(good_yaml),
+                "--output-dir",
+                str(tmp_path / "out_valid"),
+                "--validate-only",
+            ]
+        )
+        == 0
+    )
+    assert (tmp_path / "out_valid" / "resolved_manifest.json").is_file()
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(DEFAULT_CONFIG),
+                "--output-dir",
+                str(tmp_path / "out_fallback"),
+                "--allow-uniform-fallback",
+                "--validate-only",
+            ]
+        )
+        == 0
+    )
+    fb_manifest = json.loads((tmp_path / "out_fallback" / "resolved_manifest.json").read_text(encoding="utf-8"))
+    assert fb_manifest["sampler_fallback"] is True
+    assert fb_manifest["effective_sampler"] == "Sampling"
     assert "TrainingWorld" not in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingEngine" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingWorld" not in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
-    assert "TrainingEngine" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+    assert "run_v2_training" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
     assert "FlashMimicV2DirectEnv" in (REPO_ROOT / "src/flashmimic_v2/unilab_direct.py").read_text(encoding="utf-8")
 
     # Regression 1: wrapped run_config.json preserves sibling flashmimic_v2 & cli/train.py rejects it (rc=2).
@@ -425,7 +462,7 @@ def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> No
     assert goal_a1[0, 9 * 73] == pytest.approx(0.50, abs=1e-5)
     assert goal_default[0, 9 * 73] == pytest.approx(0.10, abs=1e-5)
 
-    assert extract_future_frame_offsets(yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))) == A1_OFFSETS
+    assert extract_future_frame_offsets(yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))) == A1_OFFSETS
     spec = emp.ClipSpec(
         name="a1_unit",
         category="unit",
