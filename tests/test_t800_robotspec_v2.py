@@ -17,7 +17,7 @@ if str(ROOT / "src") not in sys.path:
 
 from flashmimic.config import load_config  # noqa: E402
 from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, T800, from_cfg, robot_spec  # noqa: E402
-from flashmimic_v2 import mdp, motion  # noqa: E402
+from flashmimic_v2 import motion  # noqa: E402
 
 
 def test_robotspec_dimensions_and_config_resolution() -> None:
@@ -93,4 +93,7 @@ def test_mdp_mirror_involution_for_g1_and_t800() -> None:
         # Applying mirror twice must be identity for both joints and signs.
         assert [perm[perm[i]] for i in range(spec.dof)] == list(range(spec.dof))
         assert [sign[i] * sign[perm[i]] for i in range(spec.dof)] == [1] * spec.dof
+    pytest.importorskip("warp")
+    from flashmimic_v2 import mdp
+
     assert mdp is not None

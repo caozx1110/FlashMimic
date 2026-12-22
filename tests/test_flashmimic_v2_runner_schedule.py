@@ -1,4 +1,4 @@
-"""0-GPU CPU regression tests for flashmimic_v2.schedule & flashmimic_v2.runner (Issue #611 / PR #612)."""
+"""0-GPU CPU regression tests for flashmimic_v2.schedule & flashmimic_v2.runner."""
 
 from __future__ import annotations
 

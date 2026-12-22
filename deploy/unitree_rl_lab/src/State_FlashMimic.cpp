@@ -317,7 +317,7 @@ std::array<float, flashmimic::kNumJoints> State_FlashMimic::run_onnx_inference(
 
 void State_FlashMimic::enter()
 {
-    // Program exact SONIC model-12 PD gains in SDK order (0..28).
+    // Program exact canonical G1 training PD gains in SDK order (0..28).
     for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
         lowcmd->msg_.motor_cmd()[j].kp() = decoder_params_.kp_sdk[j];
         lowcmd->msg_.motor_cmd()[j].kd() = decoder_params_.kd_sdk[j];

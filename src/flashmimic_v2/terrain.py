@@ -740,7 +740,7 @@ class V2TerrainAdapter:
         done: torch.Tensor | None = None,
         write_to_actor_obs: bool = True,
     ) -> None:
-        # Compute noise-free 11x11 elevation scan via PR #587 fused Triton Ray-OBB kernel.
+        # Compute noise-free 11x11 elevation scan via fused Triton Ray-OBB kernel.
         self._anchor_pos.copy_(q[:, :3])
         self._anchor_quat.copy_(q[:, 3:7])
         compute_height_scan_torch(

@@ -439,6 +439,31 @@ def _runnable_missing_fields(
             and at_m and ct_m
             and isinstance(bs, Mapping) and isinstance(bs.get("body_names"), list) and bs["body_names"]
         ):
+            uses_body_support = any(n == "robot_body_support" for n, _ in ct_m)
+            if uses_body_support and "ReplayMirrorTransform" in str(rbt.get("builder", "")):
+                sup_names_raw = rkw.get("support_body_names")
+                if not isinstance(sup_names_raw, list) or len(sup_names_raw) == 0:
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_body_names "
+                        "(explicit non-empty list required; ReplayMirrorTransform defaults to body_names)"
+                    )
+                elif sup_names_raw != bs["body_names"]:
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_body_names "
+                        "(must match env.observations.critic.terms.body_support.params.body_names)"
+                    )
+                sup_log_raw = rkw.get("support_include_log_force")
+                if not isinstance(sup_log_raw, bool):
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_include_log_force "
+                        "(explicit strict bool required; ReplayMirrorTransform defaults to false)"
+                    )
+                elif isinstance(bs.get("include_log_force"), bool) and sup_log_raw != bs["include_log_force"]:
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_include_log_force "
+                        f"({sup_log_raw!r} != env body_support.include_log_force {bs['include_log_force']!r})"
+                    )
+
             # Derive expected Actor/Critic widths independently from RobotSpec + env body_support
             # (never from the mirror kwargs under inspection).
             robot_name = eng.get("robot") or env.get("robot") or "g1_29dof"
@@ -459,12 +484,14 @@ def _runnable_missing_fields(
             exp_a = base_a + (121 if (terr_on and not actor_blind) else 0)
             exp_c = base_c + ((121 + 13 * slots) if terr_on else 0)
 
+            # Match ReplayMirrorTransform.__init__ runtime defaults (support_body_names -> body_names,
+            # support_include_log_force -> False) so omitted fields are never masked.
             dof_n = len(rkw["joint_names"])
             nb_n = len(rkw["body_names"])
             ff_n = int(rkw.get("future_frames", 10)) if _is_pos_int(rkw.get("future_frames", 10)) else 10
-            sup_names = rkw.get("support_body_names", bs["body_names"])
-            ns_n = len(sup_names) if isinstance(sup_names, list) else env_ns
-            inc_log = bool(rkw.get("support_include_log_force", True))
+            sup_names = rkw.get("support_body_names")
+            ns_n = len(sup_names) if isinstance(sup_names, list) and sup_names else nb_n
+            inc_log = bool(rkw["support_include_log_force"]) if isinstance(rkw.get("support_include_log_force"), bool) else False
             got_a = _mirror_terms_width(at_m, dof=dof_n, num_bodies=nb_n, future_frames=ff_n, num_support=ns_n, include_log_force=inc_log, height_scan_grid=hgrid)
             got_c = _mirror_terms_width(ct_m, dof=dof_n, num_bodies=nb_n, future_frames=ff_n, num_support=ns_n, include_log_force=inc_log, height_scan_grid=hgrid)
             if got_a is not None and got_a != exp_a:
@@ -550,6 +577,15 @@ def check_config(
         for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
             if dk in ov_v2 and ov_v2[dk] is not None and dk not in explicit_env_delay:
                 doc.setdefault("env", {})[dk] = deepcopy(ov_v2[dk])
+        mirror_cfg = doc.get("algo", {}).get("algo_params", {}).get("replay_batch_transform")
+        if isinstance(mirror_cfg, dict):
+            mkw = mirror_cfg.setdefault("kwargs", {})
+            bs_merged = doc.get("env", {}).get("observations", {}).get("critic", {}).get("terms", {}).get("body_support")
+            if isinstance(bs_merged, Mapping) and isinstance(bs_merged.get("params"), Mapping):
+                bp = bs_merged["params"]
+                if "body_names" in bp:
+                    mkw.setdefault("support_body_names", list(bp["body_names"]))
+                mkw.setdefault("support_include_log_force", bool(bp.get("include_log_force", True)))
     elif isinstance(raw.get("config"), Mapping):
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, _ALLOWED_TOP_KEYS, errors)

@@ -237,7 +237,7 @@ algo:
           - right_wrist_yaw_link
 
 training:
-  task_name: FlashMimicG1Tracking
+  task_name: FlashMimicV2DirectG1Tracking
   dp_collector_cpu_ids: null
   logger: tensorboard
   log_interval: 20
@@ -584,7 +584,6 @@ env:
           params: {command_name: motion}
   actions:
     joint_pos:
-      _target_: flashmimic.tasks.tensor_actions.FlashMimicJointPositionActionCfg
       entity_name: robot
       actuator_names:
         - left_hip_pitch_joint
@@ -656,11 +655,9 @@ env:
       reference_velocity_feedforward: 0.0637
   commands:
     motion:
-      _target_: flashmimic.tasks.tensor_command.FlashMimicMotionCommandCfg
       entity_name: robot
       resampling_time_range: [1000000000.0, 1000000000.0]
       params:
-        _target_: flashmimic.tasks.tensor_command.FlashMimicMotionParamsCfg
         motion_file: null
         anchor_body_name: pelvis
         body_names:
@@ -721,26 +718,7 @@ env:
         official_failure_sampling: true
         official_physics_randomization: false
         coverage_balanced_sampling: 0.5
-  events:
-    official_push:
-      _target_: unilab.managers.EventTermCfg
-      func: flashmimic.tasks.domain_randomization.OfficialVelocityPush
-      mode: step
-      params:
-        sync_free: false
-        fixed_shape_cuda_graph: true
-    official_partial_physics:
-      _target_: unilab.managers.EventTermCfg
-      func: flashmimic.tasks.domain_randomization.OfficialPartialPhysics
-      mode: startup
-      params: {}
-    parity_friction:
-      _target_: unilab.managers.EventTermCfg
-      func: flashmimic.tasks.domain_randomization.ParitySlidingFriction
-      mode: startup
-      params:
-        sliding_range: [0.3, 1.6]
-        num_buckets: 64
+  events: {}
 
 reward:
   motion_global_root_pos:

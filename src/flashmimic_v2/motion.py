@@ -1,14 +1,14 @@
 """One row per control frame. Exclusive clip ends. MuJoCo wxyz everywhere."""
 
+from collections.abc import Sequence
 import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 
-from flashmimic.robots import G1, RobotSpec, from_cfg
+from flashmimic.robots import G1, RobotSpec
 
 BODIES = list(G1.bodies)
 ORDER = list(G1.policy_to_joint)
@@ -62,18 +62,99 @@ def load_clip_blacklist(path, *, expected_sha256: str | None = None) -> set[int]
     return {int(x) for x in items}
 
 
+_STORE_KEYS = (
+    "body_pos_w",
+    "body_quat_w",
+    "body_lin_vel_w",
+    "body_ang_vel_w",
+    "joint_pos",
+    "joint_vel",
+)
+
+
+def _validate_store_manifest_binding(
+    store: Path, manifest: Path, spec: RobotSpec
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Verify mmap store metadata & arrays match manifest.json SHA-256, frame_count, and RobotSpec shapes."""
+    meta_path = store / "metadata.json"
+    if not meta_path.is_file():
+        raise FileNotFoundError(f"Motion store metadata.json not found: {meta_path}")
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Motion manifest.json not found: {manifest}")
+
+    manifest_raw = manifest.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
+    manifest_doc = json.loads(manifest_raw.decode("utf-8"))
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    if (
+        tuple(meta.get("effective_body_order", ())) != spec.bodies
+        or tuple(meta.get("effective_joint_order", ())) != spec.joints
+    ):
+        raise ValueError(f"store order mismatch for {spec.name}")
+
+    src_manifest = meta.get("source_manifest")
+    meta_sha = src_manifest.get("sha256") if isinstance(src_manifest, dict) else None
+    if not isinstance(meta_sha, str) or len(meta_sha.strip()) != 64:
+        raise ValueError(
+            f"Motion store metadata missing valid source_manifest.sha256: {meta_path}"
+        )
+    if meta_sha.strip().lower() != manifest_sha:
+        raise ValueError(
+            f"Motion store source_manifest.sha256 mismatch for {store}: "
+            f"store expects {meta_sha.strip().lower()}, manifest {manifest} has {manifest_sha}"
+        )
+
+    clips = manifest_doc.get("clips") if isinstance(manifest_doc, dict) else None
+    if not isinstance(clips, list) or not clips:
+        raise ValueError(f"Motion manifest has no clips: {manifest}")
+    ends = np.cumsum([int(c["num_frames"]) for c in clips], dtype=np.int64)
+    total = int(ends[-1])
+    if total <= 0:
+        raise ValueError(f"Motion manifest has non-positive total frames ({total}): {manifest}")
+
+    meta_frames = meta.get("frame_count")
+    if isinstance(meta_frames, bool) or not isinstance(meta_frames, int) or int(meta_frames) != total:
+        raise ValueError(
+            f"Motion store frame_count ({meta_frames!r}) != manifest total frames ({total})"
+        )
+
+    nb, dof = len(spec.bodies), spec.dof
+    expected_shapes = {
+        "body_pos_w": (total, nb, 3),
+        "body_quat_w": (total, nb, 4),
+        "body_lin_vel_w": (total, nb, 3),
+        "body_ang_vel_w": (total, nb, 3),
+        "joint_pos": (total, dof),
+        "joint_vel": (total, dof),
+    }
+    meta_fields = meta.get("fields") if isinstance(meta.get("fields"), dict) else {}
+    arrays: dict[str, np.ndarray] = {}
+    for k in _STORE_KEYS:
+        arr_path = store / "arrays" / f"{k}.npy"
+        if not arr_path.is_file():
+            raise FileNotFoundError(f"Motion store array missing: {arr_path}")
+        arr = np.load(arr_path, mmap_mode="r")
+        if tuple(arr.shape) != expected_shapes[k]:
+            raise ValueError(
+                f"Motion store array {k!r} shape {tuple(arr.shape)} != expected {expected_shapes[k]}"
+            )
+        if k in meta_fields and isinstance(meta_fields[k], dict) and "shape" in meta_fields[k]:
+            if list(arr.shape) != list(meta_fields[k]["shape"]):
+                raise ValueError(
+                    f"Motion store array {k!r} shape {list(arr.shape)} != metadata fields shape {meta_fields[k]['shape']}"
+                )
+        arrays[k] = arr
+    return ends, arrays
+
+
 def load_store_tensor(store_dir, manifest_path, *, spec: RobotSpec = G1, device="cpu", chunk_frames: int = 262144):
     """Stream a RobotSpec mmap store directly into a contiguous float32 tensor without writing an extra .npy copy."""
     import torch
 
     store, manifest = Path(store_dir), Path(manifest_path)
-    meta = json.loads((store / "metadata.json").read_text())
-    if tuple(meta["effective_body_order"]) != spec.bodies or tuple(meta["effective_joint_order"]) != spec.joints:
-        raise ValueError(f"store order mismatch for {spec.name}")
-    ends = np.cumsum([int(c["num_frames"]) for c in json.loads(manifest.read_text())["clips"]], dtype=np.int64)
+    ends, arrays = _validate_store_manifest_binding(store, manifest, spec)
     total = int(ends[-1])
-    keys = ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w", "joint_pos", "joint_vel")
-    arrays = {k: np.load(store / "arrays" / f"{k}.npy", mmap_mode="r") for k in keys}
     out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
     for a in range(0, total, int(chunk_frames)):
         b = min(a + int(chunk_frames), total)
@@ -85,16 +166,11 @@ def load_store_tensor(store_dir, manifest_path, *, spec: RobotSpec = G1, device=
 def pack_store(path, store_dir, manifest_path, *, spec: RobotSpec = G1, create=False):
     """Pack or load a flat float32 motion array from a RobotSpec mmap store + manifest."""
     store, manifest, path = Path(store_dir), Path(manifest_path), Path(path)
-    meta = json.loads((store / "metadata.json").read_text())
-    if tuple(meta["effective_body_order"]) != spec.bodies or tuple(meta["effective_joint_order"]) != spec.joints:
-        raise ValueError(f"store order mismatch for {spec.name}")
-    ends = np.cumsum([int(c["num_frames"]) for c in json.loads(manifest.read_text())["clips"]], dtype=np.int64)
+    ends, arrays = _validate_store_manifest_binding(store, manifest, spec)
     if create:
         tmp = path.with_suffix(".partial.npy")
         if path.exists() or tmp.exists():
             raise FileExistsError(path)
-        keys = ("body_pos_w", "body_quat_w", "body_lin_vel_w", "body_ang_vel_w", "joint_pos", "joint_vel")
-        arrays = {k: np.load(store / "arrays" / f"{k}.npy", mmap_mode="r") for k in keys}
         out = np.lib.format.open_memmap(tmp, "w+", np.float32, (int(ends[-1]), spec.ref_width))
         for a in range(0, int(ends[-1]), 65536):
             b = min(a + 65536, int(ends[-1]))

@@ -1,4 +1,4 @@
-"""S2/S3c Triton replay write and CUDA-graphed exploration (Stage 3C lean fusion)."""
+"""Fused Triton replay write and CUDA-graphed exploration."""
 
 from __future__ import annotations
 

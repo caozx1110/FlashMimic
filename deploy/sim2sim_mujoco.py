@@ -9,7 +9,7 @@ HARD ZERO-TRUST INVARIANT:
 
 Executes:
   - Gate 3a: Full closed-loop native CPU MuJoCo rollout across all curated
-    50 Hz FBM1 motion packs (dt=0.005 x 4 substeps = 50 Hz, exact SONIC model-12
+    50 Hz FBM1 motion packs (dt=0.005 x 4 substeps = 50 Hz, canonical G1 training
     kp/kd/forcerange, onboard pelvis IMU t=0 yaw alignment, zero mocap).
   - Gate 3b: Arbitrary initial heading yaw invariance check (+73 deg world yaw).
   - Gate 3c: 3-direction instantaneous impulse push recovery (+X, -X, +Y).

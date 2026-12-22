@@ -49,6 +49,12 @@ packages = ["src/flashmimic", "src/flashmimic_v2"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "configs" = "flashmimic/_bundled_configs"
+"deploy/export_onnx.py" = "flashmimic/_bundled_deploy/export_onnx.py"
+"deploy/sim2sim_mujoco.py" = "flashmimic/_bundled_deploy/sim2sim_mujoco.py"
+"deploy/flashmimic_contract.py" = "flashmimic/_bundled_deploy/flashmimic_contract.py"
+"deploy/analyze_real_g1_log.py" = "flashmimic/_bundled_deploy/analyze_real_g1_log.py"
+"deploy/export_motion_pack.py" = "flashmimic/_bundled_deploy/export_motion_pack.py"
+"weights/manifest.json" = "flashmimic/_bundled_weights/manifest.json"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -78,3 +84,6 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "PLE"]

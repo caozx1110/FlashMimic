@@ -364,10 +364,19 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
 def load_yaml_or_json(path: Path | str) -> dict[str, Any]:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
-    if p.suffix.lower() == ".json":
-        data = json.loads(text)
-    else:
-        data = yaml.safe_load(text)
+    try:
+        if p.suffix.lower() == ".json":
+            data = json.loads(text)
+        else:
+            data = yaml.safe_load(text)
+    except (yaml.YAMLError, json.JSONDecodeError) as exc:
+        loc = ""
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            loc = f" (line {mark.line + 1}, column {mark.column + 1})"
+        elif hasattr(exc, "lineno") and hasattr(exc, "colno"):
+            loc = f" (line {exc.lineno}, column {exc.colno})"
+        raise ValueError(f"Failed to parse config file {p}{loc}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in config file {p}, got {type(data).__name__}")
     return data
@@ -489,6 +498,7 @@ def load_config(
     motion_manifest: Path | str | None = None,
     mmap_sidecar: Path | str | None = None,
     core_index: Path | str | None = None,
+    source_core_sha256: str | None = None,
     seed: int | None = None,
     max_iterations: int | None = None,
     num_envs: int | None = None,
@@ -531,7 +541,11 @@ def load_config(
             Path(manifest_val).expanduser().resolve()
         )
 
-    mmap_val = mmap_sidecar or os.environ.get("FLASHMIMIC_GLOBAL_MMAP_SIDECAR")
+    mmap_val = (
+        mmap_sidecar
+        or os.environ.get("FLASHMIMIC_MOTION_STORE_DIR")
+        or os.environ.get("FLASHMIMIC_GLOBAL_MMAP_SIDECAR")
+    )
     if mmap_val is not None:
         cfg["env"]["commands"]["motion"]["params"]["global_mmap_sidecar"] = str(
             Path(mmap_val).expanduser().resolve()
@@ -560,6 +574,8 @@ def load_config(
         cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
 
     if "flashmimic_v2" in cfg:
+        if source_core_sha256 is not None:
+            cfg["flashmimic_v2"]["source_core_sha256"] = str(source_core_sha256).strip().lower()
         core_val = core_index or os.environ.get("FLASHMIMIC_CORE_INDEX")
         if core_val is not None:
             cfg["flashmimic_v2"]["source_core_index"] = str(Path(core_val).expanduser().resolve())

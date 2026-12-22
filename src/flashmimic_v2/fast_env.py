@@ -90,7 +90,9 @@ def contact_peak_and_zero(net: wp.array3d(dtype=float), peak: F):
     fx = net[i, b, 0]
     fy = net[i, b, 1]
     fz = net[i, b, 2]
-    net[i, b, 0] = 0.0; net[i, b, 1] = 0.0; net[i, b, 2] = 0.0
+    net[i, b, 0] = 0.0
+    net[i, b, 1] = 0.0
+    net[i, b, 2] = 0.0
     nrm = wp.sqrt(fx * fx + fy * fy + fz * fz)
     if nrm > peak[i, b]:
         peak[i, b] = nrm
@@ -168,7 +170,9 @@ def build_obs_2d(
             k1 += dof
             k2 += dof
             k3 += dof
-        obs[i, k1] = jp; obs[i, k2] = jv; obs[i, k3] = ac
+        obs[i, k1] = jp
+        obs[i, k2] = jv
+        obs[i, k3] = ac
         obs[i, ref_q_off + lane] = ref[f, 182 + b]
 
     rf_pos = vec(ref, f, 0)
@@ -202,7 +206,7 @@ def fused_rewards_kernel(
     dof: int, num_support: int, upright_z: float, head_off: wp.vec3,
     fine_mode: int, reg_scale: float, use_terrain_gz: int,
 ):
-    """fine_mode: 0=off, 1=v2_dual (3D P4), 2=v2_dual_ee (3C distal-EE + balanced root/ori)."""
+    """fine_mode: 0=off, 1=v2_dual, 2=v2_dual_ee (distal-EE + balanced root/ori)."""
     i = wp.tid()
     f = old_frame[i]
     head_idx, knee_l, knee_r = body_roles[0], body_roles[1], body_roles[2]
@@ -218,11 +222,13 @@ def fused_rewards_kernel(
     fresh = stats[i, 3] == 1.0
     ex = wp.where(fresh, 0.0, drift[0] - delta[i, 0, 0])
     ey = wp.where(fresh, 0.0, drift[1] - delta[i, 0, 1])
-    error_out[i, 0] = ex; error_out[i, 1] = ey
+    error_out[i, 0] = ex
+    error_out[i, 1] = ey
     for k in range(24):
         delta[i, k, 0] = wp.where(fresh, drift[0], delta[i, k + 1, 0])
         delta[i, k, 1] = wp.where(fresh, drift[1], delta[i, k + 1, 1])
-    delta[i, 24, 0] = drift[0]; delta[i, 24, 1] = drift[1]
+    delta[i, 24, 0] = drift[0]
+    delta[i, 24, 1] = drift[1]
 
     omg0 = wp.vec3(cv[i, b0, 0], cv[i, b0, 1], cv[i, b0, 2])
     vel0 = wp.vec3(cv[i, b0, 3], cv[i, b0, 4], cv[i, b0, 5]) + wp.cross(omg0, p0 - com1)
@@ -246,10 +252,17 @@ def fused_rewards_kernel(
         else:
             r_root += 1.0 * root_pos_f + 0.7 * root_z_f + 1.3 * root_ori_f
 
-    lin_err = float(0.0); ang_err = float(0.0); track_sum = float(0.0)
-    limb_cos = float(0.0); foot_loss = float(0.0)
-    wrel_sum = float(0.0); loc_sum = float(0.0); oriw_sum = float(0.0); ee_mid_sum = float(0.0)
-    a_prev = wp.vec3(0.0, 0.0, 0.0); b_prev = wp.vec3(0.0, 0.0, 0.0)
+    lin_err = float(0.0)
+    ang_err = float(0.0)
+    track_sum = float(0.0)
+    limb_cos = float(0.0)
+    foot_loss = float(0.0)
+    wrel_sum = float(0.0)
+    loc_sum = float(0.0)
+    oriw_sum = float(0.0)
+    ee_mid_sum = float(0.0)
+    a_prev = wp.vec3(0.0, 0.0, 0.0)
+    b_prev = wp.vec3(0.0, 0.0, 0.0)
     for j in range(14):
         bj = ids[j]
         pj = wp.vec3(pos[i, bj, 0], pos[i, bj, 1], pos[i, bj, 2])
@@ -331,9 +344,13 @@ def fused_rewards_kernel(
         accel += (acc0 * acc0 + acc1 * acc1) * wp.exp(-wp.dot(ftv, ftv) / 0.64)
     r_foot = -2.5 * weight * foot_loss - 2.5e-6 * accel
 
-    lim = float(0.0); jpos_sum = float(0.0); jvel_sum = float(0.0)
+    lim = float(0.0)
+    jpos_sum = float(0.0)
+    jvel_sum = float(0.0)
     for j in range(dof):
-        lo = limits[j, 0]; hi = limits[j, 1]; rj = ref[f, 182 + j]
+        lo = limits[j, 0]
+        hi = limits[j, 1]
+        rj = ref[f, 182 + j]
         margin = 0.05 * (hi - lo)
         low = wp.min(lo + margin, wp.max(lo + 0.02, rj - 0.03))
         high = wp.max(hi - margin, wp.min(hi - 0.02, rj + 0.03))
@@ -359,8 +376,10 @@ def fused_rewards_kernel(
             + (1.2 / 4.0) * ee_mid_sum + (1.3 * inv_dof) * jpos_sum + (0.3 * inv_dof) * jvel_sum
         )
     r_reg = reg_scale * (score[i, 2] + acc_weight[0] * score[i, 3]) - 10.0 * lim
-    channels[i, 0] = 0.02 * r_root; channels[i, 1] = 0.02 * r_body
-    channels[i, 2] = 0.02 * r_foot; channels[i, 3] = 0.02 * r_reg
+    channels[i, 0] = 0.02 * r_root
+    channels[i, 1] = 0.02 * r_body
+    channels[i, 2] = 0.02 * r_foot
+    channels[i, 3] = 0.02 * r_reg
 
 
 @wp.kernel

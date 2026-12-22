@@ -504,6 +504,7 @@ reward_overrides:
       action_clip_value: 20.0
 
 training:
+  task_name: FlashMimicV2DirectT800Tracking
   async_checkpoint: true
   log_interval: 20
   replay_storage_dtype: float16

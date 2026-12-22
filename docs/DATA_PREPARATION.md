@@ -1,14 +1,14 @@
 # Data Preparation Guide
 
-FlashMimic trains and evaluates on 50 Hz Unitree G1 29-DoF reference motion corpora stored in a compact manifest + per-clip `.npz` format (with an optional contiguous global `mmap` sidecar for large multi-hundred-thousand-clip corpora such as BONES-SEED).
+FlashMimic trains and evaluates on 50 Hz reference motion corpora stored in a compact `manifest.json` + per-clip `.npz` format (with an optional contiguous global `mmap` sidecar for large corpora such as BONES-SEED).
 
-> **Note**: No raw motion capture datasets are committed to this repository. Obtain LAFAN1 or BONES-SEED separately under their respective licenses.
+> **Note**: No raw motion capture datasets are committed to this repository. Obtain LAFAN1 or BONES-SEED separately under their respective licenses (see [`THIRD_PARTY_LICENSES.md`](../THIRD_PARTY_LICENSES.md)).
 
 ---
 
 ## 1. Canonical Motion Clip & Manifest Schema
 
-Each clip `.npz` contains 50 Hz arrays aligned to the 29-DoF canonical G1 SDK joint order (`G1_JOINT_ORDER` in `src/flashmimic/tasks/constants.py`) and 14 tracked bodies (`TRACKED_BODY_ORDER`):
+Each Unitree G1 clip `.npz` contains 50 Hz arrays aligned to the 29-DoF canonical G1 SDK joint order (`G1.joints`) and 14 tracked bodies (`G1.bodies`):
 
 | Array Key | Shape | Dtype | Description |
 | :--- | :---: | :---: | :--- |
@@ -19,32 +19,43 @@ Each clip `.npz` contains 50 Hz arrays aligned to the 29-DoF canonical G1 SDK jo
 | `body_lin_vel_w` | `(T, 14, 3)` | `float32` | Tracked body world linear velocities (m/s) |
 | `body_ang_vel_w` | `(T, 14, 3)` | `float32` | Tracked body world angular velocities (rad/s) |
 
-The companion `manifest.json` declares `schema: "unilab.sonic.motion"`, `version: 1`, `fps: 50`, `joint_order`, `body_order`, and a `clips` list with `{id, path, num_frames, sha256}`.
+The companion `manifest.json` declares `schema: "unilab.sonic.motion"`, `version: 1`, `fps: 50`, `joint_order`, `body_order`, and a `clips` list with `{id, path, num_frames, fps, has_smpl, sha256}` (plus optional unique integer `source_clip_id` emitted by `flashmimic-prepare-data build` for deterministic prototype-index order binding).
 
 ---
 
-## 2. Validating & Preparing Motion Stores
+## 2. Building & Verifying Contiguous `mmap` Sidecars
 
 Use the built-in `flashmimic-prepare-data` CLI:
 
 ```bash
-# Validate an existing manifest.json and clip archives
-flashmimic-prepare-data verify --manifest /path/to/motion_store/manifest.json
-
-# Build a contiguous global mmap sidecar for large corpora (e.g., BONES-SEED 129k)
+# Build a contiguous global mmap sidecar bound cryptographically to manifest.json
 flashmimic-prepare-data mmap \
   --manifest /path/to/motion_store/manifest.json \
   --output /path/to/motion_mmap_sidecar
+
+# Read back and verify every clip SHA-256, finiteness, and optional mmap bitwise parity
+flashmimic-prepare-data verify \
+  --manifest /path/to/motion_store/manifest.json \
+  --mmap /path/to/motion_mmap_sidecar \
+  --receipt /path/to/motion_mmap_sidecar/verify_receipt.json
 ```
 
-Pass the prepared paths to training via CLI flags or environment variables:
+Pass the prepared paths directly to `flashmimic-train` via CLI flags or environment variables:
 
 ```bash
 export FLASHMIMIC_MOTION_MANIFEST=/path/to/motion_store/manifest.json
 export FLASHMIMIC_GLOBAL_MMAP_SIDECAR=/path/to/motion_mmap_sidecar
 ```
 
-For GPUs with 24 GB VRAM (e.g., RTX 4090) training on very large corpora, pass `--motion-storage cpu_pinned` to `flashmimic-train` to keep the motion table in host-pinned UVA memory with zero-copy Triton GPU gathers.
+Before loading any frames, FlashMimic enforces strict binding between `metadata.json` (`source_manifest.sha256`, `frame_count`, per-array shapes, and `RobotSpec` body/joint order) and `manifest.json`.
+
+### Binding a Custom Prototype `core_index.json`
+
+When training on a custom corpus with prototype warmup (`PrototypeCriticalSampling`):
+
+- Include integer `source_clip_id` per clip in `manifest.json` (or include matching string `"clip_ids": [...]` in `core_index.json`), **or** pass `--expected-eligible-sha256 <sha256_of_eligible_json>` to `flashmimic-train`.
+- Pass `--core-index /path/to/core_index.json` together with `--source-core-sha256 <sha256_of_core_index_file>` so SHA-256 verification remains fail-closed for custom corpora.
+- Alternatively, pass `--allow-uniform-fallback` to explicitly downgrade to failure-bin + inverse-sqrt coverage sampling without a prototype core index.
 
 ---
 
@@ -54,6 +65,6 @@ For CPU MuJoCo Sim2Sim verification and real Unitree G1 deployment, convert clip
 
 ```bash
 python deploy/export_motion_pack.py \
-  --manifest /path/to/lafan_manifest.json \
+  --source-manifest /path/to/lafan_manifest.json \
   --output-dir bundles/motions
 ```

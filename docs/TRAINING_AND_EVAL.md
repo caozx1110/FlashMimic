@@ -55,8 +55,9 @@ flashmimic-train \
 
 Key runtime CLI flags:
 - `--backend {direct,native}` — Choose UniLab `TorchEnv` Direct (default) or native `TrainingEngine`.
+- `--motion-store-dir <path>` / `--mmap-sidecar <path>` — Bind a contiguous `mmap` sidecar prepared by `flashmimic-prepare-data mmap`.
 - `--progress-clock {wall_clock,updates}` — Declare a single authoritative clock for curriculum progression.
-- `--core-index <path>` / `--allow-uniform-fallback` — Bind verified prototype core index or explicitly opt into failure-bin + inverse-sqrt coverage sampling.
+- `--core-index <path>` / `--source-core-sha256 <hex>` / `--expected-eligible-sha256 <hex>` / `--allow-uniform-fallback` — Bind a SHA-256-verified prototype core index (with corpus order proof) or explicitly opt into failure-bin + inverse-sqrt coverage sampling.
 - `--max-updates <int>` / `--max-env-steps <int>` — Bound the timed training window for short probes or smoke runs.
 
 ## Programmatic Runner Entry Point
@@ -76,7 +77,10 @@ assets = V2AssetSpec(
 
 ## Evaluation Protocols & Audit
 
+`flashmimic-eval` evaluates portable actor packs (`actor_ema.pt` / `actor_swa.pt`) or full learner checkpoints using native CPU MuJoCo (`--device cpu`) or batched GPU MJWarp (`--device cuda:0`, default `--device auto`), writing `summary.json`, `eval_summary.json`, `per_clip.csv`, and `clips.npz`:
+
 ```bash
+# Automatic device selection (cuda:0 on GPU hosts, native CPU MuJoCo on CPU-only hosts)
 flashmimic-eval \
   --checkpoint runs/g1_default/actor_ema.pt \
   --manifest /path/to/eval_manifest.json \
@@ -86,6 +90,8 @@ flashmimic-eval \
 # Verify evaluation summary conservation, PD alignment, and single-weight-type integrity
 python3 .agents/skills/flashmimic/scripts/check_eval.py evals/g1_default/eval_summary.json --require-pd-aligned
 ```
+
+> **CPU vs GPU note**: Native CPU MuJoCo evaluation (`--device cpu`) executes exact deterministic single-clip rollouts on macOS/Linux without a GPU (supply `--mesh-dir` or `--xml-path` when external robot meshes are stored outside UniLab's asset hub); full 129k BONES-SEED sweeps require `--device cuda:0` with `mujoco-warp>=4.1.0`.
 
 - **SuperMimic (`Uni`)**: Unified tracking success threshold, pelvis-local `MPJPE-L`, `PCK@50`, and mean pelvis `Drift`.
 - **Strict (`Nat`)**: Adaptive height/orientation/foot thresholds matching the onboard deployment safety contract.

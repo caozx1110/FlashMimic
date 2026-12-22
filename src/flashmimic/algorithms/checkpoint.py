@@ -123,7 +123,7 @@ def _extract_config_from_checkpoint(
         if candidate.is_file():
             return load_config(candidate)
 
-    # Fall back to canonical default W120 config (same MDP / action decoder contract).
+    # Fall back to canonical default G1 config (same MDP / action decoder contract).
     return load_config(None)
 
 

@@ -25,7 +25,7 @@ FSM:
     transitions:
       Passive: LT + B.on_pressed
       FixStand: RB + Y.on_pressed
-    policy_dir: config/policy/flashmimic/w120/
+    policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/01_walk_turn_steady.bin
     lead_in_duration_s: 1.5
     finish_state: FixStand
@@ -35,7 +35,7 @@ FSM:
     transitions:
       Passive: LT + B.on_pressed
       FixStand: RB + Y.on_pressed
-    policy_dir: config/policy/flashmimic/w120/
+    policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/05_dance_wholebody_coord.bin
     lead_in_duration_s: 1.5
     finish_state: FixStand
@@ -45,7 +45,7 @@ FSM:
     transitions:
       Passive: LT + B.on_pressed
       FixStand: RB + Y.on_pressed
-    policy_dir: config/policy/flashmimic/w120/
+    policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/08_medley_45s_continuous.bin
     lead_in_duration_s: 1.5
     finish_state: FixStand

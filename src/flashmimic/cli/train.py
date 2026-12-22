@@ -9,7 +9,10 @@ import sys
 import warnings
 from pathlib import Path
 
+import yaml
+
 from flashmimic.config import DEFAULT_RECIPE_NAME, load_config
+from flashmimic.runtime import ensure_cuda_home_for_torch
 from flashmimic.utils import atomic_json
 from flashmimic_v2.runner import V2AssetSpec, run_v2_training, validate_v2_config
 
@@ -68,6 +71,24 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--source-core-sha256",
+        type=str,
+        default=None,
+        help=(
+            "Optional expected SHA-256 hex digest for a custom --core-index file "
+            "(overrides the preset's built-in source_core_sha256 while preserving strict verification)"
+        ),
+    )
+    p.add_argument(
+        "--expected-eligible-sha256",
+        type=str,
+        default=None,
+        help=(
+            "Optional SHA-256 hex digest of JSON-serialized core_index['eligible'] order, "
+            "binding a custom corpus manifest without integer source_clip_id entries"
+        ),
+    )
+    p.add_argument(
         "--allow-uniform-fallback",
         action="store_true",
         help=(
@@ -79,7 +100,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--mesh-dir",
         type=Path,
         default=None,
-        help="Optional robot STL mesh directory (sets FLASHMIMIC_G1_MESH_DIR or FLASHMIMIC_T800_MESH_DIR)",
+        help=(
+            "Optional robot mesh directory (Unitree G1 meshes/*.STL or EngineAI T800 meshes/*.obj; "
+            "sets FLASHMIMIC_G1_MESH_DIR or FLASHMIMIC_T800_MESH_DIR)"
+        ),
     )
     p.add_argument(
         "--xml-path",
@@ -118,22 +142,69 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _resolve_motion_store_dir(
+    args: argparse.Namespace,
+    resolved_raw_config: dict,
+    motion_manifest: Path | str | None,
+) -> Path | None:
+    """Resolve motion store directory with explicit precedence and conflict detection."""
+    if args.motion_store_dir is not None and args.mmap_sidecar is not None:
+        store_p = args.motion_store_dir.expanduser().resolve()
+        mmap_p = args.mmap_sidecar.expanduser().resolve()
+        if store_p != mmap_p:
+            raise ValueError(
+                f"Conflicting --motion-store-dir ({store_p}) and --mmap-sidecar ({mmap_p}); "
+                "specify a single motion store directory."
+            )
+        return store_p
+
+    cfg_sidecar = (
+        resolved_raw_config.get("env", {})
+        .get("commands", {})
+        .get("motion", {})
+        .get("params", {})
+        .get("global_mmap_sidecar")
+    )
+    candidate = (
+        args.motion_store_dir
+        or args.mmap_sidecar
+        or os.environ.get("FLASHMIMIC_MOTION_STORE_DIR")
+        or os.environ.get("FLASHMIMIC_GLOBAL_MMAP_SIDECAR")
+        or cfg_sidecar
+    )
+    if candidate is not None:
+        return Path(candidate).expanduser().resolve()
+    if motion_manifest is not None:
+        return Path(motion_manifest).expanduser().resolve().parent
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    if args.motion_store_dir is not None and args.mmap_sidecar is not None:
+        if args.motion_store_dir.expanduser().resolve() != args.mmap_sidecar.expanduser().resolve():
+            print(
+                "ERROR: Invalid configuration: Conflicting --motion-store-dir and --mmap-sidecar paths.",
+                file=sys.stderr,
+            )
+            return 2
+
+    effective_sidecar = args.motion_store_dir or args.mmap_sidecar
     try:
         cfg_dict = load_config(
             args.config,
             base_config_path=args.base_config,
             motion_manifest=args.motion_manifest,
-            mmap_sidecar=args.mmap_sidecar,
+            mmap_sidecar=effective_sidecar,
             core_index=args.core_index,
+            source_core_sha256=args.source_core_sha256,
             seed=args.seed,
             max_iterations=args.max_iterations,
             num_envs=args.num_envs,
             output_dir=args.output_dir,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, yaml.YAMLError, json.JSONDecodeError) as exc:
         print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
         return 2
 
@@ -201,21 +272,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         os.environ[mesh_env] = resolved_mesh
 
+    ensure_cuda_home_for_torch(warn=False)
+
     motion_manifest = (
         args.motion_manifest
         or os.environ.get("FLASHMIMIC_MOTION_MANIFEST")
         or resolved.raw_config.get("env", {}).get("commands", {}).get("motion", {}).get("params", {}).get("motion_file")
     )
-    motion_store_dir = (
-        args.motion_store_dir
-        or os.environ.get("FLASHMIMIC_MOTION_STORE_DIR")
-        or (Path(motion_manifest).expanduser().resolve().parent if motion_manifest is not None else None)
-    )
+    try:
+        motion_store_dir = _resolve_motion_store_dir(args, resolved.raw_config, motion_manifest)
+    except ValueError as exc:
+        print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
+        return 2
+
     assets = V2AssetSpec(
         backend=args.backend,
         xml_path=args.xml_path,
         motion_store_dir=motion_store_dir,
         motion_manifest_path=motion_manifest,
+        expected_eligible_sha256=args.expected_eligible_sha256,
         use_cuda_graph=not bool(args.no_cuda_graph),
     )
     try:

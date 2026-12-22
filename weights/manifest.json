@@ -1,184 +1,94 @@
 {
   "schema": "flashmimic.weights-manifest.v1",
-  "release_tag": "v0.1.0",
+  "release_tag": "v0.2.0",
   "status": "staged_pre_release",
   "models": [
     {
-      "id": "flashmimic-w120-v1510-ema",
-      "description": "FlashMimic W120 flagship (190k iters, 109.7 min on 1xH200, UniLab 1.5.10, EMA weights)",
-      "config": "configs/flashmimic_w120.yaml",
-      "engine": "v1510",
-      "steps": 190000,
+      "id": "flashmimic-g1-default-ema",
+      "description": "FlashMimic Unitree G1 29-DoF default policy (1.50 h on 1xH200, EMA weights — default)",
+      "config": "configs/g1_default.yaml",
+      "robot": "g1_29dof",
       "method": "ema",
       "verified_metrics_bones_129k": {
-        "uni_pct": 99.812,
-        "nat_pct": 94.43,
-        "mpjpe_l_mm": 19.954,
-        "pck50_pct": 92.151,
-        "drift_mm": 58.966
+        "uni_pct": 99.85,
+        "nat_pct": 96.52,
+        "mpjpe_l_mm": 9.61,
+        "pck50_pct": 97.72,
+        "drift_mm": 60.19
       },
       "artifacts": [
         {
           "kind": "pytorch_actor_pack",
-          "filename": "flashmimic_w120_v1510_ema.pt",
-          "size_bytes": 32654135,
-          "sha256": "79dd72fd484af8a8f1292dd1ecf5c2e9fc88855d25942369dd275d89d5103b28",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_ema.pt",
+          "filename": "flashmimic_g1_default_ema.pt",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         },
         {
           "kind": "onnx_policy",
-          "filename": "flashmimic_w120_v1510_ema.onnx",
-          "size_bytes": 32511157,
-          "sha256": "04bee0abb96e812877e0e356545bf5b41876d3d82b44fcad3bd2501f841693a5",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_ema.onnx",
-          "gate1_onnx_max_abs_err": 2.339e-06,
-          "status": "staged_pre_release"
-        },
-        {
-          "kind": "onnx_policy_with_decoder",
-          "filename": "flashmimic_w120_v1510_ema_with_decoder.onnx",
-          "size_bytes": 32517580,
-          "sha256": "23951a9f746fe17d3227d927b1999e3252a1acbde93edd190e9bc95f136b069d",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_ema_with_decoder.onnx",
-          "gate1_onnx_max_abs_err": 3.263e-06,
+          "filename": "flashmimic_g1_default_ema.onnx",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         }
       ]
     },
     {
-      "id": "flashmimic-w120-v1510-swa",
-      "description": "FlashMimic W120 flagship (190k iters, 109.7 min on 1xH200, UniLab 1.5.10, SWA weights — default G1 deploy)",
-      "config": "configs/flashmimic_w120.yaml",
-      "engine": "v1510",
-      "steps": 190000,
+      "id": "flashmimic-g1-robust-swa",
+      "description": "FlashMimic-Robust Unitree G1 29-DoF all-weather policy (1.50 h on 1xH200, SWA weights)",
+      "config": "configs/g1_robust.yaml",
+      "robot": "g1_29dof",
       "method": "swa",
       "verified_metrics_bones_129k": {
-        "uni_pct": 99.821,
-        "nat_pct": 94.498,
-        "mpjpe_l_mm": 19.619,
-        "pck50_pct": 92.516,
-        "drift_mm": 54.822
-      },
-      "verified_sim2sim_g1_cpu": {
-        "nominal_clips_passed": "8/8",
-        "continuous_45s_medley_steps": "2250/2250",
-        "yaw_align_73deg_pass": true,
-        "push_recovery_3dir_pass": "3/3",
-        "cpu_onnx_1thread_mean_ms": 1.222,
-        "cpu_onnx_1thread_p99_ms": 1.353
+        "uni_pct": 99.85,
+        "nat_pct": 96.09,
+        "mpjpe_l_mm": 9.95,
+        "pck50_pct": 97.5,
+        "drift_mm": 63.57
       },
       "artifacts": [
         {
           "kind": "pytorch_actor_pack",
-          "filename": "flashmimic_w120_v1510_swa.pt",
-          "size_bytes": 32654135,
-          "sha256": "31bf21f94e2ff1bad6f0086eefa5a9d40adfedb3f19b243e12e80feca7c46fd6",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_swa.pt",
+          "filename": "flashmimic_g1_robust_swa.pt",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         },
         {
           "kind": "onnx_policy",
-          "filename": "flashmimic_w120_v1510_swa.onnx",
-          "size_bytes": 32511157,
-          "sha256": "e21769f5ef8889eb89b8b2d024ffb2ea22b1d6f6590fdb7c266d97cda6a92a6a",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_swa.onnx",
-          "gate1_onnx_max_abs_err": 2.638e-06,
-          "status": "staged_pre_release"
-        },
-        {
-          "kind": "onnx_policy_with_decoder",
-          "filename": "flashmimic_w120_v1510_swa_with_decoder.onnx",
-          "size_bytes": 32517580,
-          "sha256": "9624805931ef49df505db6c37f6e2d15fa75f5352df0bdf96765c112eda9f520",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w120_v1510_swa_with_decoder.onnx",
-          "gate1_onnx_max_abs_err": 3.047e-06,
+          "filename": "flashmimic_g1_robust_swa.onnx",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         }
       ]
     },
     {
-      "id": "flashmimic-w180-v161-ema",
-      "description": "FlashMimic W180 ceiling (350k iters, 183.8 min on 1xH200, MJWarp 4.0.1, EMA weights)",
-      "config": "configs/flashmimic_w180.yaml",
-      "engine": "v161",
-      "steps": 350000,
+      "id": "flashmimic-g1-robust-ema",
+      "description": "FlashMimic-Robust Unitree G1 29-DoF all-weather policy (1.50 h on 1xH200, EMA weights)",
+      "config": "configs/g1_robust.yaml",
+      "robot": "g1_29dof",
       "method": "ema",
       "verified_metrics_bones_129k": {
-        "uni_pct": 99.842,
-        "nat_pct": 95.187,
-        "mpjpe_l_mm": 19.14,
-        "pck50_pct": 93.065,
-        "drift_mm": 54.151
+        "uni_pct": 99.85,
+        "nat_pct": 96.2,
+        "mpjpe_l_mm": 9.9,
+        "pck50_pct": 97.53,
+        "drift_mm": 62.56
       },
       "artifacts": [
         {
           "kind": "pytorch_actor_pack",
-          "filename": "flashmimic_w180_v161_ema.pt",
-          "size_bytes": 32654105,
-          "sha256": "a17a8ac48864b21ec1414c51bfaedf1550c0676c9dd1d010d1cd385035c679f6",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_ema.pt",
+          "filename": "flashmimic_g1_robust_ema.pt",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         },
         {
           "kind": "onnx_policy",
-          "filename": "flashmimic_w180_v161_ema.onnx",
-          "size_bytes": 32511157,
-          "sha256": "23ef8f1778c9c1e176a035b1c2827bf96d594b089c15c837cf2936e609268e78",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_ema.onnx",
-          "gate1_onnx_max_abs_err": 1.008e-06,
-          "status": "staged_pre_release"
-        },
-        {
-          "kind": "onnx_policy_with_decoder",
-          "filename": "flashmimic_w180_v161_ema_with_decoder.onnx",
-          "size_bytes": 32517580,
-          "sha256": "54b71b797c935a6d7d583fa6d282f2624569614c35266a8eb5c8243e6c90a77f",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_ema_with_decoder.onnx",
-          "gate1_onnx_max_abs_err": 1.311e-06,
-          "status": "staged_pre_release"
-        }
-      ]
-    },
-    {
-      "id": "flashmimic-w180-v161-swa",
-      "description": "FlashMimic W180 ceiling (350k iters, 183.8 min on 1xH200, MJWarp 4.0.1, SWA weights)",
-      "config": "configs/flashmimic_w180.yaml",
-      "engine": "v161",
-      "steps": 350000,
-      "method": "swa",
-      "verified_metrics_bones_129k": {
-        "uni_pct": 99.838,
-        "nat_pct": 95.197,
-        "mpjpe_l_mm": 19.472,
-        "pck50_pct": 92.707,
-        "drift_mm": 53.124
-      },
-      "artifacts": [
-        {
-          "kind": "pytorch_actor_pack",
-          "filename": "flashmimic_w180_v161_swa.pt",
-          "size_bytes": 32654105,
-          "sha256": "2c41aaf2afc6f8597435a89b341c12053603af69055a64d13350cf3a1ed0b2f6",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_swa.pt",
-          "status": "staged_pre_release"
-        },
-        {
-          "kind": "onnx_policy",
-          "filename": "flashmimic_w180_v161_swa.onnx",
-          "size_bytes": 32511157,
-          "sha256": "06b28e1c3dafb9367ac79a53397cce9f8bd25df43570eb7fae0c323ed91c2cc3",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_swa.onnx",
-          "gate1_onnx_max_abs_err": 9.54e-07,
-          "status": "staged_pre_release"
-        },
-        {
-          "kind": "onnx_policy_with_decoder",
-          "filename": "flashmimic_w180_v161_swa_with_decoder.onnx",
-          "size_bytes": 32517580,
-          "sha256": "c28c2df5d2edeac94a55bb533f807c4800e306968052b73aba99470758ae4cbf",
-          "url": "https://github.com/caozx1110/FlashMimic/releases/download/v0.1.0/flashmimic_w180_v161_swa_with_decoder.onnx",
-          "gate1_onnx_max_abs_err": 1.431e-06,
+          "filename": "flashmimic_g1_robust_ema.onnx",
+          "sha256": "TBD_ON_PUBLIC_RELEASE",
+          "url": "TBD",
           "status": "staged_pre_release"
         }
       ]

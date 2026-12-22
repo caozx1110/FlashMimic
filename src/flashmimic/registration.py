@@ -22,23 +22,25 @@ def make_flashmimic_env(cfg, num_envs: int = 1, backend_type: str = "mjwarp"):
     return make_direct_env(cfg, num_envs=num_envs, backend_type=backend_type)
 
 
+def _register_tasks() -> None:
+    for task_name, robot_name in (
+        (DIRECT_G1_TASK_NAME, G1.name),
+        (DIRECT_T800_TASK_NAME, T800.name),
+    ):
+        if not registry.contains(task_name):
+            def _make_cfg(robot: str = robot_name):
+                from flashmimic_v2.unilab_direct import FlashMimicV2DirectEnvCfg
+
+                return FlashMimicV2DirectEnvCfg(robot=robot)
+
+            registry.register_env_config(task_name, _make_cfg)
+            registry.register_env(task_name, make_flashmimic_env, sim_backend="mjwarp")
+
+
 def ensure_registered() -> None:
     """Idempotently register FlashMimic v2 Direct tasks with UniLab."""
-    from flashmimic_v2.unilab_direct import register_direct_tasks
-
     registry.ensure_registries()
-    register_direct_tasks()
+    _register_tasks()
 
 
-for _task_name, _robot_name in (
-    (DIRECT_G1_TASK_NAME, G1.name),
-    (DIRECT_T800_TASK_NAME, T800.name),
-):
-    if not registry.contains(_task_name):
-        def _make_cfg(robot: str = _robot_name):
-            from flashmimic_v2.unilab_direct import FlashMimicV2DirectEnvCfg
-
-            return FlashMimicV2DirectEnvCfg(robot=robot)
-
-        registry.register_env_config(_task_name, _make_cfg)
-        registry.register_env(_task_name, make_flashmimic_env, sim_backend="mjwarp")
+_register_tasks()

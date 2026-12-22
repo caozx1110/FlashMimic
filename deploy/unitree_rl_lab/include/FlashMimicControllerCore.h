@@ -57,7 +57,7 @@ constexpr std::array<float, kNumJoints> kDefaultJointPosSdk = {
      0.2f,  -0.2f, 0.0f, 0.6f,    0.0f,   0.0f, 0.0f
 };
 
-// SONIC model-12 PD gains from g1_flashmimic.xml (SDK order).
+// Canonical G1 training PD gains from g1_flashmimic.xml (SDK order).
 constexpr std::array<float, kNumJoints> kSonicKpSdk = {
     99.098f, 99.098f, 40.179f, 99.098f, 28.501f, 28.501f,
     99.098f, 99.098f, 40.179f, 99.098f, 28.501f, 28.501f,
@@ -74,7 +74,7 @@ constexpr std::array<float, kNumJoints> kSonicKdSdk = {
     0.907f, 0.907f, 0.907f, 0.907f, 0.907f, 1.068f, 1.068f
 };
 
-// SONIC model-12 action scale (policy order).
+// Canonical G1 training action scale (policy order).
 constexpr std::array<float, kNumJoints> kSonicActionScalePolicy = {
     0.3506614565849304f, 0.3506614565849304f, 0.5475464463233948f,
     0.3506614565849304f, 0.3506614565849304f, 0.4385773241519928f,

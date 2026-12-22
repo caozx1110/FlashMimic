@@ -16,11 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from flashmimic_v2 import sim  # noqa: E402
 from flashmimic.robots import G1, T800  # noqa: E402
 
 
+def _import_sim():
+    pytest.importorskip("warp")
+    pytest.importorskip("mujoco_warp")
+    from flashmimic_v2 import sim
+
+    return sim
+
+
 def test_version_guard_accepts_410_and_420_and_rejects_older() -> None:
+    sim = _import_sim()
     assert sim._parse_version_tuple("4.1.0") == (4, 1, 0)
     assert sim._parse_version_tuple("4.2.0") == (4, 2, 0)
     assert sim._parse_version_tuple("4.1.0.post1") == (4, 1, 0)
@@ -38,6 +46,7 @@ def test_version_guard_accepts_410_and_420_and_rejects_older() -> None:
 
 
 def test_prepare_mjcf_xml_handles_includes_and_noslip_compat(tmp_path: Path) -> None:
+    sim = _import_sim()
     # Minimal multi-file MJCF with <include> and G1 sole classes
     child_xml = tmp_path / "robot.xml"
     child_xml.write_text(
@@ -71,6 +80,8 @@ def test_prepare_mjcf_xml_handles_includes_and_noslip_compat(tmp_path: Path) -> 
 
 def test_unilab_direct_registration_and_class_contract() -> None:
     unilab = pytest.importorskip("unilab")
+    pytest.importorskip("warp")
+    pytest.importorskip("mujoco_warp")
     from unilab.base import registry
     from unilab.base.torch_env import TorchEnv
 
@@ -101,6 +112,7 @@ def test_unilab_direct_registration_and_class_contract() -> None:
 def test_unilab_direct_gpu_contract_and_native_parity() -> None:
     """Verify TorchEnv Direct via registry.make matches native TrainingEngine to <=1e-6."""
     import os
+    sim = _import_sim()
     import warp as wp
     from unilab.base import registry
     from unilab.base.torch_env import TorchEnv, TorchEnvState

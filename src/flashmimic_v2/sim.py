@@ -1,4 +1,4 @@
-"""Direct MJWarp engine (Stage 3C fusion: S1 FastFlatEngine x 3B/3D DR & v2_dual/v2_dual_ee)."""
+"""Direct MJWarp engine (fused FastFlatEngine with DR and dual-channel EE rewards)."""
 
 from importlib.metadata import version
 from pathlib import Path
@@ -458,7 +458,7 @@ class Engine:
         return graph
 
     def check(self):
-        # Stage 3C Clause (e): distinguish soft MJWarp LS_ITERATIONS (1024) from hard overflow.
+        # Distinguish soft MJWarp LS_ITERATIONS (1024) from hard overflow during training.
         h = self.health.tolist()
         hard = (h[0] & ~int(mw.OverflowType.LS_ITERATIONS)) if self.train else h[0]
         if hard or h[1] or h[2]:

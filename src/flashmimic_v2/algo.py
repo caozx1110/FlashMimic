@@ -1,4 +1,4 @@
-"""Flat FlashSAC update cycle (Stage 3C: 3A S3d solo-UTD2 x 3B PER-alpha x 3D v2_dual).
+"""Flat FlashSAC update cycle (contention-amortized UTD=2, PER-alpha curriculum, dual-channel EE).
 
 No simulator calls or policy input assembly inside the learner. In concurrent
 mode the sampled batch precedes the physics step, and the ring publish follows
@@ -181,7 +181,7 @@ class FlashSAC:
         step = self.updates + 1
         ring = self.ring
         per = ring.c51_per
-        # Stage 3C Clause (a): ALWAYS advance PER beta & alpha BEFORE DirectMirror sampling.
+        # Always advance PER beta & alpha before DirectMirror sampling.
         if per is not None:
             per.update_beta_for_iteration(step)
             if hasattr(per, "update_alpha_for_iteration"):
@@ -205,7 +205,7 @@ class FlashSAC:
                 raise RuntimeError("missing C51 PER losses")
             per.update_priorities(per.last_chosen_indices, losses)
         self.learner.discard_deferred_cycle_metrics()
-        # As in #545 single_process_1g, the runner owns this counter, not update_cycle.
+        # As in single_process_1g, the runner owns this counter, not update_cycle.
         self.learner.update_count += 1
         self.updates = step
         if self.learner.update_count != step:
@@ -269,7 +269,7 @@ class FlashSAC:
             self._append(world, prev_obs, prev_critic)
         if ready:
             self.env_steps += k
-        # Stage 3C Clause (b): S3d contention-amortized solo updates on main stream.
+        # Contention-amortized solo updates on main stream.
         if ready and getattr(self, "updates_per_env_step", 1) > 1:
             for _ in range(self.updates_per_env_step - 1):
                 self.update()

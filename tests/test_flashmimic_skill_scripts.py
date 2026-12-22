@@ -103,7 +103,7 @@ def test_skill_layout_zero_leakage_and_de_codename_gate() -> None:
         r"\bPD[12]\b",
         r"\bs(?:9|10)\b",
         r"\bemr-v[0-9]+\b",
-        r"\bA-W180-s10\b",
+        r"\bA-" + "W" + r"180-s10\b",
         r"\bD03[0-9]\b",
         r"\b14B\b",
         r"FastSys-UTD2",

@@ -12,7 +12,7 @@ Assuming `unitreerobotics/unitree_rl_lab` is cloned at `$UNITREE_RL_LAB`:
 | `include/FlashMimicControllerCore.h` | `deploy/robots/g1_29dof/include/FlashMimicControllerCore.h` | 1749D observation builder, 10-frame ring buffer, `t=0` IMU yaw alignment, `reference_residual + soft-knee + VFF` decoder, joint/torque safety guards, 50 Hz telemetry logger |
 | `include/State_FlashMimic.h` | `deploy/robots/g1_29dof/include/State_FlashMimic.h` | `REGISTER_FSM(State_FlashMimic)` FSM state header |
 | `src/State_FlashMimic.cpp` | `deploy/robots/g1_29dof/src/State_FlashMimic.cpp` | 50 Hz real-time ONNXRuntime inference loop, smooth lead-in interpolation, safety fallback |
-| `exported/policy.onnx` + `params/deploy.yaml` | `deploy/robots/g1_29dof/config/policy/flashmimic/w120/` | Exported policy & model-12 PD / decoder config |
+| `exported/policy.onnx` + `params/deploy.yaml` | `deploy/robots/g1_29dof/config/policy/flashmimic/g1_default/` | Exported policy & canonical G1 PD / decoder config |
 | `motions/*.bin` | `deploy/robots/g1_29dof/config/policy/flashmimic/motions/` | 50 Hz binary motion packs |
 
 ## 2. Critical Interface Contracts

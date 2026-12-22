@@ -16,7 +16,17 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import torch
 from omegaconf import OmegaConf, open_dict
-from unilab.utils.math import quat_apply_inverse
+
+try:
+    from unilab.utils.math import quat_apply_inverse
+except ImportError:
+
+    def quat_apply_inverse(quat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+        """Rotate ``vec`` by the inverse of unit quaternion ``quat`` (wxyz convention)."""
+        w = quat[..., :1]
+        xyz = -quat[..., 1:]
+        t = 2.0 * torch.cross(xyz, vec, dim=-1)
+        return vec + w * t + torch.cross(xyz, t, dim=-1)
 
 from flashmimic.evaluation.gmt_metrics import ANKLES, BODY_NAMES, PELVIS, WRISTS, geodesic
 

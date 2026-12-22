@@ -215,12 +215,21 @@ def _set_dotted(root: dict[str, Any], dotted_key: str, value: Any) -> None:
 def _load_structured(path: Path | str) -> dict[str, Any]:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
-    if p.suffix.lower() == ".json":
-        data = json.loads(text)
-    else:
-        import yaml
+    try:
+        if p.suffix.lower() == ".json":
+            data = json.loads(text)
+        else:
+            import yaml
 
-        data = yaml.safe_load(text)
+            data = yaml.safe_load(text)
+    except Exception as exc:
+        loc = ""
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            loc = f" (line {mark.line + 1}, column {mark.column + 1})"
+        elif hasattr(exc, "lineno") and hasattr(exc, "colno"):
+            loc = f" (line {exc.lineno}, column {exc.colno})"
+        raise ValueError(f"Failed to parse config file {p}{loc}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"Expected top-level mapping in {p}, got {type(data).__name__}")
     return data
@@ -232,6 +241,7 @@ def validate_core_index_file(
     expected_sha256: str | None = None,
     expected_num_clips: int | None = None,
     expected_clip_ids: Sequence[int] | None = None,
+    expected_clip_names: Sequence[str] | None = None,
     expected_eligible_sha256: str | None = None,
     require_order_binding: bool = False,
 ) -> dict[str, Any]:
@@ -278,6 +288,8 @@ def validate_core_index_file(
             raise ValueError(
                 f"source_core_index eligible clip-ID order digest mismatch: expected {exp_ord}, got {eligible_order_sha}"
             )
+    doc_clip_names = doc.get("clip_ids")
+    names_bound = False
     if expected_clip_ids is not None:
         exp_ids = [int(x) for x in expected_clip_ids]
         if eligible != exp_ids:
@@ -285,17 +297,39 @@ def validate_core_index_file(
                 f"source_core_index 'eligible' clip-ID order does not match training corpus manifest order "
                 f"(first mismatch or length {len(eligible)} vs {len(exp_ids)}): {idx_path}"
             )
+    elif expected_clip_names is not None and doc_clip_names is not None:
+        if (
+            not isinstance(doc_clip_names, list)
+            or any(not isinstance(x, str) or not x for x in doc_clip_names)
+            or len(doc_clip_names) != len(eligible)
+        ):
+            raise ValueError(
+                f"source_core_index 'clip_ids' must be a list of {len(eligible)} non-empty strings: {idx_path}"
+            )
+        exp_names = [str(x) for x in expected_clip_names]
+        if doc_clip_names != exp_names:
+            raise ValueError(
+                f"source_core_index 'clip_ids' string order does not match training corpus manifest order "
+                f"(length {len(doc_clip_names)} vs {len(exp_names)}): {idx_path}"
+            )
+        names_bound = True
     elif expected_eligible_sha256 is None:
         if require_order_binding:
             raise ValueError(
                 f"Binding source_core_index ({idx_path}) to a training corpus requires explicit "
-                "assets.corpus_clip_ids, assets.motion_manifest_path (with clip IDs), or "
-                "assets.expected_eligible_sha256; monotonic IDs alone do not prove corpus alignment."
+                "assets.corpus_clip_ids, integer source_clip_id entries in manifest.json, "
+                "matching string 'clip_ids' in core_index.json, or assets.expected_eligible_sha256; "
+                "monotonic IDs alone do not prove corpus alignment."
             )
         if eligible != sorted(eligible):
             raise ValueError(
                 f"source_core_index 'eligible' has non-monotonic clip-ID order ({eligible[:6]}...); "
                 "bind assets.corpus_clip_ids / motion_manifest_path or expected_eligible_sha256 to prove corpus alignment."
+            )
+    if expected_clip_names is not None and doc_clip_names is not None and not names_bound:
+        if not isinstance(doc_clip_names, list) or doc_clip_names != [str(x) for x in expected_clip_names]:
+            raise ValueError(
+                f"source_core_index 'clip_ids' string order disagrees with manifest clip IDs: {idx_path}"
             )
     pos = {int(src_id): idx for idx, src_id in enumerate(eligible)}
     core_positions = [pos[int(c)] for c in core]
@@ -601,18 +635,44 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
             and isinstance(bs.get("body_names"), list)
             and bs["body_names"]
         ):
+            ct_all = _short_terms(rkw.get("critic_terms"))
+            uses_body_support = any(n == "robot_body_support" for n, _ in ct_all)
+            if uses_body_support and "ReplayMirrorTransform" in str(rbt.get("builder", "")):
+                sup_names = rkw.get("support_body_names")
+                if not isinstance(sup_names, (list, tuple)) or len(sup_names) == 0:
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_body_names "
+                        "(explicit non-empty list required; ReplayMirrorTransform defaults to body_names)"
+                    )
+                elif list(sup_names) != list(bs["body_names"]):
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_body_names "
+                        "(must match env.observations.critic.terms.body_support.params.body_names)"
+                    )
+                sup_log = rkw.get("support_include_log_force")
+                if not isinstance(sup_log, bool):
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_include_log_force "
+                        "(explicit strict bool required; ReplayMirrorTransform defaults to False)"
+                    )
+                elif isinstance(bs.get("include_log_force"), bool) and sup_log != bs["include_log_force"]:
+                    missing.append(
+                        "algo.algo_params.replay_batch_transform.kwargs.support_include_log_force "
+                        f"({sup_log!r} != env body_support.include_log_force {bs['include_log_force']!r})"
+                    )
+
             exp_a = spec.actor_dim + (121 if (terr_on and not actor_blind) else 0)
             exp_c = spec.critic_dim(len(bs["body_names"])) + ((121 + 13 * slots) if terr_on else 0)
             try:
                 from flashmimic.algorithms.mirror import ReplayMirrorTransform
 
+                # Validate the EXACT kwargs consumed by build_replay_batch_transform at runtime
+                # (never inject defaults that runtime ReplayMirrorTransform would not receive).
                 ctor_kw = dict(rkw)
                 ctor_kw["fused_cuda"] = False
                 ctor_kw.setdefault("probability", 0.5)
                 ctor_kw.setdefault("future_frames", 10)
                 ctor_kw.setdefault("seed", 147009)
-                ctor_kw.setdefault("support_body_names", bs["body_names"])
-                ctor_kw.setdefault("support_include_log_force", True)
                 ctor_kw["height_scan_grid"] = hgrid
                 ctor_kw["spec"] = spec
                 tx = ReplayMirrorTransform(**ctor_kw)
@@ -621,8 +681,11 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
                 if len(tx._maps["critic"][0]) != exp_c:
                     missing.append(f"replay_batch_transform critic mirror width ({len(tx._maps['critic'][0])} != expected {exp_c})")
             except ImportError:
-                # Fallback exact width calculation matching mirror.py (supermimic_goal fixes GOAL_FRAMES=10;
-                # only sonic_future_command uses future_frames).
+                # Fallback exact width calculation matching ReplayMirrorTransform.__init__ defaults
+                # (supermimic_goal fixes GOAL_FRAMES=10; only sonic_future_command uses future_frames;
+                # support_include_log_force defaults to False; support_body_names defaults to body_names).
+                eff_sup_log = bool(rkw["support_include_log_force"]) if isinstance(rkw.get("support_include_log_force"), bool) else False
+                eff_sup_bodies = rkw["support_body_names"] if isinstance(rkw.get("support_body_names"), (list, tuple)) and rkw["support_body_names"] else rkw["body_names"]
                 _wmap = {
                     "sonic_base_ang_vel": 3, "sonic_base_lin_vel": 3, "sonic_projected_gravity": 3,
                     "motion_anchor_pos_b": 3, "motion_anchor_ori_b": 6, "supermimic_root_relative_rotation": 6,
@@ -631,7 +694,7 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
                     "supermimic_reference_joint_pos": spec.dof, "supermimic_goal": 10 * (15 + 2 * spec.dof),
                     "sonic_future_command": int(rkw.get("future_frames", 10)) * 2 * spec.dof,
                     "robot_body_pos_b": 3 * len(rkw["body_names"]), "robot_body_ori_b": 6 * len(rkw["body_names"]),
-                    "robot_body_support": (3 if bool(rkw.get("support_include_log_force", True)) else 2) * len(rkw.get("support_body_names", bs["body_names"])),
+                    "robot_body_support": (3 if eff_sup_log else 2) * len(eff_sup_bodies),
                     "reward_group_sum": 1, "supermimic_root_height": 1,
                     "terrain_height_scan": hgrid[0] * hgrid[1], "terrain_boxes": 12 * 13,
                 }
@@ -1471,6 +1534,27 @@ class _EpisodeAccumulatingGraphProxy:
             self._ep_counter.masked_fill_(done_b, 0.0)
 
 
+def _extract_manifest_clip_names(manifest_path: Path | str | None) -> list[str] | None:
+    if manifest_path is None:
+        return None
+    p = Path(manifest_path)
+    if not p.is_file():
+        return None
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    clips = doc.get("clips") if isinstance(doc, Mapping) else None
+    if not isinstance(clips, list) or not clips:
+        return None
+    out: list[str] = []
+    for c in clips:
+        if not isinstance(c, Mapping):
+            return None
+        val = c.get("id")
+        if not isinstance(val, str) or not val:
+            return None
+        out.append(val)
+    return out
+
+
 def _extract_manifest_clip_ids(manifest_path: Path | str | None) -> list[int] | None:
     if manifest_path is None:
         return None
@@ -1691,6 +1775,7 @@ def _build_verified_sampler(
 
     excl_arg = _configured_exclusions(resolved) or None
     frozen_mode = resolved.schedule_config.sampler_schedule_mode or "v1"
+    manifest_names = _extract_manifest_clip_names(assets.motion_manifest_path) if corpus_clip_ids is None else None
 
     if resolved.effective_sampler == "FlatTerrainMixedSampling":
         assert assets.flat_clip_count is not None and assets.flat_total_frames is not None
@@ -1699,6 +1784,11 @@ def _build_verified_sampler(
             None
             if corpus_clip_ids is None
             else (list(corpus_clip_ids) if len(corpus_clip_ids) == assets.flat_clip_count else list(corpus_clip_ids)[: assets.flat_clip_count])
+        )
+        flat_clip_names = (
+            None
+            if manifest_names is None
+            else (list(manifest_names) if len(manifest_names) == assets.flat_clip_count else list(manifest_names)[: assets.flat_clip_count])
         )
         meta: dict[str, Any] | None = None
         if resolved.source_core_index is not None and not resolved.sampler_fallback:
@@ -1709,6 +1799,7 @@ def _build_verified_sampler(
                 expected_sha256=resolved.source_core_sha256,
                 expected_num_clips=len(flat_ends),
                 expected_clip_ids=flat_clip_ids,
+                expected_clip_names=flat_clip_names,
                 expected_eligible_sha256=assets.expected_eligible_sha256,
                 require_order_binding=True,
             )
@@ -1735,6 +1826,7 @@ def _build_verified_sampler(
             expected_sha256=resolved.source_core_sha256,
             expected_num_clips=len(ends),
             expected_clip_ids=corpus_clip_ids,
+            expected_clip_names=manifest_names,
             expected_eligible_sha256=assets.expected_eligible_sha256,
             require_order_binding=True,
         )
@@ -1762,13 +1854,13 @@ def build_native_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfi
     def _factory(resolved: V2ResolvedConfig) -> tuple[Any, Any, Callable[[], None] | None]:
         import torch
 
-        from .sim import TrainingEngine, model
-
         _validate_assets_before_world(resolved, assets)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         ref, ends, clip_ids = _resolve_assets_motion(resolved, assets, device)
         _validate_terrain_assets(resolved, assets, ref, ends)
         sampler, core_meta = _build_verified_sampler(resolved, ref, ends, assets, corpus_clip_ids=clip_ids)
+
+        from .sim import TrainingEngine, model
 
         xml = assets.xml_path
         if xml is None:
@@ -2408,10 +2500,19 @@ class V2TrainingRunner:
         if output_dir is not None:
             out = Path(output_dir)
             out.mkdir(parents=True, exist_ok=True)
+            sanitized_cfg = _sanitize_run_config_for_artifacts(self.resolved.raw_config)
+            portable_run_doc = {
+                "schema": "flashmimic.run-config",
+                "robot": self.resolved.robot_spec.name,
+                "config": sanitized_cfg,
+            }
+            config_path = out / "config.json"
             manifest_path = out / "resolved_manifest.json"
             clock_path = out / "clock.json"
+            config_path.write_text(json.dumps(portable_run_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             clock_path.write_text(json.dumps(final_snap.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            saved_artifacts["run_config"] = str(config_path)
             saved_artifacts["resolved_manifest"] = str(manifest_path)
             saved_artifacts["clock"] = str(clock_path)
 
@@ -2424,15 +2525,27 @@ class V2TrainingRunner:
                 torch.save(state, final_pt)
                 saved_artifacts["final_checkpoint"] = str(final_pt)
 
+                variant_name = self.resolved.raw_config.get("flashmimic_v2", {}).get("variant")
+                common_pack_meta = {
+                    "schema": "flashmimic.actor-pack.v1",
+                    "robot": self.resolved.robot_spec.name,
+                    "variant": variant_name,
+                    "seed": self.resolved.seed,
+                    "update_count": int(state.get("update_count", final_snap.total_critic_updates)),
+                    "obs_normalizer": state.get("obs_normalizer"),
+                    "actor_semantics": state.get("actor_semantics"),
+                    "config": sanitized_cfg,
+                    "portable_run_config": portable_run_doc,
+                }
+
                 if isinstance(state.get("actor_ema"), Mapping) and state["actor_ema"].get("states"):
                     ema_pt = out / "actor_ema.pt"
                     torch.save(
                         {
-                            "update_count": int(state.get("update_count", final_snap.total_critic_updates)),
+                            **common_pack_meta,
+                            "method": "ema",
                             "weight_type": "ema",
                             "actor": {k: v.detach().cpu().clone() for k, v in state["actor_ema"]["states"][0].items()},
-                            "obs_normalizer": state.get("obs_normalizer"),
-                            "actor_semantics": state.get("actor_semantics"),
                         },
                         ema_pt,
                     )
@@ -2452,14 +2565,13 @@ class V2TrainingRunner:
                     swa_pt = out / "actor_swa.pt"
                     torch.save(
                         {
-                            "update_count": int(state.get("update_count", final_snap.total_critic_updates)),
+                            **common_pack_meta,
+                            "method": "swa",
                             "weight_type": "swa",
                             "num_swa_nodes": len(swa_actor_states),
                             "reprojected": reproject,
                             "reprojection_max_abs": proj_diff,
                             "actor": swa_sd,
-                            "obs_normalizer": state.get("obs_normalizer"),
-                            "actor_semantics": state.get("actor_semantics"),
                         },
                         swa_pt,
                     )
@@ -2486,6 +2598,43 @@ class V2TrainingRunner:
             warnings=self.resolved.warnings,
             agent=agent,
         )
+
+
+def _sanitize_run_config_for_artifacts(raw_cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip machine-local paths before writing config.json or embedding inside portable actor packs."""
+    clean = deepcopy(dict(raw_cfg))
+    algo = clean.get("algo")
+    if isinstance(algo, dict):
+        algo["load_run"] = None
+    training = clean.get("training")
+    if isinstance(training, dict):
+        training["log_dir"] = None
+        training["log_root"] = None
+        training["trace_output_dir"] = None
+        nan_guard = training.get("nan_guard")
+        if isinstance(nan_guard, dict):
+            nan_guard["output_dir"] = None
+    v2 = clean.get("flashmimic_v2")
+    if isinstance(v2, dict):
+        for path_key in ("source_core_index", "clip_blacklist_path", "data_root"):
+            if path_key in v2:
+                v2[path_key] = None
+    motion_params = (
+        clean.get("env", {}).get("commands", {}).get("motion", {}).get("params")
+        if isinstance(clean.get("env"), Mapping)
+        else None
+    )
+    if isinstance(motion_params, dict):
+        for path_key in (
+            "motion_file",
+            "global_mmap_sidecar",
+            "global_mmap_trusted_receipt",
+            "source_core_index",
+            "clip_blacklist_path",
+        ):
+            if path_key in motion_params:
+                motion_params[path_key] = None
+    return clean
 
 
 def run_v2_training(

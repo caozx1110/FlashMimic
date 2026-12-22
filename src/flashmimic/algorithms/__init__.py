@@ -18,7 +18,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_actor_checkpoint": ("flashmimic.algorithms.checkpoint", "load_actor_checkpoint"),
 }
 
-__all__ = sorted(_LAZY_EXPORTS)
+__all__ = (
+    "FrozenObsNormalizer",
+    "PreRMSNormResBlock",
+    "ResRMSSuperMimicActor",
+    "RestoredActor",
+    "SuperMimicStyleActor",
+    "build_actor",
+    "build_resrms_actor",
+    "export_actor_pack",
+    "load_actor_checkpoint",
+    "resolve_actor_builder",
+)
 
 
 def __getattr__(name: str) -> Any:

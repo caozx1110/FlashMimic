@@ -48,8 +48,8 @@ uv sync --extra mjwarp
 Configure external meshes and motion datasets:
 
 ```bash
-export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes        # contains pelvis.STL
-export FLASHMIMIC_T800_MESH_DIR=/path/to/engineai_t800_meshes   # optional, for EngineAI T800
+export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes        # contains pelvis.STL and meshes/*.STL
+export FLASHMIMIC_T800_MESH_DIR=/path/to/engineai_t800_meshes   # optional: meshes/*.obj + sibling texture/*.png
 export FLASHMIMIC_MOTION_MANIFEST=/path/to/motions/manifest.json
 export FLASHMIMIC_CORE_INDEX=/path/to/core_index.json           # JSON: {"eligible": [...], "core": [...]}
 ```
@@ -134,7 +134,7 @@ FlashMimic/
 ├── src/
 │   ├── flashmimic/
 │   │   ├── algorithms/         # FlashSAC, SimBaV2 ResRMS (+height gate), Vector-C51, SIR-PER, mirror, FastLearner
-│   │   ├── assets/             # Unitree G1 29-DoF & EngineAI T800 25-DoF MJCF templates (STL meshes external)
+│   │   ├── assets/             # Unitree G1 29-DoF & EngineAI T800 25-DoF MJCF templates (meshes external)
 │   │   ├── cli/                # CLIs (train, eval, export, sim2sim, prepare-data, download-weights)
 │   │   ├── data/               # Motion manifest & mmap sidecar utilities
 │   │   ├── evaluation/         # Evaluation harness, Strict/SuperMimic protocols, GMT metrics

@@ -1,4 +1,4 @@
-"""G1 release layout and model-12 scales (policy order)."""
+"""G1 release layout and canonical training actuator scales (policy order)."""
 import math
 
 import numpy as np
@@ -74,7 +74,7 @@ def sonic_action_scale() -> np.ndarray:
     """Return fixed release action scales in ``SONIC_POLICY_JOINT_ORDER``.
 
     IsaacLab's implicit actuators use ``0.25 * effort_limit / stiffness``.
-    The release's model-12 motor choices are explicit here rather than inferred
+    The release's canonical actuator choices are explicit here rather than inferred
     from the XML, so construction is backend-independent and control steps do
     not inspect assets or model metadata.
     """

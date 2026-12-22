@@ -1,5 +1,5 @@
 <mujoco model="g1_29dof FlashMimic task scene">
-  <!-- FlashMimic owns a model-12 actuator contract; ordinary G1 tasks keep g1.xml. -->
+  <!-- FlashMimic owns a canonical G1 training actuator contract; ordinary G1 tasks keep g1.xml. -->
   <include file="g1_flashmimic.xml"/>
 
   <!-- FlashMimic uses 200 Hz simulation and four substeps per control action. -->

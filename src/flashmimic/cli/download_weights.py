@@ -12,10 +12,15 @@ from flashmimic.utils import sha256_file
 
 
 def _default_manifest() -> Path:
-    repo_candidate = Path(__file__).resolve().parents[3] / "weights" / "manifest.json"
-    if repo_candidate.is_file():
-        return repo_candidate
-    return Path.cwd() / "weights" / "manifest.json"
+    candidates = (
+        Path(__file__).resolve().parents[3] / "weights" / "manifest.json",
+        Path.cwd() / "weights" / "manifest.json",
+        Path(__file__).resolve().parents[1] / "_bundled_weights" / "manifest.json",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[-1]
 
 
 def main(argv: list[str] | None = None) -> int:
