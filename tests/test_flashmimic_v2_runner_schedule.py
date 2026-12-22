@@ -794,15 +794,18 @@ def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path
     with pytest.raises(ValueError, match="corpus clip count"):
         validate_core_index_file(core_path, expected_sha256=core_sha, expected_num_clips=99)
 
-    # Round-2 P0-3: permuted eligible=[1,0,2,3] fails closed (both against manifest order and standalone!).
+    # Permuted eligible=[1,0,2,3] passes corpus-less structural preflight (legal non-monotonic order),
+    # but fails closed against mismatched manifest order [0,1,2,3] and under require_order_binding=True without corpus proof!
     perm_path = tmp_path / "perm_core.json"
     perm_bytes = json.dumps({"eligible": [1, 0, 2, 3], "core": [0]}).encode()
     perm_path.write_bytes(perm_bytes)
     perm_sha = hashlib.sha256(perm_bytes).hexdigest()
+    perm_meta = validate_core_index_file(perm_path, expected_sha256=perm_sha)
+    assert perm_meta["core_positions"] == [1]
     with pytest.raises(ValueError, match="clip-ID order"):
         validate_core_index_file(perm_path, expected_sha256=perm_sha, expected_clip_ids=[0, 1, 2, 3])
-    with pytest.raises(ValueError, match="non-monotonic"):
-        validate_core_index_file(perm_path, expected_sha256=perm_sha)
+    with pytest.raises(ValueError, match="corpus-bound order proof"):
+        validate_core_index_file(perm_path, expected_sha256=perm_sha, require_order_binding=True)
 
     # Round-2 P0-3: omitted source_schedule_mode unifies to 'v1' across manifest, schedule & real sampler!
     nomode_cfg = _minimal_v2_cfg(core_index=str(core_path), core_sha256=core_sha)
@@ -2190,7 +2193,7 @@ def test_config_schedule_preservation_empty_cwd_and_public_cli_dispatch(
     assert cfg["schedule"]["progress_clock"] == "updates"
     assert cfg["schedule"]["min_entropy_start_frac"] == pytest.approx(0.25)
     bs = cfg["env"]["observations"]["critic"]["terms"]["body_support"]
-    assert bs["func"] == "flashmimic.tasks.critic_support.robot_body_support"
+    assert bs["func"] == "robot_body_support"
     assert bs["params"]["ground_geom_names"] == ["floor"]
 
     # Relative repo config name also resolves cleanly from empty CWD!

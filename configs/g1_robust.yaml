@@ -166,18 +166,18 @@ critic_observations:
       include_log_force: true
 
 reward_overrides:
-  reward.tracking_vr_5point.func: flashmimic.tasks.tensor_terms.tracking_wholebody_7point_multiscale_local
+  reward.tracking_vr_5point.func: tracking_wholebody_7point_multiscale_local
   reward.tracking_vr_5point.params.std_wide: 0.3
   reward.tracking_vr_5point.params.wide_fraction: 0.3
   reward.tracking_vr_5point.params.distal_std: 0.075
   reward.motion_anchor_displacement_xy.params.std: 0.2
-  reward.action_rate_l2.func: flashmimic.tasks.tensor_terms.sonic_residual_action_rate_l2
-  reward.feet_acc.func: flashmimic.tasks.tensor_terms.sonic_swing_gated_feet_acc_l2
+  reward.action_rate_l2.func: sonic_residual_action_rate_l2
+  reward.feet_acc.func: sonic_swing_gated_feet_acc_l2
   reward.feet_acc.weight: -2.5e-6
   reward.feet_acc.params.command_name: motion
   reward.feet_acc.params.vel_std: 0.8
   reward.upright_swing_foot_clearance_penalty:
-    func: flashmimic.tasks.tensor_terms.upright_swing_foot_clearance_penalty
+    func: upright_swing_foot_clearance_penalty
     weight: -2.5
     params:
       command_name: motion
@@ -196,7 +196,7 @@ reward_overrides:
       ext3d_weight: 0.5
       ext3d_margin: 0.03
   reward.limb_segment_direction_cosine:
-    func: flashmimic.tasks.tensor_terms.limb_segment_direction_cosine
+    func: limb_segment_direction_cosine
     weight: 1.0
     params:
       command_name: motion
@@ -205,7 +205,7 @@ reward_overrides:
   reward.joint_limit.params.reference_margin: 0.03
   reward.joint_limit.params.hard_limit_margin: 0.02
   reward.residual_action_acc_l2:
-    func: flashmimic.tasks.tensor_terms.sonic_residual_action_acc_l2
+    func: sonic_residual_action_acc_l2
     weight: -0.025
     params:
       action_clip_value: 20.0

@@ -569,7 +569,7 @@ def check_config(
                 params = _deep_merge(existing_params, override_params)
                 base_func = existing_bs.get("func")
                 terms["body_support"] = {
-                    "func": base_func if isinstance(base_func, str) and base_func.strip() else "flashmimic.tasks.critic_support.robot_body_support",
+                    "func": base_func if isinstance(base_func, str) and base_func.strip() else "robot_body_support",
                     "params": params,
                     "history_length": int(spec_entry.get("history_length", existing_bs.get("history_length", 4))),
                 }

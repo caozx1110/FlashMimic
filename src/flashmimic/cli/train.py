@@ -84,8 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help=(
-            "Optional SHA-256 hex digest of JSON-serialized core_index['eligible'] order, "
-            "binding a custom corpus manifest without integer source_clip_id entries"
+            "Optional extra integrity SHA-256 hex digest of JSON-serialized core_index['eligible'] "
+            "(does not substitute for corpus order binding via manifest source_clip_id, core_index "
+            "'clip_ids', or core_index 'manifest_sha256')"
         ),
     )
     p.add_argument(

@@ -37,6 +37,7 @@ python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_de
 flashmimic-train \
   --config configs/g1_default.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
   --core-index "$FLASHMIMIC_CORE_INDEX" \
   --progress-clock wall_clock \
   --seed 42 \
@@ -47,6 +48,7 @@ flashmimic-train \
   --config configs/g1_robust.yaml \
   --backend native \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
   --allow-uniform-fallback \
   --progress-clock updates \
   --max-updates 1000 \
@@ -77,7 +79,7 @@ assets = V2AssetSpec(
 
 ## Evaluation Protocols & Audit
 
-`flashmimic-eval` evaluates portable actor packs (`actor_ema.pt` / `actor_swa.pt`) or full learner checkpoints using native CPU MuJoCo (`--device cpu`) or batched GPU MJWarp (`--device cuda:0`, default `--device auto`), writing `summary.json`, `eval_summary.json`, `per_clip.csv`, and `clips.npz`:
+`flashmimic-eval` evaluates portable actor packs (`actor_ema.pt` / `actor_swa.pt`) or full learner checkpoints (Unitree G1 or EngineAI T800) using native CPU MuJoCo (`--device cpu`) or batched GPU MJWarp (`--device cuda:0`, default `--device auto`), measures actual compiled MuJoCo actuator PD/torque/armature/scale alignment against the canonical training contract, and writes `summary.json`, single-policy `eval_summary.json`, `per_clip.csv`, and `clips.npz`:
 
 ```bash
 # Automatic device selection (cuda:0 on GPU hosts, native CPU MuJoCo on CPU-only hosts)

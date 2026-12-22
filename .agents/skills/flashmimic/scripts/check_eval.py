@@ -67,6 +67,10 @@ def check_eval_report(
     if declared_unit is not None and declared_unit not in ("percent", "fraction"):
         errors.append(f"rate_unit must be 'percent' or 'fraction', got {declared_unit!r}")
     comparison_mode = str(report.get("comparison_mode", "ranking"))
+    if comparison_mode not in ("ranking", "single_policy"):
+        errors.append(
+            f"comparison_mode must be 'ranking' or 'single_policy', got {comparison_mode!r}"
+        )
 
     seen_seed_weight: set[tuple[str, str, str, str]] = set()
     actuator_profiles: set[str] = set()
@@ -216,8 +220,15 @@ def check_eval_report(
             cohort = row.get("cohort_scope", top_cohort)
             if not isinstance(cohort, Mapping):
                 errors.append(f"{prefix}: geometric error requires cohort_scope declaring full_corpus_survival and common_paired_error")
-            elif cohort.get("full_corpus_survival") is not True or cohort.get("common_paired_error") is not True:
-                errors.append(f"{prefix}: cohort_scope must declare both full_corpus_survival=true and common_paired_error=true")
+            elif comparison_mode == "ranking":
+                if cohort.get("full_corpus_survival") is not True or cohort.get("common_paired_error") is not True:
+                    errors.append(f"{prefix}: cohort_scope must declare both full_corpus_survival=true and common_paired_error=true")
+            else:
+                if (
+                    not isinstance(cohort.get("full_corpus_survival"), bool)
+                    or not isinstance(cohort.get("common_paired_error"), bool)
+                ):
+                    errors.append(f"{prefix}: cohort_scope must declare boolean full_corpus_survival and common_paired_error")
 
         grouped[(variant, protocol, wt_norm)].append(dict(row))
 
@@ -229,6 +240,13 @@ def check_eval_report(
 
     if len(actuator_profiles) > 1 and comparison_mode == "ranking" and top_pd_aligned is not True:
         errors.append(f"Multiple actuator profiles {sorted(actuator_profiles)} mixed in ranking report without pd_aligned=true")
+
+    distinct_variants = {v for v, _, _ in grouped}
+    if comparison_mode == "single_policy" and len(distinct_variants) > 1:
+        errors.append(
+            f"comparison_mode='single_policy' cannot mix multiple variants {sorted(distinct_variants)}; "
+            "use comparison_mode='ranking' with full_corpus_survival=true and common_paired_error=true."
+        )
 
     # Build authoritative per-(variant, protocol, weight_type) group summaries (recomputed from counts!).
     canonical_unit = declared_unit if declared_unit in ("fraction", "percent") else (

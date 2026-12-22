@@ -19,6 +19,7 @@ Executes:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import argparse
 import csv
 import hashlib
@@ -78,6 +79,80 @@ assert_zero_trust_imports()
 
 ROOT_Z_FAIL_M = 0.25
 GRAVITY_Z_FAIL = 0.80
+
+
+def _default_scene_xml() -> Path:
+    """Locate bundled scene_flashmimic.xml in both source checkouts and installed wheels."""
+    candidates = (
+        REPO_ROOT / "src/flashmimic/assets/g1/scene_flashmimic.xml",
+        SCRIPT_DIR.parent / "assets/g1/scene_flashmimic.xml",
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    try:
+        from importlib import resources
+
+        res = resources.files("flashmimic.assets.g1").joinpath("scene_flashmimic.xml")
+        res_path = Path(str(res))
+        if res_path.is_file():
+            return res_path
+    except Exception:
+        pass
+    return candidates[0]
+
+
+def verify_motion_pack_lookahead(
+    policy_dir: Path,
+    motion_manifest: Mapping[str, Any],
+    *,
+    ort_session: Any = None,
+) -> list[int]:
+    """Fail closed before simulation unless policy and motion-pack future_frame_offsets match 1:1."""
+    policy_offsets: list[int] | None = None
+    meta_path = policy_dir / "params" / "deploy_meta.yaml"
+    if meta_path.is_file():
+        meta_doc = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta_doc, Mapping):
+            raw = meta_doc.get("control_contract", {}).get("future_frame_offsets")
+            if isinstance(raw, list) and len(raw) == 10 and all(
+                not isinstance(x, bool) and isinstance(x, int) for x in raw
+            ):
+                policy_offsets = [int(x) for x in raw]
+    if policy_offsets is None and ort_session is not None:
+        custom_meta = getattr(ort_session.get_modelmeta(), "custom_metadata_map", {}) or {}
+        raw_meta = custom_meta.get("future_frame_offsets")
+        if raw_meta:
+            parsed = json.loads(raw_meta)
+            if isinstance(parsed, list) and len(parsed) == 10 and all(
+                not isinstance(x, bool) and isinstance(x, int) for x in parsed
+            ):
+                policy_offsets = [int(x) for x in parsed]
+    if policy_offsets is None:
+        raise ValueError(
+            f"Policy bundle {policy_dir} is missing valid control_contract.future_frame_offsets "
+            f"in {meta_path} (and ONNX custom metadata); refusing unverified Sim2Sim rollout."
+        )
+
+    raw_pack = motion_manifest.get("future_frame_offsets")
+    if (
+        not isinstance(raw_pack, list)
+        or len(raw_pack) != 10
+        or any(isinstance(x, bool) or not isinstance(x, int) for x in raw_pack)
+    ):
+        raise ValueError(
+            "Motion pack manifest.json is missing valid 10-element integer 'future_frame_offsets'; "
+            "refusing unverified Sim2Sim rollout."
+        )
+    pack_offsets = [int(x) for x in raw_pack]
+    if pack_offsets != policy_offsets:
+        raise ValueError(
+            f"Lookahead future_frame_offsets mismatch between policy ({policy_offsets}) and "
+            f"motion pack ({pack_offsets}). Re-export the motion pack with "
+            "`python deploy/export_motion_pack.py --source-manifest <manifest.json> "
+            "--run-config <config.json> --output-dir <dir>`."
+        )
+    return policy_offsets
 
 
 def sha256_file(path: Path) -> str:
@@ -574,8 +649,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--scene-xml",
         type=Path,
-        default=REPO_ROOT / "src/flashmimic/assets/g1/scene_flashmimic.xml",
-        help="Path to scene_flashmimic.xml",
+        default=_default_scene_xml(),
+        help="Path to scene_flashmimic.xml (defaults to the bundled package asset)",
     )
     parser.add_argument(
         "--mesh-dir",
@@ -632,6 +707,9 @@ def main(argv: list[str] | None = None) -> int:
 
     mj_contract = _verify_mujoco_model_contract(model, kp_sdk, kd_sdk)
     ort_session = _create_ort_session(policy_onnx)
+    verified_future_offsets = verify_motion_pack_lookahead(
+        policy_dir, manifest, ort_session=ort_session
+    )
 
     # Gate 3a: Run all curated clips in native CPU MuJoCo
     clip_results: list[dict[str, Any]] = []
@@ -777,6 +855,7 @@ def main(argv: list[str] | None = None) -> int:
         "zero_trust_verified_no_forbidden_imports": True,
         "forbidden_modules_checked": list(_FORBIDDEN_MODULES),
         "mujoco_contract": mj_contract,
+        "future_frame_offsets": verified_future_offsets,
         "sliding_friction": args.sliding_friction,
         "safety_guard_mode": args.safety_guard_mode,
         "policy_onnx_sha256": sha256_file(policy_onnx),

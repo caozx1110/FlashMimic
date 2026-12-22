@@ -242,10 +242,11 @@ def validate_core_index_file(
     expected_num_clips: int | None = None,
     expected_clip_ids: Sequence[int] | None = None,
     expected_clip_names: Sequence[str] | None = None,
+    expected_manifest_sha256: str | None = None,
     expected_eligible_sha256: str | None = None,
     require_order_binding: bool = False,
 ) -> dict[str, Any]:
-    """Verify core index existence, SHA-256, eligible/core semantics, and clip-ID order binding."""
+    """Verify core index existence, SHA-256, eligible/core semantics, and corpus-bound order proofs."""
     idx_path = Path(path).expanduser().resolve()
     if not idx_path.is_file():
         raise FileNotFoundError(f"source_core_index not found: {idx_path}")
@@ -284,12 +285,32 @@ def validate_core_index_file(
     ).hexdigest()
     if expected_eligible_sha256 is not None:
         exp_ord = expected_eligible_sha256.strip().lower()
+        if not _SHA256_RE.match(exp_ord):
+            raise ValueError(f"Invalid expected_eligible_sha256 format: {expected_eligible_sha256!r}")
         if eligible_order_sha != exp_ord:
             raise ValueError(
                 f"source_core_index eligible clip-ID order digest mismatch: expected {exp_ord}, got {eligible_order_sha}"
             )
+
     doc_clip_names = doc.get("clip_ids")
-    names_bound = False
+    if doc_clip_names is not None:
+        if (
+            not isinstance(doc_clip_names, list)
+            or any(not isinstance(x, str) or not x for x in doc_clip_names)
+            or len(doc_clip_names) != len(eligible)
+            or len(set(doc_clip_names)) != len(doc_clip_names)
+        ):
+            raise ValueError(
+                f"source_core_index 'clip_ids' must be a list of {len(eligible)} unique non-empty strings: {idx_path}"
+            )
+
+    doc_manifest_sha = doc.get("manifest_sha256")
+    if doc_manifest_sha is not None:
+        if not isinstance(doc_manifest_sha, str) or not _SHA256_RE.match(doc_manifest_sha.strip().lower()):
+            raise ValueError(f"source_core_index 'manifest_sha256' has invalid SHA-256 format: {idx_path}")
+
+    # Independently check EVERY available corpus-order proof (no short-circuiting so dual-evidence conflicts always fail!).
+    corpus_proof_verified = False
     if expected_clip_ids is not None:
         exp_ids = [int(x) for x in expected_clip_ids]
         if eligible != exp_ids:
@@ -297,40 +318,37 @@ def validate_core_index_file(
                 f"source_core_index 'eligible' clip-ID order does not match training corpus manifest order "
                 f"(first mismatch or length {len(eligible)} vs {len(exp_ids)}): {idx_path}"
             )
-    elif expected_clip_names is not None and doc_clip_names is not None:
-        if (
-            not isinstance(doc_clip_names, list)
-            or any(not isinstance(x, str) or not x for x in doc_clip_names)
-            or len(doc_clip_names) != len(eligible)
-        ):
-            raise ValueError(
-                f"source_core_index 'clip_ids' must be a list of {len(eligible)} non-empty strings: {idx_path}"
-            )
+        corpus_proof_verified = True
+
+    if expected_clip_names is not None and doc_clip_names is not None:
         exp_names = [str(x) for x in expected_clip_names]
         if doc_clip_names != exp_names:
             raise ValueError(
                 f"source_core_index 'clip_ids' string order does not match training corpus manifest order "
                 f"(length {len(doc_clip_names)} vs {len(exp_names)}): {idx_path}"
             )
-        names_bound = True
-    elif expected_eligible_sha256 is None:
-        if require_order_binding:
+        corpus_proof_verified = True
+
+    if expected_manifest_sha256 is not None and doc_manifest_sha is not None:
+        exp_msha = expected_manifest_sha256.strip().lower()
+        if not _SHA256_RE.match(exp_msha):
+            raise ValueError(f"Invalid expected_manifest_sha256 format: {expected_manifest_sha256!r}")
+        if doc_manifest_sha.strip().lower() != exp_msha:
             raise ValueError(
-                f"Binding source_core_index ({idx_path}) to a training corpus requires explicit "
-                "assets.corpus_clip_ids, integer source_clip_id entries in manifest.json, "
-                "matching string 'clip_ids' in core_index.json, or assets.expected_eligible_sha256; "
-                "monotonic IDs alone do not prove corpus alignment."
+                f"source_core_index 'manifest_sha256' ({doc_manifest_sha.strip().lower()}) "
+                f"does not match training manifest SHA-256 ({exp_msha}): {idx_path}"
             )
-        if eligible != sorted(eligible):
-            raise ValueError(
-                f"source_core_index 'eligible' has non-monotonic clip-ID order ({eligible[:6]}...); "
-                "bind assets.corpus_clip_ids / motion_manifest_path or expected_eligible_sha256 to prove corpus alignment."
-            )
-    if expected_clip_names is not None and doc_clip_names is not None and not names_bound:
-        if not isinstance(doc_clip_names, list) or doc_clip_names != [str(x) for x in expected_clip_names]:
-            raise ValueError(
-                f"source_core_index 'clip_ids' string order disagrees with manifest clip IDs: {idx_path}"
-            )
+        corpus_proof_verified = True
+
+    if require_order_binding and not corpus_proof_verified:
+        raise ValueError(
+            f"Binding source_core_index ({idx_path}) to a training corpus requires corpus-bound order proof "
+            "(assets.corpus_clip_ids, integer source_clip_id entries in manifest.json, matching string 'clip_ids' "
+            "in core_index.json, or matching 'manifest_sha256' in core_index.json); "
+            "monotonic IDs alone do not prove corpus alignment and a self-derived expected_eligible_sha256 "
+            "cannot substitute for corpus-bound order proof."
+        )
+
     pos = {int(src_id): idx for idx, src_id in enumerate(eligible)}
     core_positions = [pos[int(c)] for c in core]
     return {
@@ -440,7 +458,7 @@ def merge_v2_overlay(
             params.setdefault("sensor_cfg", {"name": "contact_forces"})
             base_func = existing_bs.get("func")
             terms["body_support"] = {
-                "func": base_func if isinstance(base_func, str) and base_func.strip() else "flashmimic.tasks.critic_support.robot_body_support",
+                "func": base_func if isinstance(base_func, str) and base_func.strip() else "robot_body_support",
                 "params": params,
                 "history_length": int(spec_entry.get("history_length", existing_bs.get("history_length", 4))),
             }
@@ -1775,7 +1793,13 @@ def _build_verified_sampler(
 
     excl_arg = _configured_exclusions(resolved) or None
     frozen_mode = resolved.schedule_config.sampler_schedule_mode or "v1"
-    manifest_names = _extract_manifest_clip_names(assets.motion_manifest_path) if corpus_clip_ids is None else None
+    # Always keep manifest clip names and SHA-256 even when integer corpus_clip_ids exist so dual-evidence conflicts fail closed.
+    manifest_names = _extract_manifest_clip_names(assets.motion_manifest_path)
+    manifest_sha256: str | None = None
+    if assets.motion_manifest_path is not None:
+        mpath = Path(assets.motion_manifest_path).expanduser()
+        if mpath.is_file():
+            manifest_sha256 = hashlib.sha256(mpath.read_bytes()).hexdigest()
 
     if resolved.effective_sampler == "FlatTerrainMixedSampling":
         assert assets.flat_clip_count is not None and assets.flat_total_frames is not None
@@ -1800,6 +1824,7 @@ def _build_verified_sampler(
                 expected_num_clips=len(flat_ends),
                 expected_clip_ids=flat_clip_ids,
                 expected_clip_names=flat_clip_names,
+                expected_manifest_sha256=manifest_sha256 if len(flat_ends) == len(ends) else None,
                 expected_eligible_sha256=assets.expected_eligible_sha256,
                 require_order_binding=True,
             )
@@ -1827,6 +1852,7 @@ def _build_verified_sampler(
             expected_num_clips=len(ends),
             expected_clip_ids=corpus_clip_ids,
             expected_clip_names=manifest_names,
+            expected_manifest_sha256=manifest_sha256,
             expected_eligible_sha256=assets.expected_eligible_sha256,
             require_order_binding=True,
         )

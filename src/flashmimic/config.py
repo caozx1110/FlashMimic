@@ -329,7 +329,7 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
                 "func": (
                     base_func
                     if isinstance(base_func, str) and base_func.strip()
-                    else "flashmimic.tasks.critic_support.robot_body_support"
+                    else "robot_body_support"
                 ),
                 "params": params,
                 "history_length": int(spec.get("history_length", existing_bs.get("history_length", 4))),

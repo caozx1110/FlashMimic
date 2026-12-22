@@ -11,6 +11,7 @@ and emitting both ``summary.json`` and ``eval_summary.json`` (directly verifiabl
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from functools import lru_cache
 import json
 import math
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import mujoco
 import numpy as np
@@ -43,7 +45,7 @@ from flashmimic.evaluation.protocols import (
     quat_apply_inverse,
     strict_failure_terms,
 )
-from flashmimic.robots import G1, RobotSpec, from_cfg
+from flashmimic.robots import G1, T800, RobotSpec, from_cfg
 from flashmimic.runtime import apply_runtime_config
 from flashmimic.utils import atomic_json, sha256_file
 from flashmimic_v2.motion import _validate_store_manifest_binding, pack
@@ -129,6 +131,172 @@ def _normalize_weight_type(checkpoint_metadata: Mapping[str, Any] | None) -> str
     return "raw"
 
 
+@lru_cache(maxsize=4)
+def _canonical_training_actuator_contract(robot_name: str) -> dict[str, Any] | None:
+    """Compile the in-repo canonical training XML headlessly to extract exact PD/torque/armature/order."""
+    assets_root = Path(__file__).resolve().parents[1] / "assets"
+    if robot_name == G1.name:
+        xml_src = assets_root / "g1" / "g1_flashmimic.xml"
+        if not xml_src.is_file():
+            return None
+        root = ET.parse(xml_src).getroot()
+        for asset in list(root.findall("asset")):
+            for mesh in list(asset.findall("mesh")):
+                asset.remove(mesh)
+        for parent in root.iter():
+            for child in list(parent):
+                if child.tag == "geom" and child.get("class") == "visual":
+                    parent.remove(child)
+        ref_m = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        spec = G1
+    elif robot_name == T800.name:
+        xml_src = assets_root / "t800" / "t800_sonic.xml"
+        if not xml_src.is_file():
+            return None
+        root = ET.parse(xml_src).getroot()
+        asset = root.find("asset")
+        if asset is not None:
+            for inc in list(asset.findall("include")):
+                asset.remove(inc)
+            for mesh in list(asset.findall("mesh")):
+                asset.remove(mesh)
+        for parent in root.iter():
+            for child in list(parent):
+                if child.tag == "geom" and child.get("class") == "visual":
+                    parent.remove(child)
+        actuators = ET.SubElement(root, "actuator")
+        for name, kp, kd, limit in zip(T800.joints, T800.kp, T800.kd, T800.efforts, strict=True):
+            ET.SubElement(
+                actuators,
+                "position",
+                name=name,
+                joint=name,
+                kp=str(kp),
+                kv=str(kd),
+                forcerange=f"{-limit} {limit}",
+            )
+        ref_m = mujoco.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        spec = T800
+    else:
+        return None
+
+    dof = spec.dof
+    joint_order = tuple(ref_m.joint(int(j)).name for j in ref_m.actuator_trnid[:dof, 0])
+    scale_by_joint = dict(zip(spec.policy, spec.scales, strict=True))
+    return {
+        "joint_order": joint_order,
+        "kp": np.asarray(ref_m.actuator_gainprm[:dof, 0], dtype=np.float64).copy(),
+        "kd": np.asarray(-ref_m.actuator_biasprm[:dof, 2], dtype=np.float64).copy(),
+        "forcerange": np.asarray(ref_m.actuator_forcerange[:dof], dtype=np.float64).copy(),
+        "armature": np.asarray(ref_m.dof_armature[6 : 6 + dof], dtype=np.float64).copy(),
+        "action_scale": np.asarray([float(scale_by_joint[j]) for j in spec.joints], dtype=np.float64),
+        "timestep": 0.005,
+    }
+
+
+def _audit_actuator_pd_alignment(
+    m: mujoco.MjModel,
+    cfg: Mapping[str, Any],
+    *,
+    spec: RobotSpec,
+) -> dict[str, Any]:
+    """Measure loaded MuJoCo Kp/Kd/forcerange/armature/action_scale/joint_order against canonical training contract."""
+    ref = _canonical_training_actuator_contract(spec.name)
+    if ref is None:
+        return {
+            "profile": f"{spec.name}_unverified",
+            "pd_aligned": False,
+            "verified": False,
+            "checked_fields": [],
+            "mismatches": [f"No canonical training actuator reference available for {spec.name!r}"],
+        }
+
+    dof = spec.dof
+    mismatches: list[str] = []
+    if (m.nq, m.nv, m.nu) != (7 + dof, 6 + dof, dof):
+        mismatches.append(
+            f"model dims (nq={m.nq}, nv={m.nv}, nu={m.nu}) != expected ({7 + dof}, {6 + dof}, {dof})"
+        )
+    else:
+        trnid = np.asarray(m.actuator_trnid[:dof, 0], dtype=np.int64)
+        actual_order = tuple(m.joint(int(j)).name for j in trnid)
+        if actual_order != ref["joint_order"] or not np.array_equal(trnid, np.arange(1, dof + 1)):
+            mismatches.append(f"joint/actuator order mismatch: got {actual_order[:4]}...")
+
+        actual_kp = np.asarray(m.actuator_gainprm[:dof, 0], dtype=np.float64)
+        actual_kd = np.asarray(-m.actuator_biasprm[:dof, 2], dtype=np.float64)
+        actual_fr = np.asarray(m.actuator_forcerange[:dof], dtype=np.float64)
+        actual_arm = np.asarray(m.dof_armature[6 : 6 + dof], dtype=np.float64)
+
+        for idx, jname in enumerate(spec.joints):
+            if not math.isclose(actual_kp[idx], ref["kp"][idx], rel_tol=1e-4, abs_tol=1e-3):
+                mismatches.append(f"{jname}: kp={actual_kp[idx]:.6g} != expected {ref['kp'][idx]:.6g}")
+            if not math.isclose(actual_kd[idx], ref["kd"][idx], rel_tol=1e-4, abs_tol=1e-3):
+                mismatches.append(f"{jname}: kd={actual_kd[idx]:.6g} != expected {ref['kd'][idx]:.6g}")
+            if not (
+                math.isclose(actual_fr[idx, 0], ref["forcerange"][idx, 0], rel_tol=1e-4, abs_tol=1e-3)
+                and math.isclose(actual_fr[idx, 1], ref["forcerange"][idx, 1], rel_tol=1e-4, abs_tol=1e-3)
+            ):
+                mismatches.append(
+                    f"{jname}: forcerange={actual_fr[idx].tolist()} != expected {ref['forcerange'][idx].tolist()}"
+                )
+            if not math.isclose(actual_arm[idx], ref["armature"][idx], rel_tol=1e-4, abs_tol=1e-5):
+                mismatches.append(
+                    f"{jname}: armature={actual_arm[idx]:.6g} != expected {ref['armature'][idx]:.6g}"
+                )
+
+    if not math.isclose(float(m.opt.timestep), float(ref["timestep"]), rel_tol=0.0, abs_tol=1e-6):
+        mismatches.append(f"sim timestep={float(m.opt.timestep):.6g} != expected {ref['timestep']:.6g}")
+
+    action_cfg = cfg.get("env", {}).get("actions", {}).get("joint_pos", {})
+    raw_scale = action_cfg.get("scale")
+    act_names = list(action_cfg.get("actuator_names") or [])
+    if tuple(act_names) != spec.joints:
+        mismatches.append("config actuator_names do not match RobotSpec joint order")
+    elif isinstance(raw_scale, Mapping):
+        for idx, jname in enumerate(spec.joints):
+            if jname not in raw_scale:
+                mismatches.append(f"{jname}: missing action scale in config")
+                continue
+            sc = float(raw_scale[jname])
+            if not math.isclose(sc, float(ref["action_scale"][idx]), rel_tol=1e-4, abs_tol=1e-4):
+                mismatches.append(
+                    f"{jname}: action_scale={sc:.6g} != expected {ref['action_scale'][idx]:.6g}"
+                )
+    elif isinstance(raw_scale, (list, tuple)) and len(raw_scale) == dof:
+        for idx, jname in enumerate(spec.joints):
+            sc = float(raw_scale[idx])
+            if not math.isclose(sc, float(ref["action_scale"][idx]), rel_tol=1e-4, abs_tol=1e-4):
+                mismatches.append(
+                    f"{jname}: action_scale={sc:.6g} != expected {ref['action_scale'][idx]:.6g}"
+                )
+    else:
+        mismatches.append(f"invalid config action scale structure: {type(raw_scale).__name__}")
+
+    try:
+        spec.resolve_vff(action_cfg.get("reference_velocity_feedforward"))
+    except Exception as exc:
+        mismatches.append(f"invalid reference_velocity_feedforward: {exc}")
+
+    aligned = len(mismatches) == 0
+    return {
+        "profile": f"{spec.name}_native_pd" if aligned else f"{spec.name}_unaligned_pd",
+        "pd_aligned": aligned,
+        "verified": True,
+        "checked_fields": [
+            "joint_order",
+            "kp",
+            "kd",
+            "forcerange",
+            "armature",
+            "action_scale",
+            "vff",
+            "timestep",
+        ],
+        "mismatches": mismatches,
+    }
+
+
 def _build_check_eval_summary(
     *,
     protocol: str,
@@ -142,8 +310,11 @@ def _build_check_eval_summary(
     gmt_macro: Mapping[str, float],
     root_drift_m: float,
     manifest_sha256: str | None,
+    actuator_alignment: Mapping[str, Any] | None = None,
+    manifest_total_clips: int | None = None,
+    formal_complete: bool = False,
 ) -> dict[str, Any]:
-    """Build ``eval_summary.json`` directly matching ``check_eval.py --require-pd-aligned``."""
+    """Build honest single-policy ``eval_summary.json`` verifiable by ``check_eval.py``."""
     variant = (
         str(checkpoint_metadata.get("variant"))
         if isinstance(checkpoint_metadata, Mapping) and checkpoint_metadata.get("variant")
@@ -153,8 +324,39 @@ def _build_check_eval_summary(
     pass_rate = round(100.0 * float(passed_count) / float(total_clips), 4)
     mpjpe_l_mm = round(float(gmt_macro["mpjpe_l_mm"]), 4)
     drift_mm = round(float(root_drift_m) * 1000.0, 4)
-    act_profile = f"{robot_name}_native_pd"
-    cohort_scope = {"full_corpus_survival": True, "common_paired_error": True}
+
+    if isinstance(actuator_alignment, Mapping) and actuator_alignment:
+        act_align = dict(actuator_alignment)
+        pd_aligned = bool(act_align.get("pd_aligned", False))
+        act_align["pd_aligned"] = pd_aligned
+        act_align.setdefault(
+            "profile",
+            f"{robot_name}_native_pd" if pd_aligned else f"{robot_name}_unaligned_pd",
+        )
+    else:
+        pd_aligned = False
+        act_align = {
+            "profile": f"{robot_name}_unverified",
+            "pd_aligned": False,
+            "verified": False,
+            "mismatches": ["No compiled MuJoCo model was audited for actuator PD alignment"],
+        }
+
+    is_full_corpus = bool(
+        formal_complete
+        and unresolved_count == 0
+        and manifest_total_clips is not None
+        and int(total_clips) == int(manifest_total_clips)
+    )
+    cohort_scope = {
+        "full_corpus_survival": is_full_corpus,
+        "common_paired_error": False,
+        "evaluated_clips": int(total_clips),
+        "manifest_total_clips": (
+            int(manifest_total_clips) if manifest_total_clips is not None else None
+        ),
+        "completed_clips": int(passed_count),
+    }
     row = {
         "variant": variant,
         "protocol": protocol,
@@ -168,8 +370,8 @@ def _build_check_eval_summary(
         "pass_rate": pass_rate,
         "mpjpe_l_mm": mpjpe_l_mm,
         "drift_mm": drift_mm,
-        "pd_aligned": True,
-        "actuator_alignment": {"profile": act_profile, "pd_aligned": True},
+        "pd_aligned": pd_aligned,
+        "actuator_alignment": act_align,
         "cohort_scope": cohort_scope,
     }
     return {
@@ -177,9 +379,9 @@ def _build_check_eval_summary(
         "manifest_sha256": manifest_sha256,
         "same_frame_aligned": True,
         "rate_unit": "percent",
-        "comparison_mode": "ranking",
-        "pd_aligned": True,
-        "actuator_alignment": {"profile": act_profile, "pd_aligned": True},
+        "comparison_mode": "single_policy",
+        "pd_aligned": pd_aligned,
+        "actuator_alignment": act_align,
         "cohort_scope": cohort_scope,
         "rows": [row],
         "summary": [
@@ -339,6 +541,7 @@ class _CpuMujocoEvalEnv:
         self.device = torch.device("cpu")
         self.num_envs = int(len(clip_lengths))
         self._m = mujoco.MjModel.from_xml_path(str(xml_path))
+        self.mj_model = self._m
         self._datas = [mujoco.MjData(self._m) for _ in range(self.num_envs)]
         self._body_ids = np.array([self._m.body(b).id for b in spec.bodies], dtype=np.int64)
         self._substeps = max(
@@ -528,6 +731,8 @@ class _CpuMujocoEvalEnv:
             d.ctrl[:dof] = target
             for _ in range(self._substeps):
                 mujoco.mj_step(self._m, d)
+            # Refresh xpos/xquat to match post-step qpos (eliminates 1-substep FK lag from mj_step1/mj_step2).
+            mujoco.mj_kinematics(self._m, d)
             last = int(self._clip_ends[i] - 1)
             if self._frames[i] < last:
                 self._frames[i] += 1
@@ -548,7 +753,7 @@ class _CpuMujocoEvalEnv:
 
 
 class _MjwarpDirectEvalEnv:
-    """Deterministic batched GPU MJWarp evaluation adapter backed by ``flashmimic_v2.sim.Engine``."""
+    """Deterministic batched MJWarp evaluation adapter backed by ``flashmimic_v2.sim.Engine``."""
 
     def __init__(
         self,
@@ -560,18 +765,46 @@ class _MjwarpDirectEvalEnv:
         spec: RobotSpec,
         device: torch.device,
     ) -> None:
+        import warp as wp
+
         from flashmimic_v2.sim import Engine, model as build_sim_model
 
+        wp.init()
         self.spec = spec
         self.device = device
         self.num_envs = int(len(clip_lengths))
         self._clip_lengths = np.asarray(clip_lengths, dtype=np.int64)
         self._ends = np.cumsum(self._clip_lengths, dtype=np.int64)
-        ref_gpu = torch.from_numpy(np.ascontiguousarray(ref_np, dtype=np.float32)).to(device=device)
-        m, drive = build_sim_model(xml_path, cfg["env"]["actions"]["joint_pos"], spec=spec)
-        eval_cfg = OmegaConf.to_container(OmegaConf.create(cfg), resolve=True)
-        eval_cfg["algo"]["num_envs"] = self.num_envs
-        self._engine = Engine(m, drive, ref_gpu, self._ends, eval_cfg, train=False, spec=spec)
+        ref_dev = torch.from_numpy(np.ascontiguousarray(ref_np, dtype=np.float32)).to(device=device)
+
+        env_cfg = cfg["env"]
+        action_cfg = env_cfg["actions"]["joint_pos"]
+        motion_params = env_cfg["commands"]["motion"]["params"]
+        v2_cfg = cfg.get("flashmimic_v2") or {}
+        raw_offsets = motion_params.get("future_frame_offsets") or v2_cfg.get("future_frame_offsets")
+        vff = spec.resolve_vff(action_cfg.get("reference_velocity_feedforward"))
+        seed = int(env_cfg.get("seed", 7))
+        njmax = int(env_cfg.get("mjwarp_njmax") or v2_cfg.get("mjwarp_njmax") or 768)
+        nconmax = int(env_cfg.get("mjwarp_nconmax") or v2_cfg.get("mjwarp_nconmax") or 64)
+
+        m, drive = build_sim_model(xml_path, action_cfg, spec=spec)
+        self.mj_model = m
+        self._wp = wp
+        with wp.ScopedDevice(str(device)):
+            self._engine = Engine(
+                m,
+                drive,
+                ref_dev,
+                self._ends,
+                n=self.num_envs,
+                train=False,
+                seed=seed,
+                njmax=njmax,
+                nconmax=nconmax,
+                future_offsets=raw_offsets,
+                spec=spec,
+                vff=vff,
+            )
         self._body_ids_t = self._engine.ids.long()
         self.command = SimpleNamespace(
             cfg=SimpleNamespace(body_names=spec.bodies),
@@ -613,7 +846,8 @@ class _MjwarpDirectEvalEnv:
     def reset(self, *, seed: int | None = None, env_ids: torch.Tensor | None = None) -> None:
         del seed
         if env_ids is None:
-            self._engine.reset()
+            with self._wp.ScopedDevice(str(self.device)):
+                self._engine.reset()
         self._sync_command()
         self.state = SimpleNamespace(
             obs={"obs": self._engine.obs.clone()},
@@ -623,9 +857,10 @@ class _MjwarpDirectEvalEnv:
         )
 
     def step(self, action: torch.Tensor) -> Any:
-        self._engine.units.copy_(action.to(device=self.device, dtype=torch.float32))
-        self._engine.step()
-        self._engine.check()
+        with self._wp.ScopedDevice(str(self.device)):
+            self._engine.units.copy_(action.to(device=self.device, dtype=torch.float32))
+            self._engine.step()
+            self._engine.check()
         self._sync_command()
         self.state = SimpleNamespace(
             obs={"obs": self._engine.obs.clone()},
@@ -657,6 +892,8 @@ def run_evaluation_rollout(
     manifest_sha256: str | None = None,
     start_monotonic: float | None = None,
     spec: RobotSpec = G1,
+    actuator_alignment: Mapping[str, Any] | None = None,
+    manifest_total_clips: int | None = None,
 ) -> dict[str, Any]:
     """Execute a post-step same-frame aligned evaluation rollout and write summary/eval_summary/CSV/NPZ.
 
@@ -964,6 +1201,9 @@ def run_evaluation_rollout(
         gmt_macro=gmt_macro,
         root_drift_m=float(geom_means[0]),
         manifest_sha256=manifest_sha256,
+        actuator_alignment=actuator_alignment,
+        manifest_total_clips=manifest_total_clips,
+        formal_complete=formal_complete,
     )
 
     atomic_json(out / "summary.json", summary)
@@ -1155,6 +1395,9 @@ def evaluate_policy(
     else:
         env = _CpuMujocoEvalEnv(eval_xml, ref_np, clip_lengths, cfg_resolved, spec=spec)
 
+    actuator_alignment = _audit_actuator_pd_alignment(env.mj_model, cfg_resolved, spec=spec)
+    protocol_metadata["actuator_alignment"] = actuator_alignment
+
     try:
         return run_evaluation_rollout(
             env=env,
@@ -1173,6 +1416,8 @@ def evaluate_policy(
             manifest_sha256=sha256_file(manifest_file),
             start_monotonic=start,
             spec=spec,
+            actuator_alignment=actuator_alignment,
+            manifest_total_clips=total_clips,
         )
     finally:
         env.close()

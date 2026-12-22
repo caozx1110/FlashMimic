@@ -72,10 +72,18 @@ _STORE_KEYS = (
 )
 
 
+def _sha256_file_stream(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _validate_store_manifest_binding(
     store: Path, manifest: Path, spec: RobotSpec
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Verify mmap store metadata & arrays match manifest.json SHA-256, frame_count, and RobotSpec shapes."""
+    """Verify mmap store metadata & consumed arrays match manifest.json SHA-256, digests, dtypes, and shapes."""
     meta_path = store / "metadata.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"Motion store metadata.json not found: {meta_path}")
@@ -128,22 +136,63 @@ def _validate_store_manifest_binding(
         "joint_pos": (total, dof),
         "joint_vel": (total, dof),
     }
-    meta_fields = meta.get("fields") if isinstance(meta.get("fields"), dict) else {}
+    meta_fields = meta.get("fields")
+    if not isinstance(meta_fields, dict):
+        raise ValueError(f"Motion store metadata missing required 'fields' mapping: {meta_path}")
     arrays: dict[str, np.ndarray] = {}
     for k in _STORE_KEYS:
-        arr_path = store / "arrays" / f"{k}.npy"
+        entry = meta_fields.get(k)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Motion store metadata missing field entry for {k!r}: {meta_path}")
+        expected_sha = entry.get("sha256")
+        if (
+            not isinstance(expected_sha, str)
+            or len(expected_sha.strip()) != 64
+            or any(c not in "0123456789abcdef" for c in expected_sha.strip().lower())
+        ):
+            raise ValueError(
+                f"Motion store metadata missing valid 64-hex sha256 for field {k!r}: {meta_path}"
+            )
+        if entry.get("dtype") != "float32":
+            raise ValueError(
+                f"Motion store metadata field {k!r} dtype must be 'float32', got {entry.get('dtype')!r}"
+            )
+        if "order" in entry and entry["order"] != "C":
+            raise ValueError(
+                f"Motion store metadata field {k!r} order must be 'C', got {entry['order']!r}"
+            )
+        raw_rel = entry.get("path", f"arrays/{k}.npy")
+        if not isinstance(raw_rel, str) or not raw_rel.strip():
+            raise ValueError(f"Motion store metadata field {k!r} has invalid path {raw_rel!r}")
+        rel_path = Path(raw_rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(f"Motion store array path escapes store directory: {raw_rel!r}")
+        arr_path = store / rel_path
         if not arr_path.is_file():
             raise FileNotFoundError(f"Motion store array missing: {arr_path}")
-        arr = np.load(arr_path, mmap_mode="r")
+        actual_sha = _sha256_file_stream(arr_path)
+        if actual_sha != expected_sha.strip().lower():
+            raise ValueError(
+                f"Motion store array {k!r} SHA-256 mismatch for {arr_path}: "
+                f"metadata expects {expected_sha.strip().lower()}, got {actual_sha}"
+            )
+        arr = np.load(arr_path, mmap_mode="r", allow_pickle=False)
+        if arr.dtype != np.float32:
+            raise ValueError(
+                f"Motion store array {k!r} dtype {arr.dtype} != float32: {arr_path}"
+            )
+        if not arr.flags.c_contiguous:
+            raise ValueError(
+                f"Motion store array {k!r} must be C-contiguous: {arr_path}"
+            )
         if tuple(arr.shape) != expected_shapes[k]:
             raise ValueError(
                 f"Motion store array {k!r} shape {tuple(arr.shape)} != expected {expected_shapes[k]}"
             )
-        if k in meta_fields and isinstance(meta_fields[k], dict) and "shape" in meta_fields[k]:
-            if list(arr.shape) != list(meta_fields[k]["shape"]):
-                raise ValueError(
-                    f"Motion store array {k!r} shape {list(arr.shape)} != metadata fields shape {meta_fields[k]['shape']}"
-                )
+        if "shape" in entry and list(arr.shape) != list(entry["shape"]):
+            raise ValueError(
+                f"Motion store array {k!r} shape {list(arr.shape)} != metadata fields shape {entry['shape']}"
+            )
         arrays[k] = arr
     return ends, arrays
 

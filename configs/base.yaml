@@ -472,84 +472,84 @@ env:
       enable_corruption: true
       terms:
         base_ang_vel:
-          func: flashmimic.tasks.tensor_observations.sonic_base_ang_vel
+          func: sonic_base_ang_vel
           params: {command_name: motion}
           history_length: 10
           noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.2, n_max: 0.2}
         joint_pos:
-          func: flashmimic.tasks.tensor_observations.sonic_joint_pos_rel
+          func: sonic_joint_pos_rel
           params: {command_name: motion}
           history_length: 10
           noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.01, n_max: 0.01}
         joint_vel:
-          func: flashmimic.tasks.tensor_observations.sonic_joint_vel_rel
+          func: sonic_joint_vel_rel
           params: {command_name: motion}
           history_length: 10
           noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.5, n_max: 0.5}
         actions:
-          func: flashmimic.tasks.tensor_observations.sonic_last_action
+          func: sonic_last_action
           history_length: 10
         gravity_dir:
-          func: flashmimic.tasks.tensor_observations.sonic_projected_gravity
+          func: sonic_projected_gravity
           params: {command_name: motion}
           history_length: 10
           noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
         root_rotation:
-          func: flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation
+          func: supermimic_root_relative_rotation
           params: {command_name: motion}
           history_length: 10
           noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
         reference_joint_pos:
-          func: flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos
+          func: supermimic_reference_joint_pos
           params: {command_name: motion}
         goal:
-          func: flashmimic.tasks.tensor_observations.supermimic_goal
+          func: supermimic_goal
           params: {command_name: motion}
     critic:
       terms:
         goal:
-          func: flashmimic.tasks.tensor_observations.supermimic_goal
+          func: supermimic_goal
           params: {command_name: motion}
         motion_anchor_pos_b:
-          func: flashmimic.tasks.tensor_observations.motion_anchor_pos_b
+          func: motion_anchor_pos_b
           params: {command_name: motion}
         motion_anchor_ori_b:
-          func: flashmimic.tasks.tensor_observations.motion_anchor_ori_b
+          func: motion_anchor_ori_b
           params: {command_name: motion}
         body_pos:
-          func: flashmimic.tasks.tensor_observations.robot_body_pos_b
+          func: robot_body_pos_b
           params: {command_name: motion}
         body_ori:
-          func: flashmimic.tasks.tensor_observations.robot_body_ori_b
+          func: robot_body_ori_b
           params: {command_name: motion}
         base_lin_vel:
-          func: flashmimic.tasks.tensor_observations.sonic_base_lin_vel
+          func: sonic_base_lin_vel
           params: {command_name: motion}
           history_length: 10
         base_ang_vel:
-          func: flashmimic.tasks.tensor_observations.sonic_base_ang_vel
+          func: sonic_base_ang_vel
           params: {command_name: motion}
           history_length: 10
         joint_pos:
-          func: flashmimic.tasks.tensor_observations.sonic_joint_pos_rel
+          func: sonic_joint_pos_rel
           params: {command_name: motion}
           history_length: 10
         joint_vel:
-          func: flashmimic.tasks.tensor_observations.sonic_joint_vel_rel
+          func: sonic_joint_vel_rel
           params: {command_name: motion}
           history_length: 10
         actions:
-          func: flashmimic.tasks.tensor_observations.sonic_last_action
+          func: sonic_last_action
           history_length: 10
         gravity_dir:
-          func: flashmimic.tasks.tensor_observations.sonic_projected_gravity
+          func: sonic_projected_gravity
           params: {command_name: motion}
           history_length: 10
         displacement_error:
-          func: flashmimic.tasks.tensor_terms.motion_anchor_displacement_error
+          func: motion_anchor_displacement_error
           params: {term_name: motion_anchor_displacement_xy, std: 0.1}
         body_support:
-          func: flashmimic.tasks.critic_support.robot_body_support
+          func: robot_body_support
           history_length: 4
           params:
             body_names:
@@ -580,7 +580,7 @@ env:
     tokenizer:
       terms:
         tokenizer:
-          func: flashmimic.tasks.tensor_observations.sonic_tokenizer_observation
+          func: sonic_tokenizer_observation
           params: {command_name: motion}
   actions:
     joint_pos:
@@ -746,7 +746,7 @@ reward:
     weight: 1.0
     params: {command_name: motion, std: 3.14}
   tracking_vr_5point:
-    func: flashmimic.tasks.tensor_terms.tracking_wholebody_7point_multiscale_local
+    func: tracking_wholebody_7point_multiscale_local
     weight: 2.0
     params:
       command_name: motion
@@ -755,14 +755,14 @@ reward:
       wide_fraction: 0.3
       distal_std: 0.075
   anti_shake:
-    func: flashmimic.tasks.tensor_terms.anti_shake_ang_vel
+    func: anti_shake_ang_vel
     weight: 0.0
     params:
       command_name: motion
       body_names: [left_wrist_yaw_link, right_wrist_yaw_link]
       threshold: 1.5
   feet_acc:
-    func: flashmimic.tasks.tensor_terms.sonic_swing_gated_feet_acc_l2
+    func: sonic_swing_gated_feet_acc_l2
     weight: -2.5e-06
     params:
       asset_cfg:
@@ -776,11 +776,11 @@ reward:
       command_name: motion
       vel_std: 0.8
   action_rate_l2:
-    func: flashmimic.tasks.tensor_terms.sonic_residual_action_rate_l2
+    func: sonic_residual_action_rate_l2
     weight: -0.02
     params: {action_clip_value: 20.0}
   undesired_contacts:
-    func: flashmimic.tasks.tensor_terms.sonic_undesired_contacts
+    func: sonic_undesired_contacts
     weight: 0.0
     params:
       threshold: 1.0
@@ -811,7 +811,7 @@ reward:
         - right_wrist_roll_link
         - right_wrist_pitch_link
   joint_limit:
-    func: flashmimic.tasks.tensor_terms.sonic_joint_pos_limits
+    func: sonic_joint_pos_limits
     weight: -10.0
     params:
       soft_limit_factor: 0.9
@@ -824,15 +824,15 @@ reward:
       reference_margin: 0.03
       hard_limit_margin: 0.02
   motion_anchor_lin_vel_xy:
-    func: flashmimic.tasks.tensor_terms.motion_anchor_lin_vel_xy
+    func: motion_anchor_lin_vel_xy
     weight: 1.0
     params: {command_name: motion, std: 0.25}
   motion_anchor_displacement_xy:
-    func: flashmimic.tasks.tensor_terms.motion_anchor_displacement_xy
+    func: motion_anchor_displacement_xy
     weight: 1.0
     params: {command_name: motion, std: 0.2, window: 25}
   upright_swing_foot_clearance_penalty:
-    func: flashmimic.tasks.tensor_terms.upright_swing_foot_clearance_penalty
+    func: upright_swing_foot_clearance_penalty
     weight: -2.5
     params:
       command_name: motion
@@ -851,10 +851,10 @@ reward:
       ext3d_weight: 0.5
       ext3d_margin: 0.03
   limb_segment_direction_cosine:
-    func: flashmimic.tasks.tensor_terms.limb_segment_direction_cosine
+    func: limb_segment_direction_cosine
     weight: 1.0
     params: {command_name: motion}
   residual_action_acc_l2:
-    func: flashmimic.tasks.tensor_terms.sonic_residual_action_acc_l2
+    func: sonic_residual_action_acc_l2
     weight: -0.025
     params: {action_clip_value: 20.0}

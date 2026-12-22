@@ -460,20 +460,29 @@ def main(argv: list[str] | None = None) -> int:
         "--source-manifest",
         type=Path,
         required=True,
-        help="Path to motion manifest.json (e.g. LAFAN1 or BONES-SEED manifest.json)",
+        help=(
+            "Path to the 862-clip LAFAN1 segmented motion manifest.json "
+            "(DEFAULT_G1_SUITE indexes clips up to 807 with verified clip IDs)"
+        ),
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for motion pack")
     parser.add_argument(
         "--only",
         nargs="*",
         default=None,
-        help="Optional subset of clip names from DEFAULT_G1_SUITE to export",
+        help=(
+            "Optional subset of clip names from the 8-clip LAFAN1 DEFAULT_G1_SUITE to export "
+            "(e.g. --only 01_walk_turn_steady 05_dance_wholebody_coord)"
+        ),
     )
     parser.add_argument(
         "--run-config",
         type=Path,
         default=None,
-        help="Optional run_config.json or YAML recipe to dynamically read future_frame_offsets",
+        help=(
+            "Resolved run config.json or recipe YAML to read future_frame_offsets "
+            "(required to match 1.0 s multi-scale policies [1,2,3,5,8,12,18,26,37,50])"
+        ),
     )
     parser.add_argument(
         "--future-frame-offsets",
@@ -499,6 +508,13 @@ def main(argv: list[str] | None = None) -> int:
         future_offsets = extract_future_frame_offsets(run_doc)
     else:
         future_offsets = list(range(1, 11))
+        print(
+            "WARNING: Neither --run-config nor --future-frame-offsets was supplied; "
+            "defaulting to legacy 0.2 s lookahead offsets [1..10]. Standard FlashMimic "
+            "policies use 1.0 s multi-scale offsets [1,2,3,5,8,12,18,26,37,50] and "
+            "flashmimic-sim2sim will reject mismatched packs. Pass --run-config runs/<run>/config.json.",
+            file=sys.stderr,
+        )
 
     manifest_path = args.source_manifest.resolve()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))

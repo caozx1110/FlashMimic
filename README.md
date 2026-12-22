@@ -45,13 +45,14 @@ cd FlashMimic
 uv sync --extra mjwarp
 ```
 
-Configure external meshes and motion datasets:
+Configure external meshes and motion datasets (file-backed training uses a verified `mmap` sidecar built via `flashmimic-prepare-data`; see [Data Preparation Guide](docs/DATA_PREPARATION.md)):
 
 ```bash
-export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes        # contains pelvis.STL and meshes/*.STL
-export FLASHMIMIC_T800_MESH_DIR=/path/to/engineai_t800_meshes   # optional: meshes/*.obj + sibling texture/*.png
+export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes          # contains pelvis.STL and *.STL
+export FLASHMIMIC_T800_MESH_DIR=/path/to/t800/meshes              # optional: *.obj (with sibling /path/to/t800/texture/*.png)
 export FLASHMIMIC_MOTION_MANIFEST=/path/to/motions/manifest.json
-export FLASHMIMIC_CORE_INDEX=/path/to/core_index.json           # JSON: {"eligible": [...], "core": [...]}
+export FLASHMIMIC_GLOBAL_MMAP_SIDECAR=/path/to/motion_mmap_sidecar
+export FLASHMIMIC_CORE_INDEX=/path/to/core_index.json             # JSON: {"eligible": [...], "core": [...]}
 ```
 
 ### 2. Validate & Train via `flashmimic-train`
@@ -68,6 +69,7 @@ flashmimic-train \
 flashmimic-train \
   --config configs/g1_default.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
   --core-index "$FLASHMIMIC_CORE_INDEX" \
   --output-dir runs/g1_default
 
@@ -75,6 +77,7 @@ flashmimic-train \
 flashmimic-train \
   --config configs/g1_default.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
   --allow-uniform-fallback \
   --output-dir runs/g1_default_uniform
 ```
@@ -111,7 +114,10 @@ python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.js
 
 ```bash
 flashmimic-export --checkpoint runs/g1_default/actor_ema.pt --output-dir bundles/g1_default
-python deploy/export_motion_pack.py --source-manifest /path/to/lafan_manifest.json --output-dir bundles/g1_default/motions
+python deploy/export_motion_pack.py \
+  --source-manifest /path/to/lafan_manifest.json \
+  --run-config runs/g1_default/config.json \
+  --output-dir bundles/g1_default/motions
 flashmimic-sim2sim \
   --policy-dir bundles/g1_default \
   --motion-dir bundles/g1_default/motions \

@@ -47,5 +47,5 @@ uv run --extra mjwarp pytest -q -m "not cuda"
 
 Binary mesh and texture assets for Unitree G1 (29-DoF) and EngineAI T800 (25-DoF) are **not** redistributed in this repository. Provide local asset directories via environment variables or `--mesh-dir`:
 
-- **Unitree G1 (29-DoF)**: `export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes` (contains `pelvis.STL` and G1 `*.STL` visual meshes). If unset, FlashMimic automatically queries UniLab's built-in robot asset hub (`robots/g1/assets`).
-- **EngineAI T800 (25-DoF)**: `export FLASHMIMIC_T800_MESH_DIR=/path/to/engineai_t800_meshes` (contains `meshes/*.obj` with sibling `texture/*.png` directory matching `src/flashmimic/assets/t800/assets.xml` and `t800_sonic.xml`).
+- **Unitree G1 (29-DoF)**: `export FLASHMIMIC_G1_MESH_DIR=/path/to/unitree_g1_meshes` (directory directly containing `pelvis.STL` and G1 `*.STL` visual meshes). If unset, FlashMimic automatically queries UniLab's built-in robot asset hub (`robots/g1/assets`).
+- **EngineAI T800 (25-DoF)**: `export FLASHMIMIC_T800_MESH_DIR=/path/to/t800/meshes` (directory directly containing `*.obj` meshes, with textures in the sibling directory `/path/to/t800/texture/*.png` matching `src/flashmimic/assets/t800/assets.xml` and `t800_sonic.xml`).
