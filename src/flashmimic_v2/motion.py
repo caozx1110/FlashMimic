@@ -80,10 +80,124 @@ def _sha256_file_stream(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_sha256_hex(val: object) -> bool:
+    return (
+        isinstance(val, str)
+        and len(val.strip()) == 64
+        and all(c in "0123456789abcdef" for c in val.strip().lower())
+    )
+
+
+def _read_npy_header(path: Path) -> tuple[tuple[int, ...], bool, np.dtype]:
+    """Read shape, fortran_order, and dtype from an .npy header via pure file I/O (zero memmap)."""
+    with path.open("rb") as fh:
+        version = np.lib.format.read_magic(fh)
+        if version == (1, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_1_0(fh)
+        elif version == (2, 0):
+            shape, fortran_order, dtype = np.lib.format.read_array_header_2_0(fh)
+        else:
+            shape, fortran_order, dtype = np.lib.format._read_array_header(fh, version)
+    return tuple(int(x) for x in shape), bool(fortran_order), np.dtype(dtype)
+
+
+def _verify_sidecar_receipts(
+    store: Path,
+    *,
+    manifest_sha: str,
+    meta_sha: str,
+    meta_fields: dict[str, dict],
+    receipt_path: Path | str | None = None,
+) -> None:
+    """Bind trusted-receipt.json and verify_receipt.json (when present) to manifest.json and metadata.json."""
+    trusted_path = store / "trusted-receipt.json"
+    if trusted_path.is_file():
+        tr = json.loads(trusted_path.read_text(encoding="utf-8"))
+        if not isinstance(tr, dict):
+            raise ValueError(f"Invalid trusted-receipt.json (expected object): {trusted_path}")
+        if tr.get("schema") != "unilab.sonic.global_mmap_trusted_receipt" or type(tr.get("version")) is not int or tr.get("version") != 1:
+            raise ValueError(f"Invalid trusted-receipt.json schema/version: {trusted_path}")
+        tr_msha = tr.get("source_manifest_sha256")
+        tr_meta_sha = tr.get("sidecar_metadata_sha256")
+        if not _is_sha256_hex(tr_msha) or str(tr_msha).strip().lower() != manifest_sha:
+            raise ValueError(
+                f"trusted-receipt.json source_manifest_sha256 mismatch for {trusted_path}: "
+                f"expected {manifest_sha}, got {tr_msha!r}"
+            )
+        if not _is_sha256_hex(tr_meta_sha) or str(tr_meta_sha).strip().lower() != meta_sha:
+            raise ValueError(
+                f"trusted-receipt.json sidecar_metadata_sha256 mismatch for {trusted_path}: "
+                f"expected {meta_sha}, got {tr_meta_sha!r}"
+            )
+        tr_fields = tr.get("field_sha256")
+        if not isinstance(tr_fields, dict):
+            raise ValueError(f"trusted-receipt.json missing field_sha256 mapping: {trusted_path}")
+        for k in _STORE_KEYS:
+            fsha = tr_fields.get(k)
+            msha = meta_fields[k]["sha256"].strip().lower()
+            if not _is_sha256_hex(fsha) or str(fsha).strip().lower() != msha:
+                raise ValueError(
+                    f"trusted-receipt.json field_sha256[{k!r}] mismatch for {trusted_path}: "
+                    f"receipt has {fsha!r}, metadata has {msha}"
+                )
+
+    receipt_candidates: list[Path] = []
+    default_verify_receipt = store / "verify_receipt.json"
+    if default_verify_receipt.is_file():
+        receipt_candidates.append(default_verify_receipt)
+    if receipt_path is not None:
+        explicit_rp = Path(receipt_path).expanduser().resolve()
+        if not explicit_rp.is_file():
+            raise FileNotFoundError(f"Explicit verify_receipt.json not found: {explicit_rp}")
+        if explicit_rp not in receipt_candidates:
+            receipt_candidates.append(explicit_rp)
+
+    for rp in receipt_candidates:
+        rec = json.loads(rp.read_text(encoding="utf-8"))
+        if not isinstance(rec, dict):
+            raise ValueError(f"Invalid verify_receipt.json (expected object): {rp}")
+        if rec.get("schema") != "sonic.official-store-readback.v1":
+            raise ValueError(f"Invalid verify_receipt.json schema: {rp}")
+        if "status" in rec and rec["status"] != "ok":
+            raise ValueError(f"verify_receipt.json status is not 'ok' ({rec['status']!r}): {rp}")
+        if (
+            rec.get("all_clip_sha_verified") is not True
+            or rec.get("all_fields_finite") is not True
+            or rec.get("mmap_bitwise_equal_to_store") is not True
+        ):
+            raise ValueError(f"verify_receipt.json does not attest full bitwise verification: {rp}")
+
+        rec_manifest = rec.get("manifest")
+        rec_msha_nested = rec_manifest.get("sha256") if isinstance(rec_manifest, dict) else None
+        rec_msha_top = rec.get("source_manifest_sha256")
+        if rec_msha_nested is None and rec_msha_top is None:
+            raise ValueError(f"verify_receipt.json missing manifest SHA-256: {rp}")
+        for label, cand in (("manifest.sha256", rec_msha_nested), ("source_manifest_sha256", rec_msha_top)):
+            if cand is not None and (not _is_sha256_hex(cand) or str(cand).strip().lower() != manifest_sha):
+                raise ValueError(
+                    f"verify_receipt.json {label} mismatch for {rp}: expected {manifest_sha}, got {cand!r}"
+                )
+
+        rec_meta = rec.get("mmap_metadata")
+        rec_meta_nested = rec_meta.get("sha256") if isinstance(rec_meta, dict) else None
+        rec_meta_top = rec.get("metadata_sha256")
+        if rec_meta_nested is None and rec_meta_top is None:
+            raise ValueError(f"verify_receipt.json missing metadata SHA-256: {rp}")
+        for label, cand in (("mmap_metadata.sha256", rec_meta_nested), ("metadata_sha256", rec_meta_top)):
+            if cand is not None and (not _is_sha256_hex(cand) or str(cand).strip().lower() != meta_sha):
+                raise ValueError(
+                    f"verify_receipt.json {label} mismatch for {rp}: expected {meta_sha}, got {cand!r}"
+                )
+
+
 def _validate_store_manifest_binding(
-    store: Path, manifest: Path, spec: RobotSpec
+    store: Path,
+    manifest: Path,
+    spec: RobotSpec,
+    *,
+    receipt_path: Path | str | None = None,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Verify mmap store metadata & consumed arrays match manifest.json SHA-256, digests, dtypes, and shapes."""
+    """Verify full mmap store metadata, receipts, canonical paths, headers, and SHA-256 BEFORE any memmap or allocation."""
     meta_path = store / "metadata.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"Motion store metadata.json not found: {meta_path}")
@@ -93,7 +207,27 @@ def _validate_store_manifest_binding(
     manifest_raw = manifest.read_bytes()
     manifest_sha = hashlib.sha256(manifest_raw).hexdigest()
     manifest_doc = json.loads(manifest_raw.decode("utf-8"))
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_raw = meta_path.read_bytes()
+    meta_sha_actual = hashlib.sha256(meta_raw).hexdigest()
+    meta = json.loads(meta_raw.decode("utf-8"))
+
+    if not isinstance(meta, dict):
+        raise ValueError(f"Motion store metadata.json must be a JSON object: {meta_path}")
+    if meta.get("schema") != "unilab.sonic.global_mmap_store":
+        raise ValueError(
+            f"Motion store metadata schema mismatch for {meta_path}: "
+            f"expected 'unilab.sonic.global_mmap_store', got {meta.get('schema')!r}"
+        )
+    if type(meta.get("version")) is not int or meta.get("version") != 1:
+        raise ValueError(
+            f"Motion store metadata version mismatch for {meta_path}: expected 1, got {meta.get('version')!r}"
+        )
+    if "schema_version" in meta and (
+        type(meta["schema_version"]) is not int or meta["schema_version"] != 1
+    ):
+        raise ValueError(
+            f"Motion store metadata schema_version mismatch for {meta_path}: got {meta['schema_version']!r}"
+        )
 
     if (
         tuple(meta.get("effective_body_order", ())) != spec.bodies
@@ -103,28 +237,81 @@ def _validate_store_manifest_binding(
 
     src_manifest = meta.get("source_manifest")
     meta_sha = src_manifest.get("sha256") if isinstance(src_manifest, dict) else None
-    if not isinstance(meta_sha, str) or len(meta_sha.strip()) != 64:
+    if not _is_sha256_hex(meta_sha):
         raise ValueError(
             f"Motion store metadata missing valid source_manifest.sha256: {meta_path}"
         )
-    if meta_sha.strip().lower() != manifest_sha:
+    if str(meta_sha).strip().lower() != manifest_sha:
         raise ValueError(
             f"Motion store source_manifest.sha256 mismatch for {store}: "
-            f"store expects {meta_sha.strip().lower()}, manifest {manifest} has {manifest_sha}"
+            f"store expects {str(meta_sha).strip().lower()}, manifest {manifest} has {manifest_sha}"
         )
+    if isinstance(src_manifest, dict):
+        if "schema" in src_manifest and "schema" in manifest_doc and src_manifest["schema"] != manifest_doc["schema"]:
+            raise ValueError(
+                f"Motion store source_manifest.schema ({src_manifest['schema']!r}) != "
+                f"manifest schema ({manifest_doc['schema']!r})"
+            )
+        if "version" in src_manifest and "version" in manifest_doc and src_manifest["version"] != manifest_doc["version"]:
+            raise ValueError(
+                f"Motion store source_manifest.version ({src_manifest['version']!r}) != "
+                f"manifest version ({manifest_doc['version']!r})"
+            )
 
     clips = manifest_doc.get("clips") if isinstance(manifest_doc, dict) else None
     if not isinstance(clips, list) or not clips:
         raise ValueError(f"Motion manifest has no clips: {manifest}")
-    ends = np.cumsum([int(c["num_frames"]) for c in clips], dtype=np.int64)
+    clip_lengths = [int(c["num_frames"]) for c in clips]
+    if any(length <= 0 for length in clip_lengths):
+        raise ValueError(f"Motion manifest contains non-positive clip length: {manifest}")
+    ends = np.cumsum(clip_lengths, dtype=np.int64)
     total = int(ends[-1])
     if total <= 0:
         raise ValueError(f"Motion manifest has non-positive total frames ({total}): {manifest}")
 
+    meta_clip_count = meta.get("clip_count")
+    if type(meta_clip_count) is not int or meta_clip_count != len(clips):
+        raise ValueError(
+            f"Motion store clip_count ({meta_clip_count!r}) != manifest clip count ({len(clips)})"
+        )
+
     meta_frames = meta.get("frame_count")
-    if isinstance(meta_frames, bool) or not isinstance(meta_frames, int) or int(meta_frames) != total:
+    if type(meta_frames) is not int or meta_frames != total:
         raise ValueError(
             f"Motion store frame_count ({meta_frames!r}) != manifest total frames ({total})"
+        )
+    if "total_frames" in meta and (type(meta["total_frames"]) is not int or meta["total_frames"] != total):
+        raise ValueError(
+            f"Motion store total_frames ({meta['total_frames']!r}) != manifest total frames ({total})"
+        )
+    if "clip_lengths" in meta:
+        if not isinstance(meta["clip_lengths"], list) or meta["clip_lengths"] != clip_lengths:
+            raise ValueError(f"Motion store clip_lengths disagrees with manifest: {meta_path}")
+    if "clip_offsets" in meta:
+        expected_offsets = [0, *(int(x) for x in ends[:-1])]
+        if not isinstance(meta["clip_offsets"], list) or meta["clip_offsets"] != expected_offsets:
+            raise ValueError(f"Motion store clip_offsets disagrees with manifest: {meta_path}")
+
+    manifest_src_ids = [
+        int(c["source_clip_id"])
+        for c in clips
+        if isinstance(c, dict) and type(c.get("source_clip_id")) is int
+    ]
+    all_have_src_ids = len(manifest_src_ids) == len(clips)
+    if "clip_source_ids" in meta:
+        meta_src_ids = meta["clip_source_ids"]
+        if (
+            not isinstance(meta_src_ids, list)
+            or any(type(x) is not int for x in meta_src_ids)
+            or not all_have_src_ids
+            or meta_src_ids != manifest_src_ids
+        ):
+            raise ValueError(
+                f"Motion store clip_source_ids ({meta_src_ids!r}) disagrees with manifest source_clip_id sequence"
+            )
+    elif all_have_src_ids:
+        raise ValueError(
+            f"Motion store metadata missing clip_source_ids required to match manifest source_clip_id sequence: {meta_path}"
         )
 
     nb, dof = len(spec.bodies), spec.dof
@@ -139,17 +326,23 @@ def _validate_store_manifest_binding(
     meta_fields = meta.get("fields")
     if not isinstance(meta_fields, dict):
         raise ValueError(f"Motion store metadata missing required 'fields' mapping: {meta_path}")
-    arrays: dict[str, np.ndarray] = {}
+
+    # Phase 1: Pure-I/O metadata, canonical path, receipt, header & SHA-256 verification across ALL 6 fields.
+    # Zero np.load / np.memmap calls occur until EVERY check succeeds.
+    verified_entries: dict[str, dict] = {}
+    canonical_paths: dict[str, Path] = {}
     for k in _STORE_KEYS:
         entry = meta_fields.get(k)
         if not isinstance(entry, dict):
             raise ValueError(f"Motion store metadata missing field entry for {k!r}: {meta_path}")
+        expected_rel = f"arrays/{k}.npy"
+        raw_rel = entry.get("path")
+        if not isinstance(raw_rel, str) or raw_rel != expected_rel:
+            raise ValueError(
+                f"Motion store metadata field {k!r} path must strictly equal {expected_rel!r}, got {raw_rel!r}"
+            )
         expected_sha = entry.get("sha256")
-        if (
-            not isinstance(expected_sha, str)
-            or len(expected_sha.strip()) != 64
-            or any(c not in "0123456789abcdef" for c in expected_sha.strip().lower())
-        ):
+        if not _is_sha256_hex(expected_sha):
             raise ValueError(
                 f"Motion store metadata missing valid 64-hex sha256 for field {k!r}: {meta_path}"
             )
@@ -157,52 +350,71 @@ def _validate_store_manifest_binding(
             raise ValueError(
                 f"Motion store metadata field {k!r} dtype must be 'float32', got {entry.get('dtype')!r}"
             )
-        if "order" in entry and entry["order"] != "C":
+        if entry.get("order") != "C":
             raise ValueError(
-                f"Motion store metadata field {k!r} order must be 'C', got {entry['order']!r}"
+                f"Motion store metadata field {k!r} order must be 'C', got {entry.get('order')!r}"
             )
-        raw_rel = entry.get("path", f"arrays/{k}.npy")
-        if not isinstance(raw_rel, str) or not raw_rel.strip():
-            raise ValueError(f"Motion store metadata field {k!r} has invalid path {raw_rel!r}")
-        rel_path = Path(raw_rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            raise ValueError(f"Motion store array path escapes store directory: {raw_rel!r}")
-        arr_path = store / rel_path
+        if "shape" not in entry or not isinstance(entry["shape"], list) or tuple(entry["shape"]) != expected_shapes[k]:
+            raise ValueError(
+                f"Motion store metadata field {k!r} shape {entry.get('shape')!r} != expected {list(expected_shapes[k])}"
+            )
+        verified_entries[k] = entry
+        canonical_paths[k] = store / expected_rel
+
+    _verify_sidecar_receipts(
+        store,
+        manifest_sha=manifest_sha,
+        meta_sha=meta_sha_actual,
+        meta_fields=verified_entries,
+        receipt_path=receipt_path,
+    )
+
+    for k in _STORE_KEYS:
+        arr_path = canonical_paths[k]
         if not arr_path.is_file():
             raise FileNotFoundError(f"Motion store array missing: {arr_path}")
+        hdr_shape, fortran_order, hdr_dtype = _read_npy_header(arr_path)
+        if hdr_dtype != np.float32:
+            raise ValueError(f"Motion store array {k!r} dtype {hdr_dtype} != float32: {arr_path}")
+        if fortran_order:
+            raise ValueError(f"Motion store array {k!r} must be C-contiguous: {arr_path}")
+        if hdr_shape != expected_shapes[k]:
+            raise ValueError(
+                f"Motion store array {k!r} shape {hdr_shape} != expected {expected_shapes[k]}"
+            )
+        expected_sha = verified_entries[k]["sha256"].strip().lower()
         actual_sha = _sha256_file_stream(arr_path)
-        if actual_sha != expected_sha.strip().lower():
+        if actual_sha != expected_sha:
             raise ValueError(
                 f"Motion store array {k!r} SHA-256 mismatch for {arr_path}: "
-                f"metadata expects {expected_sha.strip().lower()}, got {actual_sha}"
+                f"metadata expects {expected_sha}, got {actual_sha}"
             )
+
+    # Phase 2: All metadata, receipts, headers, and SHA-256 digests verified; now open read-only memmaps.
+    arrays: dict[str, np.ndarray] = {}
+    for k in _STORE_KEYS:
+        arr_path = canonical_paths[k]
         arr = np.load(arr_path, mmap_mode="r", allow_pickle=False)
-        if arr.dtype != np.float32:
-            raise ValueError(
-                f"Motion store array {k!r} dtype {arr.dtype} != float32: {arr_path}"
-            )
-        if not arr.flags.c_contiguous:
-            raise ValueError(
-                f"Motion store array {k!r} must be C-contiguous: {arr_path}"
-            )
-        if tuple(arr.shape) != expected_shapes[k]:
-            raise ValueError(
-                f"Motion store array {k!r} shape {tuple(arr.shape)} != expected {expected_shapes[k]}"
-            )
-        if "shape" in entry and list(arr.shape) != list(entry["shape"]):
-            raise ValueError(
-                f"Motion store array {k!r} shape {list(arr.shape)} != metadata fields shape {entry['shape']}"
-            )
+        if arr.dtype != np.float32 or not arr.flags.c_contiguous or tuple(arr.shape) != expected_shapes[k]:
+            raise ValueError(f"Motion store array {k!r} ABI mismatch on open: {arr_path}")
         arrays[k] = arr
     return ends, arrays
 
 
-def load_store_tensor(store_dir, manifest_path, *, spec: RobotSpec = G1, device="cpu", chunk_frames: int = 262144):
+def load_store_tensor(
+    store_dir,
+    manifest_path,
+    *,
+    spec: RobotSpec = G1,
+    device="cpu",
+    chunk_frames: int = 262144,
+    receipt_path: Path | str | None = None,
+):
     """Stream a RobotSpec mmap store directly into a contiguous float32 tensor without writing an extra .npy copy."""
     import torch
 
     store, manifest = Path(store_dir), Path(manifest_path)
-    ends, arrays = _validate_store_manifest_binding(store, manifest, spec)
+    ends, arrays = _validate_store_manifest_binding(store, manifest, spec, receipt_path=receipt_path)
     total = int(ends[-1])
     out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
     for a in range(0, total, int(chunk_frames)):
@@ -212,10 +424,10 @@ def load_store_tensor(store_dir, manifest_path, *, spec: RobotSpec = G1, device=
     return out, ends
 
 
-def pack_store(path, store_dir, manifest_path, *, spec: RobotSpec = G1, create=False):
+def pack_store(path, store_dir, manifest_path, *, spec: RobotSpec = G1, create=False, receipt_path: Path | str | None = None):
     """Pack or load a flat float32 motion array from a RobotSpec mmap store + manifest."""
     store, manifest, path = Path(store_dir), Path(manifest_path), Path(path)
-    ends, arrays = _validate_store_manifest_binding(store, manifest, spec)
+    ends, arrays = _validate_store_manifest_binding(store, manifest, spec, receipt_path=receipt_path)
     if create:
         tmp = path.with_suffix(".partial.npy")
         if path.exists() or tmp.exists():

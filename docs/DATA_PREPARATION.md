@@ -104,19 +104,19 @@ export FLASHMIMIC_MOTION_MANIFEST=/path/to/motion_store/manifest.json
 export FLASHMIMIC_GLOBAL_MMAP_SIDECAR=/path/to/motion_mmap_sidecar
 ```
 
-Before allocating any tensors, FlashMimic enforces strict binding between `metadata.json` (`source_manifest.sha256`, `frame_count`, `RobotSpec` body/joint order) and every consumed `arrays/*.npy` file (per-array SHA-256 content digest, `float32` dtype, C-contiguity, and exact shape).
+Before opening any `memmap` or allocating any tensors, FlashMimic enforces strict binding across `metadata.json` (`schema`, `version`, `source_manifest.sha256`, `clip_count`, `frame_count`, `clip_source_ids`, `RobotSpec` body/joint order), canonical array paths (`arrays/<field>.npy`), any sidecar receipt (`trusted-receipt.json` / `verify_receipt.json`), and all 6 consumed `.npy` files (pure-I/O header shape/dtype/C-contiguity and streaming SHA-256 content digest).
 
 ### Binding a Custom Prototype `core_index.json`
 
 When training on a custom corpus with prototype warmup (`PrototypeCriticalSampling`):
 
 - Supply at least one corpus-bound order proof tying `core_index.json` to the training `manifest.json`:
-  1. Unique integer `source_clip_id` per clip in `manifest.json` matching `core_index["eligible"]`, **or**
+  1. Explicit unique non-negative integer `source_clip_id` per clip in `manifest.json` matching `core_index["eligible"]` (ordinary row numbers such as `index` or generic `id` are **never** accepted as source IDs, and conflicting multi-key source IDs on any row fail closed in both `flashmimic-prepare-data` and `flashmimic-train`), **or**
   2. Exact string `"clip_ids": [...]` in `core_index.json` matching the ordered `clips[i]["id"]` list in `manifest.json`, **or**
   3. Exact `"manifest_sha256"` in `core_index.json` matching `sha256(manifest.json)`.
   When multiple proofs are present, **all** of them are verified independently and any conflict fails closed. Note that `--expected-eligible-sha256` is an optional extra integrity check on `core_index["eligible"]` only and does **not** substitute for corpus order binding.
-- Pass `--core-index /path/to/core_index.json` together with `--source-core-sha256 <sha256_of_core_index_file>` so SHA-256 verification remains fail-closed for custom corpora.
-- Alternatively, pass `--allow-uniform-fallback` to explicitly downgrade to failure-bin + inverse-sqrt coverage sampling without a prototype core index.
+- Pass `--core-index /path/to/core_index.json` together with `--source-core-sha256 <sha256_of_core_index_file>` (or export `FLASHMIMIC_SOURCE_CORE_SHA256`) so SHA-256 verification remains fail-closed for custom corpora (the preset's built-in `source_core_sha256` applies only to the standard full-corpus core index).
+- Alternatively, unset `FLASHMIMIC_CORE_INDEX` / `FLASHMIMIC_SOURCE_CORE_SHA256` and pass `--allow-uniform-fallback` to explicitly downgrade to failure-bin + inverse-sqrt coverage sampling without a prototype core index.
 
 ---
 

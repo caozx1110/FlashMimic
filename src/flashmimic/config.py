@@ -574,10 +574,11 @@ def load_config(
         cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
 
     if "flashmimic_v2" in cfg:
-        if source_core_sha256 is not None:
-            cfg["flashmimic_v2"]["source_core_sha256"] = str(source_core_sha256).strip().lower()
+        sha_val = source_core_sha256 or os.environ.get("FLASHMIMIC_SOURCE_CORE_SHA256")
+        if isinstance(sha_val, str) and sha_val.strip():
+            cfg["flashmimic_v2"]["source_core_sha256"] = sha_val.strip().lower()
         core_val = core_index or os.environ.get("FLASHMIMIC_CORE_INDEX")
-        if core_val is not None:
+        if isinstance(core_val, (str, Path)) and str(core_val).strip():
             cfg["flashmimic_v2"]["source_core_index"] = str(Path(core_val).expanduser().resolve())
         v2 = validate_flashmimic_v2_config(cfg, require_core_index=False)
         motion_params = (

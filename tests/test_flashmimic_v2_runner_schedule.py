@@ -49,7 +49,7 @@ from flashmimic_v2.schedule import (  # noqa: E402
 )
 from flashmimic.robots import G1, T800  # noqa: E402
 
-M5_KNOTS = (
+ANNEAL_FLAT_KNOTS = (
     (0.0, 0.15),
     (0.06, 0.15),
     (0.20, 0.30),
@@ -297,7 +297,7 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
         terr_sampler,
         flat_clip_count=len(flat_ends),
         flat_total_frames=int(flat_ends[-1]),
-        terrain_prob_knots=M5_KNOTS,
+        terrain_prob_knots=ANNEAL_FLAT_KNOTS,
     )
 
     sched_cfg = TrainingScheduleConfig(
@@ -305,7 +305,7 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
         total_updates=1000,
         num_envs=6144,
         sampler_schedule_mode="v3",
-        terrain_prob_knots=M5_KNOTS,
+        terrain_prob_knots=ANNEAL_FLAT_KNOTS,
         control_delay_prob_start=0.0,
         control_delay_prob_end=0.15,
         control_delay_ramp=(0.30, 0.70),
@@ -381,8 +381,8 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
     with pytest.raises(RuntimeError, match="p_terrain"):
         scheduler.verify_live_device_state(world=world, progress=1.0)
 
-    # F3 [0.15, 0.45] 0->0.10 and F5 constant 0
-    f3 = V2CurriculumScheduler(
+    # Delay ramp [0.15, 0.45] 0->0.10 and constant 0 default
+    delay_sched = V2CurriculumScheduler(
         TrainingScheduleConfig(
             progress_clock="updates",
             total_updates=100,
@@ -391,10 +391,10 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
             control_delay_ramp=(0.15, 0.45),
         )
     )
-    assert f3.delay_prob_at(0.30) == pytest.approx(0.05)
-    assert f3.delay_prob_at(0.45) == pytest.approx(0.10)
+    assert delay_sched.delay_prob_at(0.30) == pytest.approx(0.05)
+    assert delay_sched.delay_prob_at(0.45) == pytest.approx(0.10)
     assert eval_sampler_probs("v2", 0.90) == pytest.approx((0.0, 0.08))
-    assert eval_piecewise_knots(M5_KNOTS, 0.725) == pytest.approx(0.19)
+    assert eval_piecewise_knots(ANNEAL_FLAT_KNOTS, 0.725) == pytest.approx(0.19)
 
 
 # ---------------------------------------------------------------------------
@@ -612,9 +612,9 @@ def test_p0_2_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, m
     core_path, core_sha = _write_core_index(tmp_path)
     base = _minimal_base_cfg("g1_29dof")
 
-    # Incomplete F5/F6-style overlay (no training.use_amp, no n_step, no actuator_names/scale/decoder, no body_support)
+    # Incomplete overlay (no training.use_amp, no n_step, no actuator_names/scale/decoder, no body_support)
     overlay = {
-        "seeds": {"s9": 42, "s10": 43},
+        "seeds": {"seed0": 42, "seed1": 43},
         "algo": {
             "num_envs": 6144,
             "batch_size": 8192,
@@ -837,7 +837,7 @@ def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path
 
     # Round-2 P0-3: terrain_enabled=True rejects SourceBalancedCriticalSampling, PrototypeCriticalSampling & Sampling!
     for bad_ts in ("SourceBalancedCriticalSampling", "PrototypeCriticalSampling", "Sampling"):
-        tc = _minimal_v2_cfg(core_index=str(core_path), core_sha256=core_sha, terrain_prob_knots=[list(k) for k in M5_KNOTS])
+        tc = _minimal_v2_cfg(core_index=str(core_path), core_sha256=core_sha, terrain_prob_knots=[list(k) for k in ANNEAL_FLAT_KNOTS])
         tc["flashmimic_v2"]["sampler"] = bad_ts
         with pytest.raises(ValueError, match="requires sampler='FlatTerrainMixedSampling'"):
             validate_v2_config(tc)
@@ -1364,7 +1364,7 @@ def test_p1_3_single_source_entropy_pd2_per_beta_and_conflicts(tmp_path: Path) -
     """P1-3 Astra counterexamples: PD2 entropy on total_updates clock, min_entropy_start_frac, beta_anneal=0, conflict reject."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # 1. Astra PD2 counterexample: F5 267840 updates, actor_update_every=2, start=80352, end=241056 -> 0.30..0.90!
+    # 1. Counterexample: 267840 updates, actor_update_every=2, start=80352, end=241056 -> 0.30..0.90!
     pd2_cfg = _minimal_v2_cfg(core_index=str(core_path), core_sha256=core_sha, total_updates=267840)
     pd2_cfg["algo"]["algo_params"]["actor_update_every"] = 2
     pd2_cfg["algo"]["algo_params"]["temp_target_entropy_anneal"] = {"start": 80352, "end": 241056, "final_sigma": 0.12}
@@ -1466,7 +1466,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     """Verify live knots mismatch rejection, delay buffer check, real done collapse, CUDA RuntimeError propagation, override & seed."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # P1-4a: FlatTerrainMixedSampling with mismatched knots (default 0.50) vs M5 schedule rejected by runner!
+    # P1-4a: FlatTerrainMixedSampling with mismatched knots (default 0.50) vs anneal schedule rejected by runner!
     def _add_terrain_layout(d: dict, *, actor_blind: bool = True) -> dict:
         obs_c = d["env"]["observations"]["critic"]["terms"]
         obs_c["terrain_height_scan"] = {"func": "flashmimic.tasks.tensor_observations.terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1}
@@ -1490,7 +1490,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
         _minimal_v2_cfg(
             core_index=str(core_path),
             core_sha256=core_sha,
-            terrain_prob_knots=[list(k) for k in M5_KNOTS],
+            terrain_prob_knots=[list(k) for k in ANNEAL_FLAT_KNOTS],
             control_delay_prob=0.15,
             control_delay_ramp=[0.30, 0.70],
         ),
@@ -1518,7 +1518,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     terr_s = SourceBalancedCriticalSampling(torch.zeros((int(terr_ends[-1]), WIDTH)), terr_ends, num_envs=4, family_ids=[0, 0, 1, 2])
     # Verify inner flat_sampler schedule_mode mismatch ('v1' vs 'v3') is caught!
     bad_inner_mode = FlatTerrainMixedSampling(
-        flat_s_v1, terr_s, flat_clip_count=len(flat_ends), flat_total_frames=int(flat_ends[-1]), terrain_prob_knots=M5_KNOTS
+        flat_s_v1, terr_s, flat_clip_count=len(flat_ends), flat_total_frames=int(flat_ends[-1]), terrain_prob_knots=ANNEAL_FLAT_KNOTS
     )
     bad_inner_world = types.SimpleNamespace(sampler=bad_inner_mode, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(()))
     dummy_agent = types.SimpleNamespace(updates_per_env_step=2, updates=0, env_steps=0, advance=lambda w, g, o: None)
@@ -1548,7 +1548,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
         terr_s,
         flat_clip_count=len(flat_ends),
         flat_total_frames=int(flat_ends[-1]),
-        terrain_prob_knots=M5_KNOTS,
+        terrain_prob_knots=ANNEAL_FLAT_KNOTS,
     )
     no_delay_world = types.SimpleNamespace(sampler=good_mixed, acc_weight=torch.zeros(1), delay_prob_t=None)
     with pytest.raises(RuntimeError, match="delay_prob_t is None"):
@@ -1752,13 +1752,13 @@ def test_round3_p0_3_core_bypasses_and_mode_conflict(tmp_path: Path, monkeypatch
 
     # Mixed flat_sampler core swap ALSO rejected!
     terr_cfg = _minimal_v2_cfg(
-        core_index=str(idx_path), core_sha256=idx_sha, terrain_prob_knots=[list(k) for k in M5_KNOTS]
+        core_index=str(idx_path), core_sha256=idx_sha, terrain_prob_knots=[list(k) for k in ANNEAL_FLAT_KNOTS]
     )
     terr_cfg["flashmimic_v2"].update({"sampler": "FlatTerrainMixedSampling", "actor_blind_terrain": True})
     res_terr_s = validate_v2_config(terr_cfg, require_runnable=False)
     terr_s = SourceBalancedCriticalSampling(torch.zeros((200, WIDTH)), np.array([100, 200]), num_envs=4, family_ids=[0, 1])
     mixed_swapped = FlatTerrainMixedSampling(
-        swapped_sampler, terr_s, flat_clip_count=4, flat_total_frames=400, terrain_prob_knots=M5_KNOTS
+        swapped_sampler, terr_s, flat_clip_count=4, flat_total_frames=400, terrain_prob_knots=ANNEAL_FLAT_KNOTS
     )
     mixed_world = types.SimpleNamespace(sampler=mixed_swapped, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(()))
     with pytest.raises(RuntimeError, match="_core_list="):
@@ -1793,7 +1793,7 @@ def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
         "terrain_enabled": True,
         "terrain_box_slots": 12,
         "actor_blind_terrain": False,
-        "terrain_prob_knots": [list(k) for k in M5_KNOTS],
+        "terrain_prob_knots": [list(k) for k in ANNEAL_FLAT_KNOTS],
         "sampler": "FlatTerrainMixedSampling",
         "source_core_index": str(idx_p),
         "source_core_sha256": idx_sha,
@@ -1806,7 +1806,7 @@ def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
     base_doc["algo"]["algo_params"]["temp_target_entropy_anneal"] = {"start": 300, "end": 900, "final_sigma": 0.12}
     base_doc["algo"]["algo_params"]["residual_action_acc_ramp"] = {"start": 750, "end": 1000, "terms": {"residual_action_acc_l2": {"initial": 0.0, "final": -0.025}}}
 
-    # Counterexample A: flat F5 mirror + height_scan_dim=1 MUST fail require_runnable!
+    # Counterexample A: flat default mirror + height_scan_dim=1 MUST fail require_runnable!
     bad_hsd1 = json.loads(json.dumps(base_doc))
     bad_hsd1["algo"]["algo_params"]["actor_config"]["kwargs"]["height_scan_dim"] = 1
     with pytest.raises(ValueError, match="must be 121"):
@@ -2040,7 +2040,7 @@ def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_p
     # 3. P1-6: Distinguish inherited base default 0.0 (allowed) vs explicit env_overrides['env.control_delay_prob']=0.0 (conflict)!
     base = _minimal_base_cfg("g1_29dof")
     base["env"]["control_delay_prob"] = 0.0  # inherited base default
-    f6_ov = {
+    robust_ov = {
         "algo": {"num_envs": 1024, "batch_size": 2048, "updates_per_env_step": 2, "updates_per_step": 1},
         "flashmimic_v2": {
             "robot": "g1_29dof", "progress_clock": "updates", "total_updates": 1000,
@@ -2049,16 +2049,16 @@ def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_p
             "control_delay_prob": 0.15, "control_delay_ramp": [0.30, 0.70],
         },
     }
-    res_f6 = validate_v2_config(f6_ov, base_config=base, require_runnable=True)
-    assert res_f6.raw_config["env"]["control_delay_prob"] == pytest.approx(0.15)
+    res_robust = validate_v2_config(robust_ov, base_config=base, require_runnable=True)
+    assert res_robust.raw_config["env"]["control_delay_prob"] == pytest.approx(0.15)
 
     # Explicit env_overrides['env.control_delay_prob'] = 0.0 conflicting with v2=0.15 MUST fail closed!
-    f6_conflict = json.loads(json.dumps(f6_ov))
-    f6_conflict["env_overrides"] = {"env.control_delay_prob": 0.0}
+    robust_conflict = json.loads(json.dumps(robust_ov))
+    robust_conflict["env_overrides"] = {"env.control_delay_prob": 0.0}
     with pytest.raises(ValueError, match="Conflicting.*control_delay_prob"):
-        validate_v2_config(f6_conflict, base_config=base, require_runnable=True)
+        validate_v2_config(robust_conflict, base_config=base, require_runnable=True)
     with pytest.raises(ValueError, match="Conflicting.*control_delay_prob"):
-        validate_v2_config(f6_conflict, require_runnable=False)
+        validate_v2_config(robust_conflict, require_runnable=False)
 
 
 # ---------------------------------------------------------------------------
@@ -2088,7 +2088,7 @@ def test_round5_microfixes_future_frames_fallback_and_support_log_force(
             "terrain_enabled": True,
             "terrain_box_slots": 12,
             "actor_blind_terrain": False,
-            "terrain_prob_knots": [list(k) for k in M5_KNOTS],
+            "terrain_prob_knots": [list(k) for k in ANNEAL_FLAT_KNOTS],
             "sampler": "FlatTerrainMixedSampling",
             "source_core_index": str(idx_p),
             "source_core_sha256": idx_sha,

@@ -17,7 +17,6 @@ from . import mdp
 
 DEFAULT_FUTURE_OFFSETS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 MULTISCALE_1S_FUTURE_OFFSETS = (1, 2, 3, 5, 8, 12, 18, 26, 37, 50)
-A1_OFFSETS = MULTISCALE_1S_FUTURE_OFFSETS
 FINE_REWARD_MODES = {"off": 0, "v2_dual": 1, "v2_dual_ee": 2}
 MIN_MUJOCO_VERSION = (4, 1, 0)
 
@@ -517,7 +516,7 @@ def rotation(q):
 
 
 class TrainingGraphs:
-    """Select the same two static step variants as the v161 command graph."""
+    """Select between the regular step graph and the sampler-refresh step graph."""
 
     def __init__(self, engine, *, capture_scope=None):
         self.sampler = engine.sampler

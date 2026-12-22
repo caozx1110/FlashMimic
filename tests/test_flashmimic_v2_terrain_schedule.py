@@ -54,21 +54,21 @@ def _make_samplers(tmp_path: Path, excluded: set[int] = frozenset({2, 5})):
     return flat_sampler, terr_sampler, flat_ends, terr_ends
 
 
-def test_piecewise_knots_m4_cap20_and_m5_anneal_flat_exact_and_in_place(tmp_path: Path) -> None:
+def test_piecewise_knots_low_cap_and_anneal_flat_exact_and_in_place(tmp_path: Path) -> None:
     """Verify exact piecewise interpolation, clamping, and CUDA-graph-safe in-place tensor writes."""
     flat_s, terr_s, flat_ends, _ = _make_samplers(tmp_path)
 
-    # M4-Cap20: steady low-cap 20% -> 15% over [50%, 85%]
-    m4_knots = ((0.0, 0.20), (0.50, 0.20), (0.85, 0.15), (1.0, 0.15))
-    m4 = FlatTerrainMixedSampling(
+    # Low-cap schedule: steady 20% -> 15% over [50%, 85%]
+    cap_knots = ((0.0, 0.20), (0.50, 0.20), (0.85, 0.15), (1.0, 0.15))
+    cap_s = FlatTerrainMixedSampling(
         flat_s,
         terr_s,
         flat_clip_count=len(flat_ends),
         flat_total_frames=int(flat_ends[-1]),
-        terrain_prob_knots=m4_knots,
+        terrain_prob_knots=cap_knots,
     )
-    ptr_m4 = m4.p_terrain.data_ptr()
-    assert float(m4.p_terrain.item()) == pytest.approx(0.20)
+    ptr_cap = cap_s.p_terrain.data_ptr()
+    assert float(cap_s.p_terrain.item()) == pytest.approx(0.20)
     for frac, expected in (
         (-0.2, 0.20),
         (0.0, 0.20),
@@ -79,24 +79,24 @@ def test_piecewise_knots_m4_cap20_and_m5_anneal_flat_exact_and_in_place(tmp_path
         (0.95, 0.15),
         (1.5, 0.15),
     ):
-        m4.set_schedule(frac)
-        assert float(m4.p_terrain.item()) == pytest.approx(expected, abs=1e-6)
-        assert m4.p_terrain.data_ptr() == ptr_m4
-    m4.reset()
-    assert float(m4.p_terrain.item()) == pytest.approx(0.20)
-    assert m4.p_terrain.data_ptr() == ptr_m4
+        cap_s.set_schedule(frac)
+        assert float(cap_s.p_terrain.item()) == pytest.approx(expected, abs=1e-6)
+        assert cap_s.p_terrain.data_ptr() == ptr_cap
+    cap_s.reset()
+    assert float(cap_s.p_terrain.item()) == pytest.approx(0.20)
+    assert cap_s.p_terrain.data_ptr() == ptr_cap
 
-    # M5-AnnealFlat: flat-first 15% -> mid plateau 30% -> tail flat-polish anneal 8%
-    m5_knots = ((0.0, 0.15), (0.06, 0.15), (0.20, 0.30), (0.60, 0.30), (0.85, 0.08), (1.0, 0.08))
-    m5 = FlatTerrainMixedSampling(
+    # Flat-polish anneal schedule: flat-first 15% -> mid plateau 30% -> tail flat-polish anneal 8%
+    anneal_knots = ((0.0, 0.15), (0.06, 0.15), (0.20, 0.30), (0.60, 0.30), (0.85, 0.08), (1.0, 0.08))
+    anneal_s = FlatTerrainMixedSampling(
         flat_s,
         terr_s,
         flat_clip_count=len(flat_ends),
         flat_total_frames=int(flat_ends[-1]),
-        terrain_prob_knots=m5_knots,
+        terrain_prob_knots=anneal_knots,
     )
-    ptr_m5 = m5.p_terrain.data_ptr()
-    assert float(m5.p_terrain.item()) == pytest.approx(0.15)
+    ptr_anneal = anneal_s.p_terrain.data_ptr()
+    assert float(anneal_s.p_terrain.item()) == pytest.approx(0.15)
     for frac, expected in (
         (0.0, 0.15),
         (0.06, 0.15),
@@ -109,9 +109,9 @@ def test_piecewise_knots_m4_cap20_and_m5_anneal_flat_exact_and_in_place(tmp_path
         (0.95, 0.08),
         (1.0, 0.08),
     ):
-        m5.set_schedule(frac)
-        assert float(m5.p_terrain.item()) == pytest.approx(expected, abs=1e-6)
-        assert m5.p_terrain.data_ptr() == ptr_m5
+        anneal_s.set_schedule(frac)
+        assert float(anneal_s.p_terrain.item()) == pytest.approx(expected, abs=1e-6)
+        assert anneal_s.p_terrain.data_ptr() == ptr_anneal
         # Underlying flat sampler schedule must still advance in lockstep.
         if frac <= 0.06:
             assert float(flat_s.p_core.item()) == pytest.approx(1.0)

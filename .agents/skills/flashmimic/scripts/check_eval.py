@@ -214,21 +214,93 @@ def check_eval_report(
             if eff_pd is False and comparison_mode == "ranking":
                 errors.append(f"{prefix}: unaligned actuator transfer (pd_aligned=false) forbidden in ranking comparisons")
 
-        # 6. Dual-cohort disclosure when geometric errors are reported
+        # 1b. Clip integrity verification disclosure (never silently pass unverified hand-written manifests)
+        clip_int = row.get("clip_integrity_verified", report.get("clip_integrity_verified"))
+        if clip_int is False:
+            errors.append(
+                f"{prefix}: clip_integrity_verified is false (manifest lacked verifiable clip SHA-256 / frame counts)"
+            )
+        elif clip_int is not None and not isinstance(clip_int, bool):
+            errors.append(f"{prefix}: clip_integrity_verified must be a strict bool (got {clip_int!r})")
+
+        # 6. Dual-cohort & coverage cross-validation against actual row counts
         has_err_metrics = any(k in row and row[k] is not None for k in _ERROR_METRIC_KEYS)
-        if has_err_metrics:
-            cohort = row.get("cohort_scope", top_cohort)
+        cohort = row.get("cohort_scope", top_cohort)
+        if has_err_metrics or comparison_mode == "ranking":
             if not isinstance(cohort, Mapping):
-                errors.append(f"{prefix}: geometric error requires cohort_scope declaring full_corpus_survival and common_paired_error")
-            elif comparison_mode == "ranking":
-                if cohort.get("full_corpus_survival") is not True or cohort.get("common_paired_error") is not True:
-                    errors.append(f"{prefix}: cohort_scope must declare both full_corpus_survival=true and common_paired_error=true")
+                errors.append(
+                    f"{prefix}: {'ranking report' if comparison_mode == 'ranking' else 'geometric error'} "
+                    "requires cohort_scope declaring full_corpus_survival and common_paired_error"
+                )
+        if isinstance(cohort, Mapping):
+            fcs = cohort.get("full_corpus_survival")
+            cpe = cohort.get("common_paired_error")
+            if comparison_mode == "ranking":
+                if fcs is not True or cpe is not True:
+                    errors.append(
+                        f"{prefix}: ranking cohort_scope must declare both full_corpus_survival=true and common_paired_error=true"
+                    )
             else:
-                if (
-                    not isinstance(cohort.get("full_corpus_survival"), bool)
-                    or not isinstance(cohort.get("common_paired_error"), bool)
-                ):
-                    errors.append(f"{prefix}: cohort_scope must declare boolean full_corpus_survival and common_paired_error")
+                if not isinstance(fcs, bool) or not isinstance(cpe, bool):
+                    errors.append(
+                        f"{prefix}: cohort_scope must declare boolean full_corpus_survival and common_paired_error"
+                    )
+            eval_c = cohort.get("evaluated_clips")
+            man_c = cohort.get("manifest_total_clips")
+            comp_c = cohort.get("completed_clips")
+            if eval_c is not None:
+                if not _is_int(eval_c) or eval_c <= 0:
+                    errors.append(f"{prefix}: cohort_scope.evaluated_clips must be a positive int (got {eval_c!r})")
+                elif counts_ok and int(eval_c) != int(total):  # type: ignore[arg-type]
+                    errors.append(
+                        f"{prefix}: cohort_scope.evaluated_clips ({eval_c}) disagrees with row total_clips ({total})"
+                    )
+            if comp_c is not None:
+                if not _is_int(comp_c) or comp_c < 0:
+                    errors.append(f"{prefix}: cohort_scope.completed_clips must be a non-negative int (got {comp_c!r})")
+                elif counts_ok and int(comp_c) != int(passed):  # type: ignore[arg-type]
+                    errors.append(
+                        f"{prefix}: cohort_scope.completed_clips ({comp_c}) disagrees with row passed ({passed})"
+                    )
+            if man_c is not None:
+                if not _is_int(man_c) or man_c <= 0:
+                    errors.append(f"{prefix}: cohort_scope.manifest_total_clips must be a positive int (got {man_c!r})")
+                elif counts_ok and int(total) > int(man_c):  # type: ignore[arg-type]
+                    errors.append(
+                        f"{prefix}: row total_clips ({total}) exceeds cohort_scope.manifest_total_clips ({man_c})"
+                    )
+            if fcs is True:
+                if not _is_int(man_c) or int(man_c) <= 0:
+                    errors.append(
+                        f"{prefix}: full_corpus_survival=true requires positive integer manifest_total_clips (got {man_c!r})"
+                    )
+                else:
+                    eff_eval = eval_c if eval_c is not None else total
+                    if not _is_int(eff_eval) or int(eff_eval) != int(man_c):
+                        errors.append(
+                            f"{prefix}: full_corpus_survival=true contradicts subset coverage "
+                            f"(evaluated_clips={eff_eval!r} != manifest_total_clips={man_c!r})"
+                        )
+                if counts_ok and int(unresolved) != 0:  # type: ignore[arg-type]
+                    errors.append(
+                        f"{prefix}: full_corpus_survival=true requires unresolved=0 (got {unresolved})"
+                    )
+            if cpe is True:
+                if comparison_mode == "single_policy":
+                    errors.append(
+                        f"{prefix}: common_paired_error=true is invalid under comparison_mode='single_policy'"
+                    )
+                eff_comp = comp_c if comp_c is not None else passed
+                if not _is_int(eff_comp) or int(eff_comp) <= 0:
+                    errors.append(
+                        f"{prefix}: common_paired_error=true requires positive completed_clips > 0 (got {eff_comp!r})"
+                    )
+            if comparison_mode == "ranking":
+                eff_comp = comp_c if comp_c is not None else passed
+                if not _is_int(eff_comp) or int(eff_comp) <= 0:
+                    errors.append(
+                        f"{prefix}: comparison_mode='ranking' requires positive completed clips > 0 (got {eff_comp!r})"
+                    )
 
         grouped[(variant, protocol, wt_norm)].append(dict(row))
 
@@ -246,6 +318,21 @@ def check_eval_report(
         errors.append(
             f"comparison_mode='single_policy' cannot mix multiple variants {sorted(distinct_variants)}; "
             "use comparison_mode='ranking' with full_corpus_survival=true and common_paired_error=true."
+        )
+    if comparison_mode == "ranking" and len(distinct_variants) < 2:
+        errors.append(
+            f"comparison_mode='ranking' requires at least 2 distinct variants (got {sorted(distinct_variants)}); "
+            "use comparison_mode='single_policy' for single-policy evaluation summaries."
+        )
+    any_common_paired = any(
+        isinstance((r.get("cohort_scope", top_cohort)), Mapping)
+        and (r.get("cohort_scope", top_cohort)).get("common_paired_error") is True
+        for r in rows
+        if isinstance(r, Mapping)
+    )
+    if any_common_paired and len(distinct_variants) < 2:
+        errors.append(
+            f"common_paired_error=true requires at least 2 distinct variants (got {sorted(distinct_variants)})"
         )
 
     # Build authoritative per-(variant, protocol, weight_type) group summaries (recomputed from counts!).

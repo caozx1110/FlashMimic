@@ -131,9 +131,27 @@ def _normalize_weight_type(checkpoint_metadata: Mapping[str, Any] | None) -> str
     return "raw"
 
 
+def _static_zero_vel_qfrc_probe(
+    m: mujoco.MjModel, dof: int, ctrl_levels: Sequence[float] = (0.1, 5.0, -5.0)
+) -> dict[float, np.ndarray]:
+    """Evaluate zero-velocity actuator generalized torques via mj_forward across linear & saturated ctrl."""
+    d = mujoco.MjData(m)
+    out: dict[float, np.ndarray] = {}
+    for cval in ctrl_levels:
+        mujoco.mj_resetData(m, d)
+        d.qpos[:3] = (0.0, 0.0, 2.0)
+        d.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
+        d.qpos[7 : 7 + dof] = 0.0
+        d.qvel[:] = 0.0
+        d.ctrl[:dof] = float(cval)
+        mujoco.mj_forward(m, d)
+        out[float(cval)] = np.asarray(d.qfrc_actuator[6 : 6 + dof], dtype=np.float64).copy()
+    return out
+
+
 @lru_cache(maxsize=4)
 def _canonical_training_actuator_contract(robot_name: str) -> dict[str, Any] | None:
-    """Compile the in-repo canonical training XML headlessly to extract exact PD/torque/armature/order."""
+    """Compile the in-repo canonical training XML headlessly to extract exact PD/torque/gear/limit/armature/order."""
     assets_root = Path(__file__).resolve().parents[1] / "assets"
     if robot_name == G1.name:
         xml_src = assets_root / "g1" / "g1_flashmimic.xml"
@@ -187,9 +205,20 @@ def _canonical_training_actuator_contract(robot_name: str) -> dict[str, Any] | N
         "joint_order": joint_order,
         "kp": np.asarray(ref_m.actuator_gainprm[:dof, 0], dtype=np.float64).copy(),
         "kd": np.asarray(-ref_m.actuator_biasprm[:dof, 2], dtype=np.float64).copy(),
+        "gainprm": np.asarray(ref_m.actuator_gainprm[:dof], dtype=np.float64).copy(),
+        "biasprm": np.asarray(ref_m.actuator_biasprm[:dof], dtype=np.float64).copy(),
         "forcerange": np.asarray(ref_m.actuator_forcerange[:dof], dtype=np.float64).copy(),
+        "forcelimited": np.asarray(ref_m.actuator_forcelimited[:dof], dtype=np.int64).copy(),
+        "gear": np.asarray(ref_m.actuator_gear[:dof], dtype=np.float64).copy(),
+        "gaintype": np.asarray(ref_m.actuator_gaintype[:dof], dtype=np.int64).copy(),
+        "biastype": np.asarray(ref_m.actuator_biastype[:dof], dtype=np.int64).copy(),
+        "dyntype": np.asarray(ref_m.actuator_dyntype[:dof], dtype=np.int64).copy(),
+        "trntype": np.asarray(ref_m.actuator_trntype[:dof], dtype=np.int64).copy(),
+        "ctrllimited": np.asarray(ref_m.actuator_ctrllimited[:dof], dtype=np.int64).copy(),
+        "ctrlrange": np.asarray(ref_m.actuator_ctrlrange[:dof], dtype=np.float64).copy(),
         "armature": np.asarray(ref_m.dof_armature[6 : 6 + dof], dtype=np.float64).copy(),
         "action_scale": np.asarray([float(scale_by_joint[j]) for j in spec.joints], dtype=np.float64),
+        "static_qfrc": _static_zero_vel_qfrc_probe(ref_m, dof),
         "timestep": 0.005,
     }
 
@@ -200,7 +229,7 @@ def _audit_actuator_pd_alignment(
     *,
     spec: RobotSpec,
 ) -> dict[str, Any]:
-    """Measure loaded MuJoCo Kp/Kd/forcerange/armature/action_scale/joint_order against canonical training contract."""
+    """Measure loaded MuJoCo actuator types, limits, gear, PD params, static torques, armature, scale & order."""
     ref = _canonical_training_actuator_contract(spec.name)
     if ref is None:
         return {
@@ -225,14 +254,48 @@ def _audit_actuator_pd_alignment(
 
         actual_kp = np.asarray(m.actuator_gainprm[:dof, 0], dtype=np.float64)
         actual_kd = np.asarray(-m.actuator_biasprm[:dof, 2], dtype=np.float64)
+        actual_gainprm = np.asarray(m.actuator_gainprm[:dof], dtype=np.float64)
+        actual_biasprm = np.asarray(m.actuator_biasprm[:dof], dtype=np.float64)
         actual_fr = np.asarray(m.actuator_forcerange[:dof], dtype=np.float64)
+        actual_flim = np.asarray(m.actuator_forcelimited[:dof], dtype=np.int64)
+        actual_gear = np.asarray(m.actuator_gear[:dof], dtype=np.float64)
+        actual_gaintype = np.asarray(m.actuator_gaintype[:dof], dtype=np.int64)
+        actual_biastype = np.asarray(m.actuator_biastype[:dof], dtype=np.int64)
+        actual_dyntype = np.asarray(m.actuator_dyntype[:dof], dtype=np.int64)
+        actual_trntype = np.asarray(m.actuator_trntype[:dof], dtype=np.int64)
+        actual_clim = np.asarray(m.actuator_ctrllimited[:dof], dtype=np.int64)
+        actual_crng = np.asarray(m.actuator_ctrlrange[:dof], dtype=np.float64)
         actual_arm = np.asarray(m.dof_armature[6 : 6 + dof], dtype=np.float64)
 
         for idx, jname in enumerate(spec.joints):
+            if actual_flim[idx] != 1 or actual_flim[idx] != ref["forcelimited"][idx]:
+                mismatches.append(
+                    f"{jname}: actuator_forcelimited={int(actual_flim[idx])} != expected {int(ref['forcelimited'][idx])}"
+                )
+            if not np.allclose(actual_gear[idx], ref["gear"][idx], rtol=1e-5, atol=1e-6):
+                mismatches.append(
+                    f"{jname}: actuator_gear={actual_gear[idx].tolist()} != expected {ref['gear'][idx].tolist()}"
+                )
+            if (
+                actual_gaintype[idx] != ref["gaintype"][idx]
+                or actual_biastype[idx] != ref["biastype"][idx]
+                or actual_dyntype[idx] != ref["dyntype"][idx]
+                or actual_trntype[idx] != ref["trntype"][idx]
+            ):
+                mismatches.append(
+                    f"{jname}: actuator types (gain={int(actual_gaintype[idx])}, bias={int(actual_biastype[idx])}, "
+                    f"dyn={int(actual_dyntype[idx])}, trn={int(actual_trntype[idx])}) != expected "
+                    f"({int(ref['gaintype'][idx])}, {int(ref['biastype'][idx])}, "
+                    f"{int(ref['dyntype'][idx])}, {int(ref['trntype'][idx])})"
+                )
             if not math.isclose(actual_kp[idx], ref["kp"][idx], rel_tol=1e-4, abs_tol=1e-3):
                 mismatches.append(f"{jname}: kp={actual_kp[idx]:.6g} != expected {ref['kp'][idx]:.6g}")
             if not math.isclose(actual_kd[idx], ref["kd"][idx], rel_tol=1e-4, abs_tol=1e-3):
                 mismatches.append(f"{jname}: kd={actual_kd[idx]:.6g} != expected {ref['kd'][idx]:.6g}")
+            if not np.allclose(actual_gainprm[idx], ref["gainprm"][idx], rtol=1e-4, atol=1e-3):
+                mismatches.append(f"{jname}: actuator_gainprm deviates from canonical PD contract")
+            if not np.allclose(actual_biasprm[idx], ref["biasprm"][idx], rtol=1e-4, atol=1e-3):
+                mismatches.append(f"{jname}: actuator_biasprm deviates from canonical PD contract")
             if not (
                 math.isclose(actual_fr[idx, 0], ref["forcerange"][idx, 0], rel_tol=1e-4, abs_tol=1e-3)
                 and math.isclose(actual_fr[idx, 1], ref["forcerange"][idx, 1], rel_tol=1e-4, abs_tol=1e-3)
@@ -240,10 +303,29 @@ def _audit_actuator_pd_alignment(
                 mismatches.append(
                     f"{jname}: forcerange={actual_fr[idx].tolist()} != expected {ref['forcerange'][idx].tolist()}"
                 )
+            if actual_clim[idx] != ref["ctrllimited"][idx] or (
+                actual_clim[idx] == 1
+                and not np.allclose(actual_crng[idx], ref["ctrlrange"][idx], rtol=1e-4, atol=1e-4)
+            ):
+                mismatches.append(
+                    f"{jname}: ctrllimited={int(actual_clim[idx])}/ctrlrange={actual_crng[idx].tolist()} "
+                    f"!= expected {int(ref['ctrllimited'][idx])}/{ref['ctrlrange'][idx].tolist()}"
+                )
             if not math.isclose(actual_arm[idx], ref["armature"][idx], rel_tol=1e-4, abs_tol=1e-5):
                 mismatches.append(
                     f"{jname}: armature={actual_arm[idx]:.6g} != expected {ref['armature'][idx]:.6g}"
                 )
+
+        # Controlled static zero-velocity torque equivalence across linear & saturated regimes.
+        actual_qfrc = _static_zero_vel_qfrc_probe(m, dof)
+        for cval, ref_tau in ref["static_qfrc"].items():
+            act_tau = actual_qfrc[cval]
+            for idx, jname in enumerate(spec.joints):
+                if not math.isclose(act_tau[idx], ref_tau[idx], rel_tol=1e-4, abs_tol=1e-3):
+                    mismatches.append(
+                        f"{jname}: static qfrc_actuator(ctrl={cval:g})={act_tau[idx]:.6g} Nm "
+                        f"!= expected {ref_tau[idx]:.6g} Nm"
+                    )
 
     if not math.isclose(float(m.opt.timestep), float(ref["timestep"]), rel_tol=0.0, abs_tol=1e-6):
         mismatches.append(f"sim timestep={float(m.opt.timestep):.6g} != expected {ref['timestep']:.6g}")
@@ -285,9 +367,16 @@ def _audit_actuator_pd_alignment(
         "verified": True,
         "checked_fields": [
             "joint_order",
+            "actuator_types",
+            "actuator_forcelimited",
+            "actuator_gear",
             "kp",
             "kd",
+            "gainprm",
+            "biasprm",
             "forcerange",
+            "ctrllimited",
+            "static_qfrc_equivalence",
             "armature",
             "action_scale",
             "vff",
@@ -313,6 +402,7 @@ def _build_check_eval_summary(
     actuator_alignment: Mapping[str, Any] | None = None,
     manifest_total_clips: int | None = None,
     formal_complete: bool = False,
+    clip_integrity_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Build honest single-policy ``eval_summary.json`` verifiable by ``check_eval.py``."""
     variant = (
@@ -374,7 +464,9 @@ def _build_check_eval_summary(
         "actuator_alignment": act_align,
         "cohort_scope": cohort_scope,
     }
-    return {
+    if clip_integrity_verified is not None:
+        row["clip_integrity_verified"] = bool(clip_integrity_verified)
+    out_doc: dict[str, Any] = {
         "schema": "flashmimic.eval-summary.v1",
         "manifest_sha256": manifest_sha256,
         "same_frame_aligned": True,
@@ -398,6 +490,9 @@ def _build_check_eval_summary(
             }
         ],
     }
+    if clip_integrity_verified is not None:
+        out_doc["clip_integrity_verified"] = bool(clip_integrity_verified)
+    return out_doc
 
 
 def _quat_mul_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
@@ -473,14 +568,43 @@ def _extract_drive_cpu(
     return scale, default_q
 
 
+def _extract_declared_clip_sha(clip: Mapping[str, Any], idx: int) -> str | None:
+    found: dict[str, str] = {}
+    for key in ("sha256", "npz_sha256", "file_sha256"):
+        if key in clip and clip[key] is not None:
+            raw = clip[key]
+            if not isinstance(raw, str):
+                raise ValueError(f"Evaluation manifest clip[{idx}].{key} must be a 64-hex string, got {raw!r}")
+            norm = raw.strip().lower()
+            if len(norm) != 64 or any(c not in "0123456789abcdef" for c in norm):
+                raise ValueError(f"Evaluation manifest clip[{idx}].{key} has invalid SHA-256 format: {raw!r}")
+            found[key] = norm
+    if len(set(found.values())) > 1:
+        raise ValueError(f"Evaluation manifest clip[{idx}] has conflicting SHA-256 fields: {found}")
+    return next(iter(found.values()), None)
+
+
+def _extract_declared_clip_frames(clip: Mapping[str, Any], idx: int) -> int | None:
+    found: dict[str, int] = {}
+    for key in ("num_frames", "frame_count", "frames", "length"):
+        if key in clip and clip[key] is not None:
+            raw = clip[key]
+            if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                raise ValueError(f"Evaluation manifest clip[{idx}].{key} must be a positive int, got {raw!r}")
+            found[key] = int(raw)
+    if len(set(found.values())) > 1:
+        raise ValueError(f"Evaluation manifest clip[{idx}] has conflicting frame-count fields: {found}")
+    return next(iter(found.values()), None)
+
+
 def _load_selected_clips_packed(
     manifest_file: Path,
     selected_indices: Sequence[int],
     *,
     spec: RobotSpec,
     motion_store_dir: Path | str | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Load selected clips into a contiguous packed ``(sum_frames, spec.ref_width)`` float32 table."""
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Load selected clips into packed ``(sum_frames, spec.ref_width)`` float32 after verifying clip identity & ABI."""
     manifest_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
     clips = manifest_doc.get("clips") or []
     manifest_bodies = list(manifest_doc.get("body_order") or spec.bodies)
@@ -501,27 +625,113 @@ def _load_selected_clips_packed(
             s, e = int(starts[idx]), int(all_ends[idx])
             chunks.append(pack({k: arrays[k][s:e] for k in _REQUIRED_CLIP_KEYS}, spec=spec))
             lengths.append(e - s)
-        return np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32), np.asarray(
-            lengths, dtype=np.int64
+        return (
+            np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32),
+            np.asarray(lengths, dtype=np.int64),
+            True,
         )
 
+    nb, dof = len(spec.bodies), spec.dof
+    expected_tails = {
+        "body_pos_w": (nb, 3),
+        "body_quat_w": (nb, 4),
+        "body_lin_vel_w": (nb, 3),
+        "body_ang_vel_w": (nb, 3),
+        "joint_pos": (dof,),
+        "joint_vel": (dof,),
+    }
+    manifest_fps = manifest_doc.get("fps")
+    if manifest_fps is not None and (isinstance(manifest_fps, bool) or not isinstance(manifest_fps, (int, float)) or float(manifest_fps) <= 0):
+        raise ValueError(f"Evaluation manifest has invalid top-level fps: {manifest_fps!r}")
+
+    all_verified = True
     chunks = []
     lengths = []
     for idx in selected_indices:
         clip = clips[idx]
-        clip_path = manifest_file.parent / clip["path"]
+        if not isinstance(clip, Mapping) or not isinstance(clip.get("path"), str) or not clip["path"]:
+            raise ValueError(f"Evaluation manifest clip[{idx}] missing valid 'path'")
+        rel_path = Path(clip["path"])
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(f"Evaluation manifest clip[{idx}] path escapes manifest directory: {clip['path']!r}")
+        clip_path = manifest_file.parent / rel_path
         if not clip_path.is_file():
             raise FileNotFoundError(
                 f"Evaluation clip archive missing: {clip_path} "
                 "(pass --motion-store-dir / --mmap-sidecar if clips are stored only in an mmap sidecar)"
             )
+
+        declared_sha = _extract_declared_clip_sha(clip, idx)
+        if declared_sha is not None:
+            actual_sha = sha256_file(clip_path)
+            if actual_sha != declared_sha:
+                raise ValueError(
+                    f"Evaluation clip[{idx}] ({clip_path}) SHA-256 mismatch: "
+                    f"manifest expects {declared_sha}, got {actual_sha}"
+                )
+        else:
+            all_verified = False
+
+        declared_frames = _extract_declared_clip_frames(clip, idx)
+        if declared_frames is None:
+            all_verified = False
+
+        clip_fps = clip.get("fps")
+        if clip_fps is not None:
+            if isinstance(clip_fps, bool) or not isinstance(clip_fps, (int, float)) or float(clip_fps) <= 0:
+                raise ValueError(f"Evaluation manifest clip[{idx}] has invalid fps: {clip_fps!r}")
+            if manifest_fps is not None and not math.isclose(float(clip_fps), float(manifest_fps), rel_tol=0.0, abs_tol=1e-4):
+                raise ValueError(
+                    f"Evaluation manifest clip[{idx}] fps ({clip_fps}) != manifest fps ({manifest_fps})"
+                )
+        expected_fps = clip_fps if clip_fps is not None else manifest_fps
+
         with np.load(clip_path, allow_pickle=False) as raw:
-            fields = {k: np.asarray(raw[k], dtype=np.float32) for k in _REQUIRED_CLIP_KEYS}
+            missing_keys = [k for k in _REQUIRED_CLIP_KEYS if k not in raw.files]
+            if missing_keys:
+                raise ValueError(f"Evaluation clip[{idx}] ({clip_path}) missing required fields: {missing_keys}")
+            if expected_fps is not None and "fps" in raw.files:
+                raw_fps = np.asarray(raw["fps"])
+                if raw_fps.size != 1 or not math.isclose(float(raw_fps.reshape(-1)[0]), float(expected_fps), rel_tol=0.0, abs_tol=1e-4):
+                    raise ValueError(
+                        f"Evaluation clip[{idx}] ({clip_path}) NPZ fps ({raw_fps!r}) != declared fps ({expected_fps})"
+                    )
+
+            fields: dict[str, np.ndarray] = {}
+            frame_count: int | None = None
+            for k in _REQUIRED_CLIP_KEYS:
+                arr = np.asarray(raw[k], dtype=np.float32)
+                if arr.ndim != 1 + len(expected_tails[k]) or tuple(arr.shape[1:]) != expected_tails[k]:
+                    raise ValueError(
+                        f"Evaluation clip[{idx}] ({clip_path}) field {k!r} shape {tuple(arr.shape)} "
+                        f"does not match RobotSpec {spec.name!r} tail {expected_tails[k]}"
+                    )
+                if frame_count is None:
+                    frame_count = int(arr.shape[0])
+                elif int(arr.shape[0]) != frame_count:
+                    raise ValueError(
+                        f"Evaluation clip[{idx}] ({clip_path}) field {k!r} length {arr.shape[0]} != {frame_count}"
+                    )
+                if not np.isfinite(arr).all():
+                    raise ValueError(f"Evaluation clip[{idx}] ({clip_path}) field {k!r} contains non-finite values")
+                fields[k] = arr
+
+        assert frame_count is not None
+        if frame_count < 2:
+            raise ValueError(f"Evaluation clip[{idx}] ({clip_path}) has < 2 frames ({frame_count})")
+        if declared_frames is not None and frame_count != declared_frames:
+            raise ValueError(
+                f"Evaluation clip[{idx}] ({clip_path}) frame count ({frame_count}) != "
+                f"manifest declared ({declared_frames})"
+            )
+
         packed = pack(fields, spec=spec)
         chunks.append(packed)
-        lengths.append(int(packed.shape[0]))
-    return np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32), np.asarray(
-        lengths, dtype=np.int64
+        lengths.append(frame_count)
+    return (
+        np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32),
+        np.asarray(lengths, dtype=np.int64),
+        all_verified,
     )
 
 
@@ -894,6 +1104,7 @@ def run_evaluation_rollout(
     spec: RobotSpec = G1,
     actuator_alignment: Mapping[str, Any] | None = None,
     manifest_total_clips: int | None = None,
+    clip_integrity_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Execute a post-step same-frame aligned evaluation rollout and write summary/eval_summary/CSV/NPZ.
 
@@ -1204,6 +1415,7 @@ def run_evaluation_rollout(
         actuator_alignment=actuator_alignment,
         manifest_total_clips=manifest_total_clips,
         formal_complete=formal_complete,
+        clip_integrity_verified=clip_integrity_verified,
     )
 
     atomic_json(out / "summary.json", summary)
@@ -1361,7 +1573,7 @@ def evaluate_policy(
     physics = materialize_friction_scene(scene_file, friction_scene, friction=1.0)
     eval_xml = physics["materialized"]["path"]
 
-    ref_np, clip_lengths = _load_selected_clips_packed(
+    ref_np, clip_lengths, clip_integrity_verified = _load_selected_clips_packed(
         motion_manifest,
         motion_clip_indices,
         spec=spec,
@@ -1384,6 +1596,7 @@ def evaluate_policy(
         "action_latency_enabled": False,
         "alignment_clock": "post_step_same_frame_k_eq_1_to_L_minus_1",
         "scene_sha256": physics["materialized"]["sha256"],
+        "clip_integrity_verified": bool(clip_integrity_verified),
     }
 
     clip_names = [str(clips_list[idx].get("id", f"clip_{idx:06d}")) for idx in selected_indices]
@@ -1418,6 +1631,7 @@ def evaluate_policy(
             spec=spec,
             actuator_alignment=actuator_alignment,
             manifest_total_clips=total_clips,
+            clip_integrity_verified=clip_integrity_verified,
         )
     finally:
         env.close()

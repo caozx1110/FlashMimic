@@ -76,7 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional expected SHA-256 hex digest for a custom --core-index file "
-            "(overrides the preset's built-in source_core_sha256 while preserving strict verification)"
+            "(or set FLASHMIMIC_SOURCE_CORE_SHA256; overrides the preset's built-in "
+            "source_core_sha256 while preserving strict verification)"
         ),
     )
     p.add_argument(

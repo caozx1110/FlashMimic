@@ -43,7 +43,13 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _make_headless_g1_xml(out_xml: Path, *, left_hip_pitch_kp: float | None = None) -> Path:
+def _make_headless_g1_xml(
+    out_xml: Path,
+    *,
+    left_hip_pitch_kp: float | None = None,
+    left_hip_pitch_gear: float | None = None,
+    left_hip_pitch_forcelimited: str | None = None,
+) -> Path:
     src_xml = REPO_ROOT / "src/flashmimic/assets/g1/g1_flashmimic.xml"
     loco_xml = REPO_ROOT / "src/flashmimic/assets/g1/locomotion_task.xml"
     root = ET.parse(src_xml).getroot()
@@ -58,10 +64,14 @@ def _make_headless_g1_xml(out_xml: Path, *, left_hip_pitch_kp: float | None = No
         for child in list(parent):
             if child.tag == "geom" and child.get("class") == "visual":
                 parent.remove(child)
-    if left_hip_pitch_kp is not None:
-        for pos in root.findall(".//actuator/position"):
-            if pos.get("name") == "left_hip_pitch_joint":
+    for pos in root.findall(".//actuator/position"):
+        if pos.get("name") == "left_hip_pitch_joint":
+            if left_hip_pitch_kp is not None:
                 pos.set("kp", str(left_hip_pitch_kp))
+            if left_hip_pitch_gear is not None:
+                pos.set("gear", str(left_hip_pitch_gear))
+            if left_hip_pitch_forcelimited is not None:
+                pos.set("forcelimited", str(left_hip_pitch_forcelimited))
     wb = root.find("worldbody")
     assert wb is not None
     ET.SubElement(wb, "geom", {"name": "floor", "type": "plane", "size": "0 0 0.05"})
@@ -1530,3 +1540,850 @@ def test_p2_4_sim2sim_rejects_mismatched_lookahead_and_p2_5_default_scene_resolu
     )
     assert chk_sp.returncode == 1
     assert "cannot mix multiple variants" in chk_sp.stdout
+
+
+# ---------------------------------------------------------------------------
+# Round-3 L2 Review Regressions (4 P1 + 4 P2)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path) -> None:
+    pytest.importorskip("unilab")
+    pytest.importorskip("omegaconf")
+    from flashmimic.algorithms.actors import build_resrms_actor
+    from flashmimic.cli import evaluate as cli_evaluate
+
+    good_xml = _make_headless_g1_xml(tmp_path / "g1_ok.xml")
+    gear_xml = _make_headless_g1_xml(tmp_path / "g1_gear01.xml", left_hip_pitch_gear=0.1)
+    unlim_xml = _make_headless_g1_xml(tmp_path / "g1_unlim.xml", left_hip_pitch_forcelimited="false")
+
+    # Confirm actual controlled static torques on the compiled XMLs match physical expectations.
+    def _static_tau(xml_p: Path, ctrl_val: float) -> float:
+        mm = mujoco.MjModel.from_xml_path(str(xml_p))
+        dd = mujoco.MjData(mm)
+        dd.qpos[:3] = (0.0, 0.0, 2.0)
+        dd.qpos[3:7] = (1.0, 0.0, 0.0, 0.0)
+        dd.qpos[7:] = 0.0
+        dd.qvel[:] = 0.0
+        dd.ctrl[:] = ctrl_val
+        mujoco.mj_forward(mm, dd)
+        return float(dd.qfrc_actuator[6])
+
+    assert _static_tau(good_xml, 0.1) == pytest.approx(9.9098, rel=1e-4)
+    assert _static_tau(good_xml, 5.0) == pytest.approx(139.0, rel=1e-4)
+    assert _static_tau(gear_xml, 0.1) == pytest.approx(0.99098, rel=1e-4)
+    assert _static_tau(gear_xml, 5.0) == pytest.approx(13.9, rel=1e-4)
+    assert _static_tau(unlim_xml, 5.0) == pytest.approx(495.49, rel=1e-4)
+
+    # Build a valid 1-clip store + real G1 EMA checkpoint.
+    m = mujoco.MjModel.from_xml_path(str(good_xml))
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "stand"))
+    mujoco.mj_forward(m, d)
+    body_ids = [m.body(b).id for b in G1.bodies]
+
+    clip_dir = tmp_path / "store" / "clips"
+    clip_dir.mkdir(parents=True)
+    cp = clip_dir / "000000.npz"
+    np.savez(
+        cp,
+        fps=np.asarray(50, dtype=np.int32),
+        body_pos_w=np.tile(d.xpos[body_ids].astype(np.float32)[None], (6, 1, 1)),
+        body_quat_w=np.tile(d.xquat[body_ids].astype(np.float32)[None], (6, 1, 1)),
+        body_lin_vel_w=np.zeros((6, len(G1.bodies), 3), dtype=np.float32),
+        body_ang_vel_w=np.zeros((6, len(G1.bodies), 3), dtype=np.float32),
+        joint_pos=np.tile(d.qpos[7:].astype(np.float32)[None], (6, 1)),
+        joint_vel=np.zeros((6, G1.dof), dtype=np.float32),
+    )
+    manifest_p = tmp_path / "store" / "manifest.json"
+    manifest_p.write_text(
+        json.dumps(
+            {
+                "schema": "unilab.sonic.motion",
+                "version": 1,
+                "fps": 50,
+                "joint_order": list(G1.joints),
+                "body_order": list(G1.bodies),
+                "clips": [
+                    {
+                        "id": "stand_0",
+                        "path": "clips/000000.npz",
+                        "num_frames": 6,
+                        "fps": 50,
+                        "sha256": _sha256_file(cp),
+                        "has_smpl": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    g1_cfg = load_config("configs/g1_default.yaml")
+    torch.manual_seed(31)
+    actor = build_resrms_actor(
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        device="cpu",
+        goal_dim=G1.goal_dim,
+        hidden_dim=64,
+        num_blocks=1,
+        hyperspherical_norm=True,
+    ).eval()
+    ckpt_p = tmp_path / "actor_ema.pt"
+    torch.save(
+        {
+            "schema": "flashmimic.actor-pack.v1",
+            "variant": "g1_default",
+            "seed": 31,
+            "method": "ema",
+            "weight_type": "ema",
+            "update_count": 10,
+            "actor_semantics": {
+                "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+                "kwargs": {
+                    "goal_dim": G1.goal_dim,
+                    "hidden_dim": 64,
+                    "num_blocks": 1,
+                    "hyperspherical_norm": True,
+                },
+                "obs_dim": G1.actor_dim,
+                "action_dim": G1.dof,
+            },
+            "actor": actor.state_dict(),
+            "obs_normalizer": {
+                "_mean": torch.zeros((1, G1.actor_dim), dtype=torch.float32),
+                "_std": torch.ones((1, G1.actor_dim), dtype=torch.float32),
+                "count": torch.tensor(10, dtype=torch.int64),
+            },
+            "config": g1_cfg,
+        },
+        ckpt_p,
+    )
+
+    # Normal XML passes pd_aligned=True & check_eval --require-pd-aligned exit 0.
+    ok_out = tmp_path / "eval_ok"
+    assert (
+        cli_evaluate.main(
+            [
+                "--checkpoint", str(ckpt_p), "--manifest", str(manifest_p),
+                "--xml-path", str(good_xml), "--protocol", "strict",
+                "--device", "cpu", "--output-dir", str(ok_out),
+            ]
+        )
+        == 0
+    )
+    ok_es = json.loads((ok_out / "eval_summary.json").read_text(encoding="utf-8"))
+    assert ok_es["pd_aligned"] is True
+    assert ok_es["actuator_alignment"]["mismatches"] == []
+    assert (
+        subprocess.run(
+            [sys.executable, str(CHECK_EVAL), str(ok_out / "eval_summary.json"), "--require-pd-aligned"],
+            capture_output=True, text=True, check=False,
+        ).returncode
+        == 0
+    )
+
+    # Both gear="0.1" AND forcelimited="false" MUST mark pd_aligned=False and fail check_eval --require-pd-aligned!
+    for tag, bad_xml, expect_tok in (
+        ("gear", gear_xml, "actuator_gear"),
+        ("unlim", unlim_xml, "actuator_forcelimited"),
+    ):
+        out_dir = tmp_path / f"eval_{tag}"
+        assert (
+            cli_evaluate.main(
+                [
+                    "--checkpoint", str(ckpt_p), "--manifest", str(manifest_p),
+                    "--xml-path", str(bad_xml), "--protocol", "strict",
+                    "--device", "cpu", "--output-dir", str(out_dir),
+                ]
+            )
+            == 0
+        )
+        es = json.loads((out_dir / "eval_summary.json").read_text(encoding="utf-8"))
+        assert es["pd_aligned"] is False
+        assert es["actuator_alignment"]["pd_aligned"] is False
+        assert any(expect_tok in msg for msg in es["actuator_alignment"]["mismatches"])
+        assert any("static qfrc_actuator" in msg for msg in es["actuator_alignment"]["mismatches"])
+        chk = subprocess.run(
+            [sys.executable, str(CHECK_EVAL), str(out_dir / "eval_summary.json"), "--require-pd-aligned"],
+            capture_output=True, text=True, check=False,
+        )
+        assert chk.returncode == 1
+
+
+def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverified(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("unilab")
+    pytest.importorskip("omegaconf")
+    from flashmimic.algorithms.actors import build_resrms_actor
+    from flashmimic.cli import evaluate as cli_evaluate
+
+    xml_path = _make_headless_g1_xml(tmp_path / "g1.xml")
+    m = mujoco.MjModel.from_xml_path(str(xml_path))
+    d = mujoco.MjData(m)
+    mujoco.mj_resetDataKeyframe(m, d, mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_KEY, "stand"))
+    mujoco.mj_forward(m, d)
+    body_ids = [m.body(b).id for b in G1.bodies]
+
+    def _write_clip(path: Path, n_frames: int, j0: float) -> None:
+        qpos = np.tile(d.qpos[7:].astype(np.float32)[None], (n_frames, 1))
+        qpos[:, 0] = float(j0)
+        np.savez(
+            path,
+            fps=np.asarray(50, dtype=np.int32),
+            body_pos_w=np.tile(d.xpos[body_ids].astype(np.float32)[None], (n_frames, 1, 1)),
+            body_quat_w=np.tile(d.xquat[body_ids].astype(np.float32)[None], (n_frames, 1, 1)),
+            body_lin_vel_w=np.zeros((n_frames, len(G1.bodies), 3), dtype=np.float32),
+            body_ang_vel_w=np.zeros((n_frames, len(G1.bodies), 3), dtype=np.float32),
+            joint_pos=qpos,
+            joint_vel=np.zeros((n_frames, G1.dof), dtype=np.float32),
+        )
+
+    store_a = tmp_path / "store_a"
+    (store_a / "clips").mkdir(parents=True)
+    clip_a = store_a / "clips/000000.npz"
+    _write_clip(clip_a, 120, 0.25)
+    manifest_a = store_a / "manifest.json"
+    manifest_a.write_text(
+        json.dumps(
+            {
+                "schema": "unilab.sonic.motion",
+                "version": 1,
+                "fps": 50,
+                "joint_order": list(G1.joints),
+                "body_order": list(G1.bodies),
+                "clips": [
+                    {
+                        "id": "A",
+                        "path": "clips/000000.npz",
+                        "num_frames": 120,
+                        "fps": 50,
+                        "sha256": _sha256_file(clip_a),
+                        "has_smpl": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    g1_cfg = load_config("configs/g1_default.yaml")
+    torch.manual_seed(37)
+    actor = build_resrms_actor(
+        obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=1, hyperspherical_norm=True,
+    ).eval()
+    ckpt_p = tmp_path / "actor_ema.pt"
+    torch.save(
+        {
+            "schema": "flashmimic.actor-pack.v1",
+            "variant": "g1_default", "seed": 37, "method": "ema", "weight_type": "ema", "update_count": 10,
+            "actor_semantics": {
+                "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+                "kwargs": {"goal_dim": G1.goal_dim, "hidden_dim": 64, "num_blocks": 1, "hyperspherical_norm": True},
+                "obs_dim": G1.actor_dim, "action_dim": G1.dof,
+            },
+            "actor": actor.state_dict(),
+            "obs_normalizer": {
+                "_mean": torch.zeros((1, G1.actor_dim), dtype=torch.float32),
+                "_std": torch.ones((1, G1.actor_dim), dtype=torch.float32),
+                "count": torch.tensor(10, dtype=torch.int64),
+            },
+            "config": g1_cfg,
+        },
+        ckpt_p,
+    )
+
+    # 1. Intact 120-frame A passes with clip_integrity_verified=True.
+    out_ok = tmp_path / "eval_ok"
+    assert (
+        cli_evaluate.main(
+            [
+                "--checkpoint", str(ckpt_p), "--manifest", str(manifest_a),
+                "--xml-path", str(xml_path), "--protocol", "supermimic",
+                "--device", "cpu", "--output-dir", str(out_ok),
+            ]
+        )
+        == 0
+    )
+    es_ok = json.loads((out_ok / "eval_summary.json").read_text(encoding="utf-8"))
+    assert es_ok["clip_integrity_verified"] is True
+    assert (
+        subprocess.run(
+            [sys.executable, str(CHECK_EVAL), str(out_ok / "eval_summary.json"), "--require-pd-aligned"],
+            capture_output=True, text=True, check=False,
+        ).returncode
+        == 0
+    )
+
+    # 2. Truncated 3-frame A.npz under untouched manifest A MUST fail closed (exit 2) with NO report written!
+    store_trim = tmp_path / "store_trim3"
+    shutil.copytree(store_a, store_trim)
+    _write_clip(store_trim / "clips/000000.npz", 3, 0.25)
+    out_trim = tmp_path / "eval_trim3"
+    assert (
+        cli_evaluate.main(
+            [
+                "--checkpoint", str(ckpt_p), "--manifest", str(store_trim / "manifest.json"),
+                "--xml-path", str(xml_path), "--protocol", "supermimic",
+                "--device", "cpu", "--output-dir", str(out_trim),
+            ]
+        )
+        == 2
+    )
+    assert not (out_trim / "summary.json").exists()
+    assert not (out_trim / "eval_summary.json").exists()
+
+    # 3. Same-shape swapped B.npz (120 frames, j0=0.50) under untouched manifest A MUST fail closed (exit 2)!
+    store_swap = tmp_path / "store_swapb"
+    shutil.copytree(store_a, store_swap)
+    _write_clip(store_swap / "clips/000000.npz", 120, 0.50)
+    out_swap = tmp_path / "eval_swapb"
+    assert (
+        cli_evaluate.main(
+            [
+                "--checkpoint", str(ckpt_p), "--manifest", str(store_swap / "manifest.json"),
+                "--xml-path", str(xml_path), "--protocol", "supermimic",
+                "--device", "cpu", "--output-dir", str(out_swap),
+            ]
+        )
+        == 2
+    )
+    assert not (out_swap / "summary.json").exists()
+    assert not (out_swap / "eval_summary.json").exists()
+
+    # 4. Minimal hand-written manifest omitting sha256 & num_frames marks clip_integrity_verified=False
+    #    and strict check_eval rejects it!
+    store_min = tmp_path / "store_minimal"
+    (store_min / "clips").mkdir(parents=True)
+    _write_clip(store_min / "clips/000000.npz", 5, 0.25)
+    min_manifest = store_min / "manifest.json"
+    min_manifest.write_text(
+        json.dumps(
+            {
+                "joint_order": list(G1.joints),
+                "body_order": list(G1.bodies),
+                "clips": [{"id": "mini", "path": "clips/000000.npz"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_min = tmp_path / "eval_minimal"
+    assert (
+        cli_evaluate.main(
+            [
+                "--checkpoint", str(ckpt_p), "--manifest", str(min_manifest),
+                "--xml-path", str(xml_path), "--protocol", "supermimic",
+                "--device", "cpu", "--output-dir", str(out_min),
+            ]
+        )
+        == 0
+    )
+    es_min = json.loads((out_min / "eval_summary.json").read_text(encoding="utf-8"))
+    assert es_min["clip_integrity_verified"] is False
+    chk_min = subprocess.run(
+        [sys.executable, str(CHECK_EVAL), str(out_min / "eval_summary.json"), "--require-pd-aligned"],
+        capture_output=True, text=True, check=False,
+    )
+    assert chk_min.returncode == 1
+    assert "clip_integrity_verified" in chk_min.stdout
+
+
+def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_a, mmap_a = _build_prepared_motion_store(
+        tmp_path / "A", num_frames_per_clip=[120], joint0_values=[0.25], source_clip_ids=[1]
+    )
+    _, mmap_b = _build_prepared_motion_store(
+        tmp_path / "B", num_frames_per_clip=[120], joint0_values=[0.50], source_clip_ids=[1]
+    )
+    # Write a real verify_receipt.json INSIDE mmap_a so copies carry it too.
+    receipt_a = mmap_a / "verify_receipt.json"
+    assert (
+        cli_prepare_data.main(
+            ["verify", "--manifest", str(manifest_a), "--mmap", str(mmap_a), "--receipt", str(receipt_a)]
+        )
+        == 0
+    )
+    rec_doc = json.loads(receipt_a.read_text(encoding="utf-8"))
+    assert rec_doc["status"] == "ok"
+    assert rec_doc["metadata_sha256"] == _sha256_file(mmap_a / "metadata.json")
+    assert rec_doc["source_manifest_sha256"] == _sha256_file(manifest_a)
+
+    # Positive control: valid A with verify_receipt.json loads cleanly with joint0 == 0.25.
+    ref_ok, _ = load_store_tensor(mmap_a, manifest_a, spec=G1, device="cpu")
+    assert float(ref_ok[0, 182].item()) == pytest.approx(0.25)
+
+    def _assert_zero_memmap_and_empty(bad_store: Path, match_re: str) -> None:
+        memmap_calls = 0
+        empty_calls = 0
+        real_np_load = np.load
+        real_empty = torch.empty
+
+        def _spy_load(*args, **kwargs):
+            nonlocal memmap_calls
+            if kwargs.get("mmap_mode") is not None:
+                memmap_calls += 1
+            return real_np_load(*args, **kwargs)
+
+        def _spy_empty(*args, **kwargs):
+            nonlocal empty_calls
+            empty_calls += 1
+            return real_empty(*args, **kwargs)
+
+        monkeypatch.setattr(np, "load", _spy_load)
+        monkeypatch.setattr(torch, "empty", _spy_empty)
+        try:
+            with pytest.raises(ValueError, match=match_re):
+                load_store_tensor(bad_store, manifest_a, spec=G1, device="cpu")
+        finally:
+            monkeypatch.undo()
+        assert memmap_calls == 0, f"Expected 0 memmap calls before failure, got {memmap_calls}"
+        assert empty_calls == 0, f"Expected 0 torch.empty calls before failure, got {empty_calls}"
+
+    # 1. Swap fields.joint_pos <-> fields.joint_vel inside metadata.json (all .npy untouched!) -> 0 memmap, 0 empty, CLI exit 2!
+    swap_fields = tmp_path / "swap_fields"
+    shutil.copytree(mmap_a, swap_fields)
+    (swap_fields / "trusted-receipt.json").unlink()
+    (swap_fields / "verify_receipt.json").unlink()
+    meta_sf = json.loads((swap_fields / "metadata.json").read_text(encoding="utf-8"))
+    meta_sf["fields"]["joint_pos"], meta_sf["fields"]["joint_vel"] = (
+        meta_sf["fields"]["joint_vel"],
+        meta_sf["fields"]["joint_pos"],
+    )
+    (swap_fields / "metadata.json").write_text(json.dumps(meta_sf, indent=2), encoding="utf-8")
+    _assert_zero_memmap_and_empty(swap_fields, "must strictly equal 'arrays/joint_pos.npy'")
+    assert (
+        cli_train.main(
+            [
+                "--config", "configs/g1_default.yaml", "--backend", "native",
+                "--motion-manifest", str(manifest_a), "--mmap-sidecar", str(swap_fields),
+                "--allow-uniform-fallback", "--max-updates", "1",
+            ]
+        )
+        == 2
+    )
+
+    # 2. Tamper schema / version / clip_count / clip_source_ids individually -> 0 memmap, 0 empty, CLI exit 2!
+    for field_name, bad_val, match_tok in (
+        ("schema", "bad.schema", "schema mismatch"),
+        ("version", 2, "version mismatch"),
+        ("clip_count", 99, "clip_count"),
+        ("clip_source_ids", [2], "clip_source_ids"),
+    ):
+        bad_meta_dir = tmp_path / f"bad_{field_name}"
+        shutil.copytree(mmap_a, bad_meta_dir)
+        (bad_meta_dir / "trusted-receipt.json").unlink()
+        (bad_meta_dir / "verify_receipt.json").unlink()
+        md = json.loads((bad_meta_dir / "metadata.json").read_text(encoding="utf-8"))
+        md[field_name] = bad_val
+        (bad_meta_dir / "metadata.json").write_text(json.dumps(md, indent=2), encoding="utf-8")
+        _assert_zero_memmap_and_empty(bad_meta_dir, match_tok)
+        assert (
+            cli_train.main(
+                [
+                    "--config", "configs/g1_default.yaml", "--backend", "native",
+                    "--motion-manifest", str(manifest_a), "--mmap-sidecar", str(bad_meta_dir),
+                    "--allow-uniform-fallback", "--max-updates", "1",
+                ]
+            )
+            == 2
+        )
+
+    # 3. Replace BOTH arrays/joint_pos.npy AND its metadata SHA with B's values while keeping A's verify_receipt.json!
+    forged_meta_dir = tmp_path / "forged_with_receipt"
+    shutil.copytree(mmap_a, forged_meta_dir)
+    (forged_meta_dir / "trusted-receipt.json").unlink()  # Force verify_receipt.json alone to catch it!
+    shutil.copyfile(mmap_b / "arrays/joint_pos.npy", forged_meta_dir / "arrays/joint_pos.npy")
+    meta_b = json.loads((mmap_b / "metadata.json").read_text(encoding="utf-8"))
+    meta_f = json.loads((forged_meta_dir / "metadata.json").read_text(encoding="utf-8"))
+    meta_f["fields"]["joint_pos"]["sha256"] = meta_b["fields"]["joint_pos"]["sha256"]
+    (forged_meta_dir / "metadata.json").write_text(json.dumps(meta_f, indent=2), encoding="utf-8")
+    _assert_zero_memmap_and_empty(forged_meta_dir, "verify_receipt.json.*mismatch")
+    assert (
+        cli_train.main(
+            [
+                "--config", "configs/g1_default.yaml", "--backend", "native",
+                "--motion-manifest", str(manifest_a), "--mmap-sidecar", str(forged_meta_dir),
+                "--allow-uniform-fallback", "--max-updates", "1",
+            ]
+        )
+        == 2
+    )
+
+    # 4. Replace 5th consumed array (arrays/joint_pos.npy) -> MUST fail with ZERO memmap & ZERO torch.empty!
+    replace_5th = tmp_path / "replace_5th"
+    shutil.copytree(mmap_a, replace_5th)
+    shutil.copyfile(mmap_b / "arrays/joint_pos.npy", replace_5th / "arrays/joint_pos.npy")
+    _assert_zero_memmap_and_empty(replace_5th, "SHA-256 mismatch")
+
+
+def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from flashmimic_v2.runner import _extract_manifest_clip_ids
+
+    # 1. AB & BA stores without source_clip_id, having ONLY ordinary row number "index": 1, 2 -> MUST fail closed!
+    core_p = tmp_path / "core_12.json"
+    core_p.write_text(json.dumps({"eligible": [1, 2], "core": [1]}), encoding="utf-8")
+    core_sha = _sha256_file(core_p)
+
+    for tag, jvals, names in (("AB", [0.25, 0.50], ["A", "B"]), ("BA", [0.50, 0.25], ["B", "A"])):
+        m_path, mm_dir = _build_prepared_motion_store(
+            tmp_path / f"ord_{tag}",
+            num_frames_per_clip=[60, 60],
+            joint0_values=jvals,
+            include_source_clip_id=False,
+            clip_ids=names,
+        )
+        # Add ordinary row number "index": 1, 2 and rebuild mmap cleanly.
+        doc = json.loads(m_path.read_text(encoding="utf-8"))
+        for r_i, clip in enumerate(doc["clips"], start=1):
+            clip["index"] = r_i
+        m_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        mm_ord = tmp_path / f"ord_{tag}_mmap"
+        assert cli_prepare_data.main(["mmap", "--manifest", str(m_path), "--output", str(mm_ord)]) == 0
+        assert _extract_manifest_clip_ids(m_path) is None
+
+        cfg = load_config(
+            "configs/g1_default.yaml",
+            motion_manifest=m_path,
+            mmap_sidecar=mm_ord,
+            core_index=core_p,
+            source_core_sha256=core_sha,
+        )
+        res = validate_v2_config(cfg, require_runnable=True, verify_paths=True)
+        assets = V2AssetSpec(
+            backend="native", motion_store_dir=mm_ord, motion_manifest_path=m_path, use_cuda_graph=False
+        )
+        ref, ends, ids = _resolve_assets_motion(res, assets, "cpu")
+        assert ids is None
+        with pytest.raises(ValueError, match="corpus-bound order proof"):
+            _build_verified_sampler(res, ref, ends, assets, corpus_clip_ids=ids)
+        assert (
+            cli_train.main(
+                [
+                    "--config", "configs/g1_default.yaml", "--backend", "native",
+                    "--motion-manifest", str(m_path), "--mmap-sidecar", str(mm_ord),
+                    "--core-index", str(core_p), "--source-core-sha256", core_sha,
+                    "--max-updates", "1",
+                ]
+            )
+            == 2
+        )
+
+    # 2. Conflicting multi-key row (source_clip_id=[1,2] AND source_idx=[2,1]) -> rejected by BOTH prepare-data AND train!
+    m_base, _ = _build_prepared_motion_store(
+        tmp_path / "contra",
+        num_frames_per_clip=[60, 60],
+        joint0_values=[0.25, 0.50],
+        include_source_clip_id=True,
+        source_clip_ids=[1, 2],
+        clip_ids=["A", "B"],
+    )
+    contra_doc = json.loads(m_base.read_text(encoding="utf-8"))
+    contra_doc["clips"][0]["source_idx"] = 2
+    contra_doc["clips"][1]["source_idx"] = 1
+    m_base.write_text(json.dumps(contra_doc, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Conflicting clip source IDs"):
+        cli_prepare_data.main(["mmap", "--manifest", str(m_base), "--output", str(tmp_path / "contra_mmap")])
+    with pytest.raises(ValueError, match="Conflicting clip source IDs"):
+        _extract_manifest_clip_ids(m_base)
+
+    # 3. Legal non-monotonic BA [2,1] with explicit source_clip_id=[2,1] and core=[1] maps to position [1],
+    #    AND P2-C env vars FLASHMIMIC_CORE_INDEX + FLASHMIMIC_SOURCE_CORE_SHA256 work end-to-end!
+    m_ba, mm_ba = _build_prepared_motion_store(
+        tmp_path / "legal_ba_p1d",
+        num_frames_per_clip=[60, 60],
+        joint0_values=[0.50, 0.25],
+        include_source_clip_id=True,
+        source_clip_ids=[2, 1],
+        clip_ids=["B", "A"],
+    )
+    core_ba = tmp_path / "core_ba_p1d.json"
+    core_ba.write_text(json.dumps({"eligible": [2, 1], "core": [1]}), encoding="utf-8")
+    core_ba_sha = _sha256_file(core_ba)
+
+    monkeypatch.setenv("FLASHMIMIC_CORE_INDEX", str(core_ba))
+    monkeypatch.setenv("FLASHMIMIC_SOURCE_CORE_SHA256", core_ba_sha)
+    assert cli_train.main(["--config", "configs/g1_default.yaml", "--validate-only"]) == 0
+    monkeypatch.delenv("FLASHMIMIC_CORE_INDEX")
+    monkeypatch.delenv("FLASHMIMIC_SOURCE_CORE_SHA256")
+    assert (
+        cli_train.main(["--config", "configs/g1_default.yaml", "--allow-uniform-fallback", "--validate-only"])
+        == 0
+    )
+
+    cfg_ba = load_config(
+        "configs/g1_default.yaml",
+        motion_manifest=m_ba, mmap_sidecar=mm_ba, core_index=core_ba, source_core_sha256=core_ba_sha,
+    )
+    res_ba = validate_v2_config(cfg_ba, require_runnable=True, verify_paths=True)
+    assets_ba = V2AssetSpec(
+        backend="native", motion_store_dir=mm_ba, motion_manifest_path=m_ba, use_cuda_graph=False
+    )
+    ref_ba, ends_ba, ids_ba = _resolve_assets_motion(res_ba, assets_ba, "cpu")
+    assert ids_ba == [2, 1]
+    _, meta_ba = _build_verified_sampler(res_ba, ref_ba, ends_ba, assets_ba, corpus_clip_ids=ids_ba)
+    assert meta_ba is not None and meta_ba["core_positions"] == [1]
+
+
+def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("unilab")
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    import struct
+
+    from flashmimic.algorithms.actors import build_resrms_actor
+
+    cfg = load_config("configs/g1_default.yaml")
+    torch.manual_seed(41)
+    actor = build_resrms_actor(
+        obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=1, hyperspherical_norm=True,
+    ).eval()
+    ckpt = tmp_path / "actor_ema.pt"
+    torch.save(
+        {
+            "schema": "flashmimic.actor-pack.v1",
+            "variant": "g1_default", "seed": 41, "method": "ema", "weight_type": "ema", "update_count": 10,
+            "actor_semantics": {
+                "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+                "kwargs": {"goal_dim": G1.goal_dim, "hidden_dim": 64, "num_blocks": 1, "hyperspherical_norm": True},
+                "obs_dim": G1.actor_dim, "action_dim": G1.dof,
+            },
+            "actor": actor.state_dict(),
+            "obs_normalizer": {
+                "_mean": torch.zeros((1, G1.actor_dim), dtype=torch.float32),
+                "_std": torch.ones((1, G1.actor_dim), dtype=torch.float32),
+                "count": torch.tensor(10, dtype=torch.int64),
+            },
+            "config": cfg,
+        },
+        ckpt,
+    )
+    policy_dir = tmp_path / "policy_bundle"
+    assert cli_export.main(["--checkpoint", str(ckpt), "--output-dir", str(policy_dir), "--verify-samples", "4"]) == 0
+
+    def _make_pack(mdir: Path, offsets: list[int], goal_fill: float) -> None:
+        mdir.mkdir(parents=True)
+        T = 8
+        header = struct.pack("<4sIIIIIf36s", b"FBM1", 1, T, 29, 730, 792, 50.0, b"\x00" * 36)
+        rec = np.zeros((T, 792), dtype="<f4")
+        rec[:, 58] = 1.0
+        rec[:, 62:] = np.float32(goal_fill)
+        bin_p = mdir / "01_walk_turn_steady.bin"
+        bin_p.write_bytes(header + rec.tobytes())
+        npz_p = mdir / "01_walk_turn_steady.npz"
+        np.savez(
+            npz_p,
+            root_pos_ref=np.tile(np.array([[0.0, 0.0, 0.793]], dtype=np.float32), (T, 1)),
+            root_quat_ref=np.tile(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), (T, 1)),
+            root_lin_vel_ref=np.zeros((T, 3), dtype=np.float32),
+            root_ang_vel_ref=np.zeros((T, 3), dtype=np.float32),
+            q_ref_sdk=np.zeros((T, 29), dtype=np.float32),
+            dq_ref_sdk=np.zeros((T, 29), dtype=np.float32),
+            goal_vec=np.full((T, 730), goal_fill, dtype=np.float32),
+            future_frame_offsets=np.asarray(offsets, dtype=np.int32),
+        )
+        (mdir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema": "flashmimic.motion_pack.v1",
+                    "fps": 50.0,
+                    "future_frame_offsets": offsets,
+                    "clips": [
+                        {
+                            "name": "01_walk_turn_steady",
+                            "num_frames": T,
+                            "bin_file": bin_p.name,
+                            "bin_sha256": _sha256_file(bin_p),
+                            "npz_file": npz_p.name,
+                            "npz_sha256": _sha256_file(npz_p),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    pack_ms = tmp_path / "pack_ms"
+    _make_pack(pack_ms, [1, 2, 3, 5, 8, 12, 18, 26, 37, 50], 0.25)
+    pack_legacy = tmp_path / "pack_legacy"
+    _make_pack(pack_legacy, list(range(1, 11)), 0.75)
+
+    # Case 1: Swap ONLY 01_walk_turn_steady.bin inside pack_ms with pack_legacy's .bin.
+    pack_mix = tmp_path / "pack_mix"
+    shutil.copytree(pack_ms, pack_mix)
+    shutil.copyfile(pack_legacy / "01_walk_turn_steady.bin", pack_mix / "01_walk_turn_steady.bin")
+
+    # Case 2: Keep original multiscale ONNX, tamper deploy_meta.yaml to [1..10], pair with pack_legacy.
+    policy_tampered = tmp_path / "policy_tampered"
+    shutil.copytree(policy_dir, policy_tampered)
+    dm_p = policy_tampered / "params/deploy_meta.yaml"
+    dm_doc = yaml.safe_load(dm_p.read_text(encoding="utf-8"))
+    dm_doc["control_contract"]["future_frame_offsets"] = list(range(1, 11))
+    dm_p.write_text(yaml.safe_dump(dm_doc, sort_keys=False), encoding="utf-8")
+
+    xml_headless = _make_headless_g1_xml(tmp_path / "g1_headless.xml")
+    dummy_meshes = tmp_path / "meshes"
+    dummy_meshes.mkdir()
+
+    for case_name, pdir, mdir, expect_err in (
+        ("single_bin_swap", policy_dir, pack_mix, "bin_sha256 mismatch"),
+        ("onnx_yaml_conflict", policy_tampered, pack_legacy, "Conflicting future_frame_offsets|disagrees"),
+    ):
+        out_dir = tmp_path / f"out_{case_name}"
+        probe = "\n".join(
+            [
+                "import json, sys",
+                "import mujoco",
+                f"sys.path.insert(0, {str(REPO_ROOT / 'deploy')!r})",
+                "import sim2sim_mujoco as s",
+                "counts = {'rollouts': 0, 'mj_steps': 0}",
+                "orig_rollout = s.run_single_clip_sim2sim",
+                "orig_step = mujoco.mj_step",
+                "def _spy_rollout(*a, **kw):",
+                "    counts['rollouts'] += 1",
+                "    return orig_rollout(*a, **kw)",
+                "def _spy_step(*a, **kw):",
+                "    counts['mj_steps'] += 1",
+                "    return orig_step(*a, **kw)",
+                "s.run_single_clip_sim2sim = _spy_rollout",
+                "mujoco.mj_step = _spy_step",
+                f"rc = s.main(['--policy-dir', {str(pdir)!r}, '--motion-dir', {str(mdir)!r}, "
+                f"'--scene-xml', {str(xml_headless)!r}, '--mesh-dir', {str(dummy_meshes)!r}, "
+                f"'--output-dir', {str(out_dir)!r}, '--safety-guard-mode', 'raw-only', '--latency-iters', '5'])",
+                "print('RESULT=' + json.dumps({'rc': rc, **counts}))",
+            ]
+        )
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT=")][-1]
+        res = json.loads(line.split("RESULT=", 1)[1])
+        assert res["rc"] == 2
+        assert res["rollouts"] == 0
+        assert res["mj_steps"] == 0
+        assert not (out_dir / "sim2sim_results.json").exists()
+        assert any(tok in proc.stderr for tok in expect_err.split("|")), proc.stderr
+
+
+def test_r3_p2_b_check_eval_rejects_contradictory_scope_and_counts(tmp_path: Path) -> None:
+    base_subset = {
+        "schema": "flashmimic.eval-summary.v1",
+        "same_frame_aligned": True,
+        "rate_unit": "percent",
+        "comparison_mode": "single_policy",
+        "pd_aligned": True,
+        "actuator_alignment": {"profile": "g1_29dof_native_pd", "pd_aligned": True},
+        "cohort_scope": {
+            "full_corpus_survival": False,
+            "common_paired_error": False,
+            "evaluated_clips": 1,
+            "manifest_total_clips": 2,
+            "completed_clips": 0,
+        },
+        "rows": [
+            {
+                "variant": "g1_default",
+                "protocol": "strict",
+                "seed": 7,
+                "weight_type": "ema",
+                "same_frame_aligned": True,
+                "total_clips": 1,
+                "passed": 0,
+                "failed": 1,
+                "unresolved": 0,
+                "pass_rate": 0.0,
+                "mpjpe_l_mm": 171.7,
+                "drift_mm": 136.9,
+                "pd_aligned": True,
+                "actuator_alignment": {"profile": "g1_29dof_native_pd", "pd_aligned": True},
+                "cohort_scope": {
+                    "full_corpus_survival": False,
+                    "common_paired_error": False,
+                    "evaluated_clips": 1,
+                    "manifest_total_clips": 2,
+                    "completed_clips": 0,
+                },
+            }
+        ],
+    }
+
+    # Honest single-policy 1/2 subset passes.
+    honest_p = tmp_path / "honest.json"
+    honest_p.write_text(json.dumps(base_subset), encoding="utf-8")
+    assert (
+        subprocess.run(
+            [sys.executable, str(CHECK_EVAL), str(honest_p), "--require-pd-aligned"],
+            capture_output=True, text=True, check=False,
+        ).returncode
+        == 0
+    )
+
+    # 1. single_policy forging full_corpus_survival=True on 1/2 subset -> MUST exit 1!
+    forge_fcs = deepcopy(base_subset)
+    forge_fcs["cohort_scope"]["full_corpus_survival"] = True
+    forge_fcs["rows"][0]["cohort_scope"]["full_corpus_survival"] = True
+    p1 = tmp_path / "forge_fcs.json"
+    p1.write_text(json.dumps(forge_fcs), encoding="utf-8")
+    r1 = subprocess.run(
+        [sys.executable, str(CHECK_EVAL), str(p1), "--require-pd-aligned"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 1 and "subset coverage" in r1.stdout
+
+    # 2. single_policy forging common_paired_error=True -> MUST exit 1!
+    forge_cpe = deepcopy(base_subset)
+    forge_cpe["cohort_scope"]["common_paired_error"] = True
+    forge_cpe["rows"][0]["cohort_scope"]["common_paired_error"] = True
+    p2 = tmp_path / "forge_cpe.json"
+    p2.write_text(json.dumps(forge_cpe), encoding="utf-8")
+    r2 = subprocess.run(
+        [sys.executable, str(CHECK_EVAL), str(p2), "--require-pd-aligned"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 1 and "common_paired_error=true" in r2.stdout
+
+    # 3. ranking forging both True on 1/2 subset, 0 completed, 1 variant -> MUST exit 1!
+    forge_rank = deepcopy(base_subset)
+    forge_rank["comparison_mode"] = "ranking"
+    forge_rank["cohort_scope"]["full_corpus_survival"] = True
+    forge_rank["cohort_scope"]["common_paired_error"] = True
+    forge_rank["rows"][0]["cohort_scope"]["full_corpus_survival"] = True
+    forge_rank["rows"][0]["cohort_scope"]["common_paired_error"] = True
+    p3 = tmp_path / "forge_rank.json"
+    p3.write_text(json.dumps(forge_rank), encoding="utf-8")
+    r3 = subprocess.run(
+        [sys.executable, str(CHECK_EVAL), str(p3), "--require-pd-aligned"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r3.returncode == 1
+    out3 = json.loads(r3.stdout)
+    assert any("subset coverage" in e for e in out3["errors"])
+    assert any("completed" in e for e in out3["errors"])
+    assert any("at least 2 distinct variants" in e for e in out3["errors"])
+
+    # 4. ranking with 2 variants, full 2/2 coverage, but 0 completed -> MUST STILL exit 1!
+    zero_comp_rank = deepcopy(forge_rank)
+    zero_comp_rank["cohort_scope"].update({"evaluated_clips": 2, "manifest_total_clips": 2, "completed_clips": 0})
+    zero_comp_rank["rows"][0].update({"total_clips": 2, "passed": 0, "failed": 2})
+    zero_comp_rank["rows"][0]["cohort_scope"].update(
+        {"evaluated_clips": 2, "manifest_total_clips": 2, "completed_clips": 0}
+    )
+    row2 = deepcopy(zero_comp_rank["rows"][0])
+    row2["variant"] = "baseline"
+    zero_comp_rank["rows"].append(row2)
+    p4 = tmp_path / "zero_comp_rank.json"
+    p4.write_text(json.dumps(zero_comp_rank), encoding="utf-8")
+    r4 = subprocess.run(
+        [sys.executable, str(CHECK_EVAL), str(p4), "--require-pd-aligned"],
+        capture_output=True, text=True, check=False,
+    )
+    assert r4.returncode == 1 and "completed" in r4.stdout

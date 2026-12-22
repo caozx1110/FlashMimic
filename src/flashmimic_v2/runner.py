@@ -365,7 +365,7 @@ def merge_v2_overlay(
     base_raw: Mapping[str, Any],
     overlay_raw: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Merge an overlay YAML (such as F5/F6) onto a full base config (e.g., base.yaml or run_config.json)."""
+    """Merge a recipe overlay YAML (such as g1_default/g1_robust) onto a full base config (e.g., base.yaml or config.json)."""
     base = deepcopy(dict(base_raw["config"] if isinstance(base_raw.get("config"), Mapping) else base_raw))
     overlay = deepcopy(dict(overlay_raw["config"] if isinstance(overlay_raw.get("config"), Mapping) else overlay_raw))
     _check_unknown("overlay top-level", overlay, ALLOWED_TOP_LEVEL_KEYS)
@@ -1210,7 +1210,12 @@ def validate_v2_config(
     )
     if isinstance(raw_core, str) and not raw_core.strip():
         raw_core = None
-    core_sha = v2.get("source_core_sha256") or motion_params.get("source_core_sha256")
+    env_core_sha = os.environ.get("FLASHMIMIC_SOURCE_CORE_SHA256") if allow_env_overrides else None
+    core_sha = (
+        env_core_sha
+        if (isinstance(env_core_sha, str) and env_core_sha.strip())
+        else (v2.get("source_core_sha256") or motion_params.get("source_core_sha256"))
+    )
     if isinstance(core_sha, str):
         core_sha = core_sha.strip().lower() or None
 
@@ -1573,7 +1578,15 @@ def _extract_manifest_clip_names(manifest_path: Path | str | None) -> list[str] 
     return out
 
 
+_EXPLICIT_MANIFEST_SOURCE_ID_KEYS = ("source_clip_id", "clip_id", "source_idx")
+
+
 def _extract_manifest_clip_ids(manifest_path: Path | str | None) -> list[int] | None:
+    """Extract explicit integer source clip IDs (never ordinary row numbers like 'index' or generic 'id').
+
+    When multiple explicit source-ID keys appear on the same manifest row, all present keys
+    must agree on the exact same non-negative integer value; any contradiction fails closed.
+    """
     if manifest_path is None:
         return None
     p = Path(manifest_path)
@@ -1584,17 +1597,35 @@ def _extract_manifest_clip_ids(manifest_path: Path | str | None) -> list[int] | 
     if not isinstance(clips, list) or not clips:
         return None
     out: list[int] = []
-    for c in clips:
+    missing_rows: list[int] = []
+    for row_idx, c in enumerate(clips):
         if not isinstance(c, Mapping):
             return None
-        val = None
-        for key in ("source_clip_id", "clip_id", "source_idx", "id", "index"):
-            if key in c and not isinstance(c[key], bool) and isinstance(c[key], int):
-                val = int(c[key])
-                break
-        if val is None:
-            return None
-        out.append(val)
+        present: dict[str, int] = {}
+        for key in _EXPLICIT_MANIFEST_SOURCE_ID_KEYS:
+            if key in c and c[key] is not None:
+                raw_val = c[key]
+                if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
+                    raise ValueError(
+                        f"Manifest clip[{row_idx}].{key} must be a non-negative integer, got {raw_val!r}: {p}"
+                    )
+                present[key] = int(raw_val)
+        if not present:
+            missing_rows.append(row_idx)
+            continue
+        if len(set(present.values())) > 1:
+            raise ValueError(
+                f"Conflicting clip source IDs in manifest {p} row {row_idx}: {present}"
+            )
+        out.append(next(iter(present.values())))
+    if not out:
+        return None
+    if missing_rows:
+        raise ValueError(
+            f"Manifest {p} has partial explicit clip source IDs (missing on rows {missing_rows[:6]}...)"
+        )
+    if len(set(out)) != len(out):
+        raise ValueError(f"Manifest {p} contains duplicate explicit clip source IDs")
     return out
 
 

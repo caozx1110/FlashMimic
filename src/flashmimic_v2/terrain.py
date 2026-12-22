@@ -8,7 +8,7 @@ Strict Actor / Critic privilege isolation (v2 Direct, RobotSpec-generic via v2 D
     privileged terrain_box_00..11 geometry in pelvis body frame
     (12 x [pos_b(3), rot6_b(6), half(3), active(1)], inactive slots strictly zeroed).
   - Default OFF: when ``terrain_pack is None``, zero XML edits, zero extra buffers, and zero
-    kernels execute, preserving bit-exact flat F5/F6 behavior.
+    kernels execute, preserving bit-exact flat behavior.
 """
 
 from __future__ import annotations

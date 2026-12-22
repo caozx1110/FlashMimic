@@ -102,37 +102,134 @@ def _default_scene_xml() -> Path:
     return candidates[0]
 
 
+def _parse_offsets_10(raw: Any, label: str) -> list[int]:
+    if (
+        not isinstance(raw, list)
+        or len(raw) != 10
+        or any(isinstance(x, bool) or not isinstance(x, int) for x in raw)
+    ):
+        raise ValueError(f"{label} must be a 10-element integer list, got {raw!r}")
+    return [int(x) for x in raw]
+
+
+def _is_sha256_hex(val: Any) -> bool:
+    return (
+        isinstance(val, str)
+        and len(val.strip()) == 64
+        and all(c in "0123456789abcdef" for c in val.strip().lower())
+    )
+
+
 def verify_motion_pack_lookahead(
     policy_dir: Path,
     motion_manifest: Mapping[str, Any],
     *,
     ort_session: Any = None,
+    motion_dir: Path | None = None,
+    policy_onnx: Path | None = None,
 ) -> list[int]:
-    """Fail closed before simulation unless policy and motion-pack future_frame_offsets match 1:1."""
-    policy_offsets: list[int] | None = None
+    """Fail closed before any simulation step unless ONNX, policy configs, and every motion-pack file agree 1:1."""
+    policy_sources: dict[str, list[int]] = {}
+
+    if ort_session is not None:
+        custom_meta = getattr(ort_session.get_modelmeta(), "custom_metadata_map", {}) or {}
+        raw_onnx = custom_meta.get("future_frame_offsets")
+        if not raw_onnx:
+            raise ValueError(
+                "Exported policy ONNX is missing embedded 'future_frame_offsets' metadata; "
+                "re-export with `flashmimic-export` so Sim2Sim can verify lookahead alignment."
+            )
+        policy_sources["onnx_metadata"] = _parse_offsets_10(
+            json.loads(raw_onnx), "ONNX metadata future_frame_offsets"
+        )
+
     meta_path = policy_dir / "params" / "deploy_meta.yaml"
     if meta_path.is_file():
         meta_doc = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
-        if isinstance(meta_doc, Mapping):
-            raw = meta_doc.get("control_contract", {}).get("future_frame_offsets")
-            if isinstance(raw, list) and len(raw) == 10 and all(
-                not isinstance(x, bool) and isinstance(x, int) for x in raw
-            ):
-                policy_offsets = [int(x) for x in raw]
-    if policy_offsets is None and ort_session is not None:
-        custom_meta = getattr(ort_session.get_modelmeta(), "custom_metadata_map", {}) or {}
-        raw_meta = custom_meta.get("future_frame_offsets")
-        if raw_meta:
-            parsed = json.loads(raw_meta)
-            if isinstance(parsed, list) and len(parsed) == 10 and all(
-                not isinstance(x, bool) and isinstance(x, int) for x in parsed
-            ):
-                policy_offsets = [int(x) for x in parsed]
-    if policy_offsets is None:
+        if not isinstance(meta_doc, Mapping):
+            raise ValueError(f"Invalid deploy_meta.yaml (expected mapping): {meta_path}")
+        raw_meta = meta_doc.get("control_contract", {}).get("future_frame_offsets")
+        if raw_meta is None:
+            raise ValueError(
+                f"Policy deploy_meta.yaml missing control_contract.future_frame_offsets: {meta_path}"
+            )
+        policy_sources["deploy_meta.yaml"] = _parse_offsets_10(
+            raw_meta, f"{meta_path} control_contract.future_frame_offsets"
+        )
+        if policy_onnx is not None and policy_onnx.is_file():
+            exp_onnx_sha = (
+                meta_doc.get("exported_artifacts", {})
+                .get("policy_onnx", {})
+                .get("sha256")
+            )
+            if exp_onnx_sha is not None:
+                if not _is_sha256_hex(exp_onnx_sha):
+                    raise ValueError(f"Invalid policy_onnx.sha256 in {meta_path}: {exp_onnx_sha!r}")
+                actual_onnx_sha = sha256_file(policy_onnx)
+                if actual_onnx_sha != str(exp_onnx_sha).strip().lower():
+                    raise ValueError(
+                        f"Policy ONNX SHA-256 mismatch against {meta_path}: "
+                        f"deploy_meta expects {str(exp_onnx_sha).strip().lower()}, got {actual_onnx_sha}"
+                    )
+
+    report_path = policy_dir / "export_report.json"
+    if report_path.is_file():
+        rep_doc = json.loads(report_path.read_text(encoding="utf-8"))
+        if isinstance(rep_doc, Mapping):
+            if "future_frame_offsets" in rep_doc and rep_doc["future_frame_offsets"] is not None:
+                policy_sources["export_report.json"] = _parse_offsets_10(
+                    rep_doc["future_frame_offsets"], f"{report_path} future_frame_offsets"
+                )
+            if policy_onnx is not None and policy_onnx.is_file():
+                rep_sha = (rep_doc.get("policy_onnx") or {}).get("sha256")
+                if rep_sha is not None and (
+                    not _is_sha256_hex(rep_sha)
+                    or sha256_file(policy_onnx) != str(rep_sha).strip().lower()
+                ):
+                    raise ValueError(f"Policy ONNX SHA-256 disagrees with {report_path}")
+            deploy_yaml_p = policy_dir / "params" / "deploy.yaml"
+            if deploy_yaml_p.is_file():
+                dy_sha = (rep_doc.get("deploy_yaml") or {}).get("sha256")
+                if dy_sha is not None and (
+                    not _is_sha256_hex(dy_sha)
+                    or sha256_file(deploy_yaml_p) != str(dy_sha).strip().lower()
+                ):
+                    raise ValueError(f"deploy.yaml SHA-256 disagrees with {report_path}")
+            if meta_path.is_file():
+                dm_sha = (rep_doc.get("deploy_meta_yaml") or {}).get("sha256")
+                if dm_sha is not None and (
+                    not _is_sha256_hex(dm_sha)
+                    or sha256_file(meta_path) != str(dm_sha).strip().lower()
+                ):
+                    raise ValueError(f"deploy_meta.yaml SHA-256 disagrees with {report_path}")
+
+    cfg_json_path = policy_dir / "config.json"
+    if cfg_json_path.is_file():
+        cfg_doc = json.loads(cfg_json_path.read_text(encoding="utf-8"))
+        if isinstance(cfg_doc, Mapping):
+            inner = cfg_doc.get("config") if isinstance(cfg_doc.get("config"), Mapping) else cfg_doc
+            cfg_off = (
+                inner.get("flashmimic_v2", {}).get("future_frame_offsets")
+                or inner.get("env", {}).get("commands", {}).get("motion", {}).get("params", {}).get("future_frame_offsets")
+            )
+            if cfg_off is not None:
+                policy_sources["config.json"] = _parse_offsets_10(
+                    cfg_off, f"{cfg_json_path} future_frame_offsets"
+                )
+
+    if not policy_sources:
         raise ValueError(
             f"Policy bundle {policy_dir} is missing valid control_contract.future_frame_offsets "
             f"in {meta_path} (and ONNX custom metadata); refusing unverified Sim2Sim rollout."
         )
+
+    unique_policy_offsets = {tuple(v) for v in policy_sources.values()}
+    if len(unique_policy_offsets) > 1:
+        raise ValueError(
+            f"Conflicting future_frame_offsets across policy bundle artifacts {policy_sources}; "
+            "refusing Sim2Sim rollout with inconsistent ONNX/YAML metadata."
+        )
+    policy_offsets = next(iter(policy_sources.values()))
 
     raw_pack = motion_manifest.get("future_frame_offsets")
     if (
@@ -152,6 +249,83 @@ def verify_motion_pack_lookahead(
             "`python deploy/export_motion_pack.py --source-manifest <manifest.json> "
             "--run-config <config.json> --output-dir <dir>`."
         )
+
+    if motion_dir is not None:
+        clips = motion_manifest.get("clips")
+        if not isinstance(clips, list) or not clips:
+            raise ValueError(f"Motion pack manifest contains no clips: {motion_dir / 'manifest.json'}")
+        for idx, entry in enumerate(clips):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"Motion pack manifest clips[{idx}] must be a mapping")
+            cname = str(entry.get("name", f"clip_{idx}"))
+            bin_rel = entry.get("bin_file")
+            npz_rel = entry.get("npz_file")
+            if not isinstance(bin_rel, str) or not bin_rel or not isinstance(npz_rel, str) or not npz_rel:
+                raise ValueError(f"Motion pack clip {cname!r} missing bin_file or npz_file")
+            for rel_label, rel_val in (("bin_file", bin_rel), ("npz_file", npz_rel)):
+                rp = Path(rel_val)
+                if rp.is_absolute() or ".." in rp.parts:
+                    raise ValueError(f"Motion pack clip {cname!r} {rel_label} escapes motion_dir: {rel_val!r}")
+            bin_path = motion_dir / bin_rel
+            npz_path = motion_dir / npz_rel
+            if not bin_path.is_file():
+                raise FileNotFoundError(f"Motion pack clip {cname!r} missing binary file: {bin_path}")
+            if not npz_path.is_file():
+                raise FileNotFoundError(f"Motion pack clip {cname!r} missing npz file: {npz_path}")
+
+            exp_bin_sha = entry.get("bin_sha256")
+            if not _is_sha256_hex(exp_bin_sha):
+                raise ValueError(
+                    f"Motion pack clip {cname!r} missing valid 64-hex 'bin_sha256' in manifest.json; "
+                    "re-export motion pack so per-file integrity can be verified."
+                )
+            act_bin_sha = sha256_file(bin_path)
+            if act_bin_sha != str(exp_bin_sha).strip().lower():
+                raise ValueError(
+                    f"Motion pack clip {cname!r} bin_sha256 mismatch for {bin_path}: "
+                    f"manifest expects {str(exp_bin_sha).strip().lower()}, got {act_bin_sha}"
+                )
+
+            exp_npz_sha = entry.get("npz_sha256")
+            if not _is_sha256_hex(exp_npz_sha):
+                raise ValueError(
+                    f"Motion pack clip {cname!r} missing valid 64-hex 'npz_sha256' in manifest.json; "
+                    "re-export motion pack so per-file integrity can be verified."
+                )
+            act_npz_sha = sha256_file(npz_path)
+            if act_npz_sha != str(exp_npz_sha).strip().lower():
+                raise ValueError(
+                    f"Motion pack clip {cname!r} npz_sha256 mismatch for {npz_path}: "
+                    f"manifest expects {str(exp_npz_sha).strip().lower()}, got {act_npz_sha}"
+                )
+
+            pack = read_motion_pack_bin(bin_path)
+            with np.load(npz_path, allow_pickle=False) as arc:
+                if "future_frame_offsets" in arc.files:
+                    npz_off = [int(x) for x in np.asarray(arc["future_frame_offsets"]).reshape(-1).tolist()]
+                    if npz_off != policy_offsets:
+                        raise ValueError(
+                            f"Motion pack clip {cname!r} NPZ future_frame_offsets ({npz_off}) != "
+                            f"policy ({policy_offsets})"
+                        )
+                npz_frames = int(np.asarray(arc["q_ref_sdk"]).shape[0])
+                if pack.num_frames != npz_frames:
+                    raise ValueError(
+                        f"Motion pack clip {cname!r} .bin frames ({pack.num_frames}) != .npz frames ({npz_frames})"
+                    )
+                if "num_frames" in entry and not isinstance(entry["num_frames"], bool) and isinstance(entry["num_frames"], int):
+                    if pack.num_frames != int(entry["num_frames"]):
+                        raise ValueError(
+                            f"Motion pack clip {cname!r} frames ({pack.num_frames}) != manifest num_frames ({entry['num_frames']})"
+                        )
+                if "goal_vec" in arc.files:
+                    npz_goal = np.asarray(arc["goal_vec"], dtype=np.float32)
+                    if pack.goal_vec.shape != npz_goal.shape or not np.array_equal(pack.goal_vec, npz_goal):
+                        raise ValueError(
+                            f"Motion pack clip {cname!r} .bin goal_vec disagrees with .npz goal_vec "
+                            "(possible stale/swapped binary pack)"
+                        )
+
     return policy_offsets
 
 
@@ -682,34 +856,44 @@ def main(argv: list[str] | None = None) -> int:
     policy_dir = args.policy_dir.resolve()
     motion_dir = args.motion_dir.resolve()
     out_dir = args.output_dir.resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
     telem_dir = out_dir / "telemetry"
-    telem_dir.mkdir(parents=True, exist_ok=True)
 
     policy_onnx = policy_dir / "exported" / "policy.onnx"
     deploy_yaml = policy_dir / "params" / "deploy.yaml"
-    manifest = json.loads((motion_dir / "manifest.json").read_text(encoding="utf-8"))
 
-    raw_decoder_cfg, def_sdk, kp_sdk, kd_sdk = _load_decoder_from_deploy_yaml(
-        deploy_yaml, enable_safety_guards=False
-    )
-    guarded_decoder_cfg = make_guarded_decoder_config(raw_decoder_cfg, deploy_yaml=deploy_yaml)
-    decoder_cfg = guarded_decoder_cfg if args.safety_guard_mode == "guarded-only" else raw_decoder_cfg
-
-    with tempfile.TemporaryDirectory(prefix="flashmimic_mj_") as tmp:
-        expanded_xml = build_native_scene_xml(
-            args.scene_xml,
-            args.mesh_dir,
-            Path(tmp) / "scene_native.xml",
-            sliding_friction=args.sliding_friction,
+    try:
+        manifest = json.loads((motion_dir / "manifest.json").read_text(encoding="utf-8"))
+        raw_decoder_cfg, def_sdk, kp_sdk, kd_sdk = _load_decoder_from_deploy_yaml(
+            deploy_yaml, enable_safety_guards=False
         )
-        model = mujoco.MjModel.from_xml_path(str(expanded_xml))
+        guarded_decoder_cfg = make_guarded_decoder_config(raw_decoder_cfg, deploy_yaml=deploy_yaml)
+        decoder_cfg = guarded_decoder_cfg if args.safety_guard_mode == "guarded-only" else raw_decoder_cfg
 
-    mj_contract = _verify_mujoco_model_contract(model, kp_sdk, kd_sdk)
-    ort_session = _create_ort_session(policy_onnx)
-    verified_future_offsets = verify_motion_pack_lookahead(
-        policy_dir, manifest, ort_session=ort_session
-    )
+        ort_session = _create_ort_session(policy_onnx)
+        verified_future_offsets = verify_motion_pack_lookahead(
+            policy_dir,
+            manifest,
+            ort_session=ort_session,
+            motion_dir=motion_dir,
+            policy_onnx=policy_onnx,
+        )
+
+        with tempfile.TemporaryDirectory(prefix="flashmimic_mj_") as tmp:
+            expanded_xml = build_native_scene_xml(
+                args.scene_xml,
+                args.mesh_dir,
+                Path(tmp) / "scene_native.xml",
+                sliding_friction=args.sliding_friction,
+            )
+            model = mujoco.MjModel.from_xml_path(str(expanded_xml))
+
+        mj_contract = _verify_mujoco_model_contract(model, kp_sdk, kd_sdk)
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"ERROR: Sim2Sim pre-rollout contract check failed: {exc}", file=sys.stderr)
+        return 2
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    telem_dir.mkdir(parents=True, exist_ok=True)
 
     # Gate 3a: Run all curated clips in native CPU MuJoCo
     clip_results: list[dict[str, Any]] = []

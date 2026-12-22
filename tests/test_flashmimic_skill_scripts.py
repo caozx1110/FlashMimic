@@ -93,7 +93,7 @@ def test_skill_layout_zero_leakage_and_de_codename_gate() -> None:
         r"\bM[2-5](?:-AnnealFlat)?\b",
         r"\bW(?:15|30|60|90|120|180)\b",
         r"\bP[2-6]\b",
-        r"\bK7\b",
+        r"\b" + "K" + r"7\b",
         r"\bA[1-3](?:-Lookahead|-FailCurr)?\b",
         r"\bC[0-7][ab]?\b",
         r"\bD[1-3]\b",
@@ -102,17 +102,17 @@ def test_skill_layout_zero_leakage_and_de_codename_gate() -> None:
         r"\bEB?4\b",
         r"\bPD[12]\b",
         r"\bs(?:9|10)\b",
-        r"\bemr-v[0-9]+\b",
+        r"\b" + "emr" + r"-v[0-9]+\b",
         r"\bA-" + "W" + r"180-s10\b",
         r"\bD03[0-9]\b",
         r"\b14B\b",
-        r"FastSys-UTD2",
-        r"M5-AnnealFlat",
+        "FastSys-" + "UTD2",
+        "M" + "5-AnnealFlat",
         r"\blegacy\b",
-        r"\bdly[0-9]+\b",
-        r"\bblind[0-9]+\b",
-        r"\bmodel-?12\b",
-        r"#[0-9]{2,4}\b",
+        r"\b" + "dly" + r"[0-9]+\b",
+        r"\b" + "blind" + r"[0-9]+\b",
+        r"\b" + "model" + r"-?12\b",
+        r"#" + r"[0-9]{2,4}\b",
     ]
     skill_only_forbidden = [
         r"\bv2_dual(?:_ee)?\b",
@@ -851,12 +851,18 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     rc, out = _run_script(CHECK_EVAL, str(mf_p), "--require-pd-aligned")
     assert rc == 1 and any("conflicting pd_aligned" in e for e in out["errors"])
 
-    # Valid coherent report passes with exact recomputed means
+    # Valid coherent multi-variant ranking report passes with exact recomputed means
     good = {
         "same_frame_aligned": True,
         "pd_aligned": True,
+        "comparison_mode": "ranking",
         "actuator_alignment": {"profile": "g1_pd_aligned", "pd_aligned": True},
-        "cohort_scope": {"full_corpus_survival": True, "common_paired_error": True},
+        "cohort_scope": {
+            "full_corpus_survival": True,
+            "common_paired_error": True,
+            "evaluated_clips": 1000,
+            "manifest_total_clips": 1000,
+        },
         "rows": [
             {
                 "variant": "FlashMimic", "protocol": "strict", "seed": 42, "weight_type": "ema",
@@ -872,6 +878,11 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
                 "variant": "FlashMimic", "protocol": "strict", "seed": 42, "weight_type": "swa",
                 "total_clips": 1000, "passed": 964, "failed": 36, "unresolved": 0,
                 "pass_rate": 96.4, "mpjpe_l_mm": 9.67, "drift_mm": 61.1,
+            },
+            {
+                "variant": "PartyMimic", "protocol": "strict", "seed": 42, "weight_type": "ema",
+                "total_clips": 1000, "passed": 963, "failed": 37, "unresolved": 0,
+                "pass_rate": 96.3, "mpjpe_l_mm": 10.38, "drift_mm": 116.9,
             },
         ],
         "summary": [

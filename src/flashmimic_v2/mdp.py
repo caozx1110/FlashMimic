@@ -108,7 +108,7 @@ def transition(
         er = float(0.0)
         anchor = wp.vec3(p[0], p[1], root[2])
         if training == 2:
-            # v161 post_compute publishes relative K7 targets with the command.
+            # Command post_compute publishes relative heading targets with the command.
             # The relative heading is halved before conversion to a quaternion.
             prior = quat(command_root, i, 3)
             heading = yaw(prior * wp.quat_inverse(quat(ref, f, 3)), 0.5)

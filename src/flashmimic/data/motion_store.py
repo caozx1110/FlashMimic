@@ -80,6 +80,7 @@ def validate_manifest(manifest):
     clips = manifest.get("clips", [])
     if not clips or len({c.get("id") for c in clips}) != len(clips):
         raise ValueError("Empty or duplicate clip IDs")
+    explicit_source_id_keys = ("source_clip_id", "clip_id", "source_idx")
     has_source_clip_ids = any("source_clip_id" in clip for clip in clips)
     seen_source_ids: set[int] = set()
     for clip in clips:
@@ -99,6 +100,17 @@ def validate_manifest(manifest):
             or any(c not in "0123456789abcdef" for c in digest)
         ):
             raise ValueError("Invalid clip path, frames, fps, has_smpl or SHA")
+        present_src_ids: dict[str, int] = {}
+        for skey in explicit_source_id_keys:
+            if skey in clip:
+                sval = clip[skey]
+                if type(sval) is not int or sval < 0:
+                    raise ValueError(f"Invalid clip {skey}: {sval!r}")
+                present_src_ids[skey] = sval
+        if len(set(present_src_ids.values())) > 1:
+            raise ValueError(
+                f"Conflicting clip source IDs in manifest row {clip.get('id')!r}: {present_src_ids}"
+            )
         if has_source_clip_ids:
             src_id = clip.get("source_clip_id")
             if type(src_id) is not int or src_id < 0 or src_id in seen_source_ids:
@@ -528,6 +540,7 @@ def verify(args):
             metadata.get("schema") != "unilab.sonic.global_mmap_store"
             or metadata.get("version") != 1
             or metadata.get("source_manifest", {}).get("sha256") != sha(manifest_path)
+            or metadata.get("clip_count") != len(manifest["clips"])
             or metadata.get("frame_count") != count
             or metadata.get("effective_joint_order") != manifest["joint_order"]
             or metadata.get("effective_body_order") != manifest["body_order"]
@@ -545,10 +558,12 @@ def verify(args):
                 raise ValueError("mmap clip_source_ids mismatch with manifest")
         for key, tail in shapes.items():
             entry = metadata["fields"][key]
-            relative = Path(entry["path"])
-            if relative.is_absolute() or ".." in relative.parts:
-                raise ValueError("mmap array path escapes sidecar")
-            path = sidecar / relative
+            expected_rel = f"arrays/{key}.npy"
+            if entry.get("path") != expected_rel:
+                raise ValueError(
+                    f"mmap array path for {key!r} must equal {expected_rel!r}, got {entry.get('path')!r}"
+                )
+            path = sidecar / expected_rel
             if sha(path) != entry["sha256"]:
                 raise ValueError(f"Persisted mmap SHA mismatch: {key}")
             array = np.load(path, mmap_mode="r", allow_pickle=False)
@@ -581,10 +596,14 @@ def verify(args):
                 json.dumps({"verified_clips": i + 1, "wall_seconds": time.time() - started}),
                 flush=True,
             )
+    manifest_id = identity(manifest_path)
     result = {
         "schema": "sonic.official-store-readback.v1",
-        "manifest": identity(manifest_path),
+        "status": "ok",
+        "manifest": manifest_id,
+        "source_manifest_sha256": manifest_id["sha256"],
         "mmap_metadata": sidecar_identity,
+        "metadata_sha256": sidecar_identity["sha256"] if sidecar_identity is not None else None,
         "clips": len(manifest["clips"]),
         "frames": offset,
         "fields": list(shapes),

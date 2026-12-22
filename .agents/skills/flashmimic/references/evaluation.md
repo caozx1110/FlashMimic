@@ -13,13 +13,24 @@ Minimal conforming JSON schema (convert any raw multi-run output into explicit p
   "same_frame_aligned": true,
   "pd_aligned": true,
   "rate_unit": "percent",
+  "comparison_mode": "ranking",
   "actuator_alignment": {"profile": "unitree_g1_29dof_pd_aligned", "pd_aligned": true},
-  "cohort_scope": {"full_corpus_survival": true, "common_paired_error": true},
+  "cohort_scope": {
+    "full_corpus_survival": true,
+    "common_paired_error": true,
+    "evaluated_clips": 1000,
+    "manifest_total_clips": 1000
+  },
   "rows": [
     {
       "variant": "FlashMimic", "protocol": "strict", "seed": 42, "weight_type": "ema",
       "total_clips": 1000, "passed": 965, "failed": 35, "unresolved": 0,
       "pass_rate": 96.5, "mpjpe_l_mm": 9.60, "drift_mm": 60.1
+    },
+    {
+      "variant": "Baseline", "protocol": "strict", "seed": 42, "weight_type": "ema",
+      "total_clips": 1000, "passed": 963, "failed": 37, "unresolved": 0,
+      "pass_rate": 96.3, "mpjpe_l_mm": 10.38, "drift_mm": 116.9
     }
   ],
   "summary": [

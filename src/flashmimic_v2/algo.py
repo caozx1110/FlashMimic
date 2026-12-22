@@ -29,7 +29,7 @@ def learner_config(source, seed, steps, lr_scale=1.0, actor_update_every=1):
         ap["vector_c51"]["num_channels"],
         ap["actor_update_every"],
     ) != (0.96, 0.02, 12288, 512, 3, 4, 1):
-        raise ValueError("K7 training configuration required")
+        raise ValueError("Standard FlashMimic training configuration required")
     algo.update(seed=seed, max_iterations=steps)
     ap["actor_update_every"] = int(actor_update_every)
     if actor_update_every > 1 and ap.get("actor_ema_half_lives"):

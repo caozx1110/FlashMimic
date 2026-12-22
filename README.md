@@ -53,6 +53,9 @@ export FLASHMIMIC_T800_MESH_DIR=/path/to/t800/meshes              # optional: *.
 export FLASHMIMIC_MOTION_MANIFEST=/path/to/motions/manifest.json
 export FLASHMIMIC_GLOBAL_MMAP_SIDECAR=/path/to/motion_mmap_sidecar
 export FLASHMIMIC_CORE_INDEX=/path/to/core_index.json             # JSON: {"eligible": [...], "core": [...]}
+# Built-in preset source_core_sha256 matches the standard full-corpus core index.
+# For any custom core_index.json, also export its SHA-256 (or pass --source-core-sha256):
+export FLASHMIMIC_SOURCE_CORE_SHA256="$(shasum -a 256 "$FLASHMIMIC_CORE_INDEX" | awk '{print $1}')"
 ```
 
 ### 2. Validate & Train via `flashmimic-train`
@@ -62,6 +65,7 @@ export FLASHMIMIC_CORE_INDEX=/path/to/core_index.json             # JSON: {"elig
 flashmimic-train \
   --config configs/g1_default.yaml \
   --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --source-core-sha256 "$FLASHMIMIC_SOURCE_CORE_SHA256" \
   --output-dir runs/g1_default \
   --validate-only
 
@@ -71,9 +75,12 @@ flashmimic-train \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
   --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
   --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --source-core-sha256 "$FLASHMIMIC_SOURCE_CORE_SHA256" \
   --output-dir runs/g1_default
 
-# Or explicitly opt into failure-bin + coverage sampling without a prototype core index:
+# Or explicitly opt into failure-bin + coverage sampling without a prototype core index
+# (unset core env vars first so a previously exported FLASHMIMIC_CORE_INDEX does not override fallback):
+unset FLASHMIMIC_CORE_INDEX FLASHMIMIC_SOURCE_CORE_SHA256
 flashmimic-train \
   --config configs/g1_default.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \

@@ -50,13 +50,25 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Repo-wide internal codename & PR/issue number gate (built via concatenation to avoid self-match).
 _CODENAME_RE = re.compile(
     r"#" + r"[0-9]{2,}"
-    + r"|" + "Stage " + r"3[ABCD]"
+    + r"|" + "Stage" + r"[ _-]?3[ABCD]"
+    + r"|" + "Phase" + r"[ _-]?1[a-z]"
+    + r"|" + "Wave" + r"-?22"
     + r"|" + "model" + r"-?12"
-    + r"|\b" + "W" + r"(?:30|60|90|120|180)\b"
+    + r"|\b" + "W" + r"(?:15|30|60|90|120|180)\b"
+    + r"|(?<![A-Za-z0-9])" + "F" + r"[56](?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "M" + r"5(?:-AnnealFlat)?(?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "K" + r"7(?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "v16" + r"1(?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "v1" + r"[23](?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "emr" + r"-v[0-9]+(?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "dly" + r"0(?![A-Za-z0-9])"
+    + r"|(?<![A-Za-z0-9])" + "blind" + r"0(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
 
-# Narrow technical-identifier allowlist for backward-compatible C++/YAML/telemetry wire fields
-# (all prose, docstrings, CLI --help, and user-facing docs remain strictly 0 hits).
+# Narrow technical-identifier allowlist for backward-compatible external C++/YAML/telemetry wire fields
+# (must stay frozen to avoid breaking existing unitree_rl_lab / telemetry parsers; all prose, docstrings,
+# comments, CLI --help, and user-facing docs remain strictly 0 hits).
 _ALLOWED_CODENAME_IDENTIFIERS: tuple[str, ...] = (
     "torque_limit_sonic_" + "model" + "12_sdk",
     "torque_limit_sonic_" + "model" + "12_nm",
@@ -75,7 +87,7 @@ _ALLOWED_CODENAME_IDENTIFIERS: tuple[str, ...] = (
     "r\"\\b" + "W" + r"(?:15|30|60|90|120|180)\b\"",
 )
 
-_CODENAME_SCAN_ROOTS = ("src", "tests", "deploy", "weights", "docs", ".agents", "README.md")
+_CODENAME_SCAN_ROOTS = ("src", "tests", "deploy", "weights", "docs", ".agents", "configs", "README.md")
 
 
 def _is_ignored_path(rel: Path) -> bool:
