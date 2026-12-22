@@ -47,28 +47,33 @@ def gate(oracle, candidate):
     )
 
 
-def export_onnx(policy, path, obs):
+def export_onnx(policy, path, obs, *, spec=None, max_abs_tol=1e-5):
     import onnxruntime as ort
+    from flashmimic.robots import from_cfg
 
     x = obs[:128].detach().cpu()
-    if x.shape != (128, 1749):
-        raise ValueError("128 raw observations required")
+    s = from_cfg(spec) if spec is not None else None
+    allowed_dims = (s.actor_dim, s.actor_dim + 121) if s is not None else (1749, 1870, 1545, 1666)
+    if x.ndim != 2 or x.shape[0] != 128 or x.shape[1] not in allowed_dims:
+        raise ValueError(f"128 raw observations in {allowed_dims} required, got {tuple(x.shape)}")
     policy = policy.cpu().eval()
     torch.onnx.export(
-        policy,
-        x[:1],
-        path,
-        opset_version=17,
-        dynamo=False,
-        input_names=["obs"],
-        output_names=["actions"],
+        policy, (x[:1],), str(path), opset_version=17, dynamo=False,
+        input_names=["obs"], output_names=["actions"],
     )
-    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+    session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
+    if s is not None and (
+        session.get_inputs()[0].shape != [1, int(x.shape[1])]
+        or session.get_outputs()[0].shape != [1, s.dof]
+    ):
+        raise ValueError("exported ONNX shape mismatch")
     with torch.no_grad():
         error = max(
             float(np.abs(session.run(None, {"obs": row.numpy()})[0] - policy(row).numpy()).max())
             for row in x.split(1)
         )
-    if not np.isfinite(error) or error >= 1e-5:
+    if not np.isfinite(error) or error >= float(max_abs_tol):
         raise ValueError(error)
     return error

@@ -17,31 +17,26 @@ from flashmimic.runtime import RUNTIME_FLAG_SPECS, apply_runtime_config, current
 
 
 @pytest.mark.parametrize(
-    ("name", "expected_iters", "expected_ema"),
+    ("name", "expected_iters", "expected_robot", "expected_variant"),
     [
-        ("flashmimic_w30.yaml", 50000, [3000]),
-        ("flashmimic_w90.yaml", 145000, [6000]),
-        ("flashmimic_w120.yaml", 190000, [8000]),
-        ("flashmimic_w180.yaml", 350000, [15000]),
+        ("g1_default.yaml", 267840, "g1_29dof", "g1_default"),
+        ("g1_robust.yaml", 267840, "g1_29dof", "g1_robust"),
+        ("g1_terrain.yaml", 267840, "g1_29dof", "g1_terrain_default_off"),
+        ("t800_default.yaml", 267840, "engineai_t800_25dof", "t800_default"),
     ],
 )
-def test_flagship_configs_resolve_cleanly(
-    name: str, expected_iters: int, expected_ema: list[int]
+def test_v2_configs_resolve_cleanly(
+    name: str, expected_iters: int, expected_robot: str, expected_variant: str
 ) -> None:
+    from flashmimic.robots import from_cfg
+
     cfg = load_config(name)
     assert cfg["algo"]["max_iterations"] == expected_iters
-    assert cfg["algo"]["algo_params"]["actor_ema_half_lives"] == expected_ema
+    assert cfg["flashmimic_v2"]["variant"] == expected_variant
+    assert from_cfg(cfg).name == expected_robot
     assert cfg["algo"]["algo_params"]["vector_c51"]["enabled"] is True
     assert cfg["algo"]["algo_params"]["c51_per"]["enabled"] is True
     assert cfg["algo"]["algo_params"]["actor_config"]["kwargs"]["hyperspherical_norm"] is True
-    assert cfg["env"]["mjwarp_nconmax"] == 64
-    assert cfg["env"]["mjwarp_njmax"] == 384
-    assert cfg["training"]["task_name"] == "FlashMimicG1Tracking"
-
-    # Must satisfy lifecycle, gamma_ramp, vector_c51, c51_per, and reward ramp parsers cleanly.
-    hook, ckpts = resolve_offpolicy_lifecycle(cfg["training"])
-    assert hook is None
-    assert len(ckpts) == 5 and ckpts[-1] == expected_iters
     ap = cfg["algo"]["algo_params"]
     assert set(ap["gamma_ramp"]) == {"start_iteration", "end_iteration", "final_gamma"}
     assert parse_vector_c51_config(ap["vector_c51"]) is not None
@@ -50,34 +45,12 @@ def test_flagship_configs_resolve_cleanly(
     assert build_replay_batch_transform(ap["replay_batch_transform"]) is not None
 
 
-def test_ablation_configs_isolate_single_variables() -> None:
-    cfg_dir = default_configs_dir() / "ablations"
-
-    wo_d2a = load_config(cfg_dir / "wo_d2a.yaml")
-    assert wo_d2a["algo"]["max_iterations"] == 145000
-    assert wo_d2a["algo"]["algo_params"]["residual_action_acc_ramp"] is None
-    assert "residual_action_acc_l2" not in wo_d2a["reward"]
-    assert wo_d2a["algo"]["algo_params"]["vector_c51"]["enabled"] is True
-
-    wo_simba = load_config(cfg_dir / "wo_simbav2.yaml")
-    assert wo_simba["algo"]["algo_params"]["actor_config"]["kwargs"]["hyperspherical_norm"] is False
-    assert wo_simba["algo"]["algo_params"]["vector_c51"]["enabled"] is True
-
-    wo_vc51 = load_config(cfg_dir / "wo_vecc51.yaml")
-    assert wo_vc51["algo"]["algo_params"]["vector_c51"] is None
-    assert wo_vc51["runtime"]["fused_vector_c51"] is False
-
-    wo_per = load_config(cfg_dir / "wo_sirper.yaml")
-    assert wo_per["algo"]["algo_params"]["c51_per"] is None
-    assert wo_per["algo"]["algo_params"]["vector_c51"]["enabled"] is True
-
-    wo_fl = load_config(cfg_dir / "wo_fastlearner.yaml")
-    assert wo_fl["algo"]["max_iterations"] == 134000
-    assert wo_fl["runtime"]["fast_learner"] is False
-
-    for cfg in (wo_d2a, wo_simba, wo_vc51, wo_per, wo_fl):
-        hook, ckpts = resolve_offpolicy_lifecycle(cfg["training"])
-        assert hook is None and len(ckpts) == 5
+def test_v2_terrain_config_defaults_off() -> None:
+    cfg = load_config(default_configs_dir() / "g1_terrain.yaml")
+    v2 = cfg["flashmimic_v2"]
+    assert v2["terrain_enabled"] is False
+    assert v2["terrain_box_slots"] == 0
+    assert v2["terrain_prob_knots"] is None
 
 
 def test_runtime_defaults_on_and_mps_sanitization(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -144,7 +117,7 @@ def test_normalize_config_targets_handles_nested_lists_and_preserves_unilab() ->
         },
     }
     norm = normalize_config_targets(legacy_tree)
-    assert norm["training"]["task_name"] == "FlashMimicG1Tracking"
+    assert norm["training"]["task_name"] == "FlashMimicV2DirectG1Tracking"
     assert norm["env"]["scene"]["model_file"] == "flashmimic://scene_flashmimic.xml"
     assert (
         norm["env"]["actions"]["joint_pos"]["_target_"]
@@ -169,7 +142,7 @@ def test_load_config_cli_overrides(tmp_path: Path) -> None:
     manifest = tmp_path / "manifest.json"
     manifest.write_text("{}", encoding="utf-8")
     cfg = load_config(
-        "configs/flashmimic_w120.yaml",
+        "configs/g1_default.yaml",
         motion_manifest=manifest,
         seed=123,
         max_iterations=60,

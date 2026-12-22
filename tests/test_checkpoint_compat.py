@@ -38,7 +38,7 @@ def _make_synthetic_actor_and_norm():
 
 def test_legacy_actor_pack_loading_and_sanitized_roundtrip(tmp_path: Path) -> None:
     actor, obs_norm_sd = _make_synthetic_actor_and_norm()
-    base_cfg = load_config("configs/flashmimic_w120.yaml")
+    base_cfg = load_config("configs/g1_default.yaml")
     base_cfg["training"]["log_dir"] = "/tmp/machine-local/runs/exp"
     base_cfg["env"]["commands"]["motion"]["params"]["motion_file"] = "/tmp/machine-local/manifest.json"
     base_cfg["env"]["scene"]["model_file"] = "sonic://scene_sonic.xml"
@@ -47,7 +47,7 @@ def test_legacy_actor_pack_loading_and_sanitized_roundtrip(tmp_path: Path) -> No
     torch.save(
         {
             "schema": "legacy.actor-pack.v1",
-            "variant": "w120",
+            "variant": "g1_default",
             "seed": 10,
             "method": "ema",
             "update_count": 190000,
@@ -84,7 +84,7 @@ def test_legacy_actor_pack_loading_and_sanitized_roundtrip(tmp_path: Path) -> No
 
     # Export sanitized FlashMimic actor pack and verify paths stripped + bit-exact parity.
     clean_pack_path = tmp_path / "clean_pack.pt"
-    info = export_actor_pack(legacy_pack_path, clean_pack_path, variant="flashmimic_w120")
+    info = export_actor_pack(legacy_pack_path, clean_pack_path, variant="flashmimic_g1_default")
     assert info["schema"] == ACTOR_PACK_SCHEMA
     raw_clean = torch.load(clean_pack_path, map_location="cpu", weights_only=False)
     assert raw_clean["schema"] == ACTOR_PACK_SCHEMA

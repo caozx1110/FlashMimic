@@ -1,11 +1,11 @@
 # Drop-in deploy.yaml template for unitree_rl_lab/deploy/robots/g1_29dof/config/policy/flashmimic/<run>/params/deploy.yaml
 # Generated automatically by deploy/export_onnx.py.
-# Exact SONIC model-12 29-DoF G1 contract (FlashMimic W120/W180 compatible).
+# Canonical 29-DoF G1 training contract (compatible with FlashMimic G1 presets).
 
 joint_ids_map: [0, 6, 12, 1, 7, 13, 2, 8, 14, 3, 9, 15, 22, 4, 10, 16, 23, 5, 11, 17, 24, 18, 25, 19, 26, 20, 27, 21, 28]
 step_dt: 0.02
 
-# SDK motor order 0..28 (SONIC model-12; note hip_pitch [0, 6] uses kp=99.098, kd=6.309)
+# SDK motor order 0..28 (canonical G1 training PD gains; hip_pitch [0, 6] uses kp=99.098, kd=6.309)
 stiffness: [
   99.098, 99.098, 40.179, 99.098, 28.501, 28.501,
   99.098, 99.098, 40.179, 99.098, 28.501, 28.501,

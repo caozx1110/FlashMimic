@@ -1,0 +1,521 @@
+# FlashMimic — EngineAI T800 25-DoF Default Recipe (1.50 h on 1xH200)
+# Reuses the exact same pure model-free RL algorithm & training engine as
+# configs/g1_default.yaml, adapted strictly via RobotSpec (engineai_t800_25dof):
+#   - 25-DoF serial joint ABI (1,545D pure-proprioceptive Actor / 1,879D CSH Critic / 650D 10-frame lookahead goal)
+#   - Per-joint VFF (kd/kp) & asymmetric J12_TORSO_YAW [-4.381, 1.2392] symmetric-range mirror guard
+#   - 25-DoF per-DoF target entropy final_sigma=0.12 (-17.533125)
+#   - T800 mass DR (LINK_WAIST_YAW 0.8-1.5x, LINK_ELBOW_YAW_L/R 0.8-2.5x + wrist load DR on LINK_ELBOW_YAW)
+
+flashmimic_v2:
+  robot: engineai_t800_25dof
+  variant: t800_default
+  checkpoint_selection: ema
+  engine: src/flashmimic_v2
+  wall_clock_minutes: 90
+  schedule_steps: 267840
+  lr_scale: 0.95
+  fast_env: true
+  direct_mirror: true
+  fused_add_step: true
+  fast_pipeline: true
+  updates_per_env_step: 2
+  future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+  fine_local_reward: v2_dual_ee
+  reward_reg_scale: 1.35
+  friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
+  control_delay_prob: 0.0
+  control_delay_ramp: null
+  wrist_load_dr: [0.20, 0.85]
+  sampler: PrototypeCriticalSampling
+  source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
+  source_core_sha256: 50241538a276624ddaa9d1f06da1d41b5bb221df98b1a62acef2d139e8be26fd
+  source_schedule_mode: v3
+  clip_blacklist_path: null  # Optional local path to clip blacklist JSONL
+  clip_blacklist_sha256: 4a99633ee5f326ae6c1902cc5203a7cacf816b5f6ffd415ab5b7000fac10dc83
+  data_root: null  # Optional local T800 motion dataset root directory
+  mjwarp_nconmax: 128
+  mjwarp_njmax: 768
+
+algo:
+  num_envs: 6144
+  batch_size: 8192
+  replay_buffer_n: 512
+  updates_per_step: 1
+  updates_per_env_step: 2
+  learning_starts: 98
+  policy_frequency: 1
+  max_iterations: 267840
+  gamma: 0.96
+  tau: 0.02
+  actor_lr: 0.000285
+  critic_lr: 0.000285
+  obs_normalization: true
+  critic_hidden_dim: 1024
+  critic_expansion: 2
+  num_atoms: 201
+  algo_params:
+    actor_config:
+      builder: flashmimic.algorithms.actors:build_resrms_actor
+      kwargs:
+        goal_dim: 650
+        hidden_dim: 1024
+        num_blocks: 3
+        alpha_init: 0.2
+        noise_zeta_mu: 2.0
+        noise_zeta_max: 16
+        goal_bottleneck: false
+        temporal_smoothness_weight: 0.015
+        hyperspherical_norm: true
+        hs_eps: 1.0e-06
+        hs_lerp_init: 0.2
+    actor_update_every: 1
+    actor_ema_half_lives: [8000]
+    critic_min_v: -5.0
+    critic_max_v: 15.0
+    reward_denominator_fixed: 1.58
+    learning_rate_init: 9.5e-05
+    learning_rate_peak: 0.000285
+    learning_rate_end: 2.375e-05
+    learning_rate_warmup_steps: 2000
+    learning_rate_decay_steps: 267840
+    temperature_lr: 0.0005
+    temperature_lr_end: 4.0e-05
+    gamma_ramp:
+      start_iteration: 133920
+      end_iteration: 267840
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 80352
+      end: 241056
+      final_sigma: 0.12
+    c51_audit_iteration: 267840
+    vector_c51:
+      enabled: true
+      vector_reward_channels: true
+      num_channels: 4
+      causal_mask: false
+      foot_arm_start: 1.0
+      root_arm_start: 1.0
+      mask_start_step: 0
+      mask_end_step: 45000
+      entropy_channel_weights: [0.0, 1.0, 0.0, 0.0]
+      channel_v_bounds:
+        - [-5.0, 10.0]
+        - [-12.0, 12.0]
+        - [-8.0, 6.0]
+        - [-10.0, 6.0]
+      loss_reduction: mean
+    c51_per:
+      enabled: true
+      k_cand: 4
+      alpha: 0.6
+      alpha_start: 0.25
+      alpha_anneal_steps: 93744
+      beta_start: 0.4
+      beta_end: 1.0
+      beta_anneal_steps: 267840
+      eps: 1.0e-06
+      init_priority: 1.0
+      max_priority_clip: 10000.0
+      max_priority_decay: 0.999
+      dedup_candidates: true
+      is_log_weight_clip: 12.0
+      audit_interval: 10000
+    residual_action_acc_ramp:
+      start: 200880
+      end: 267840
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+    replay_batch_transform:
+      kwargs:
+        fused_cuda: false
+        joint_names:
+          - J00_HIP_PITCH_L
+          - J01_HIP_ROLL_L
+          - J02_HIP_YAW_L
+          - J03_KNEE_PITCH_L
+          - J04_ANKLE_PITCH_L
+          - J05_ANKLE_ROLL_L
+          - J06_HIP_PITCH_R
+          - J07_HIP_ROLL_R
+          - J08_HIP_YAW_R
+          - J09_KNEE_PITCH_R
+          - J10_ANKLE_PITCH_R
+          - J11_ANKLE_ROLL_R
+          - J12_TORSO_YAW
+          - J13_SHOULDER_PITCH_L
+          - J14_SHOULDER_ROLL_L
+          - J15_SHOULDER_YAW_L
+          - J16_ELBOW_PITCH_L
+          - J17_ELBOW_YAW_L
+          - J18_SHOULDER_PITCH_R
+          - J19_SHOULDER_ROLL_R
+          - J20_SHOULDER_YAW_R
+          - J21_ELBOW_PITCH_R
+          - J22_ELBOW_YAW_R
+          - J23_HEAD_PITCH
+          - J24_HEAD_YAW
+        body_names:
+          - LINK_BASE
+          - LINK_HIP_ROLL_L
+          - LINK_KNEE_PITCH_L
+          - LINK_ANKLE_ROLL_L
+          - LINK_HIP_ROLL_R
+          - LINK_KNEE_PITCH_R
+          - LINK_ANKLE_ROLL_R
+          - LINK_WAIST_YAW
+          - LINK_SHOULDER_ROLL_L
+          - LINK_ELBOW_PITCH_L
+          - LINK_WRIST_END_L
+          - LINK_SHOULDER_ROLL_R
+          - LINK_ELBOW_PITCH_R
+          - LINK_WRIST_END_R
+        support_body_names:
+          - LINK_BASE
+          - LINK_HIP_PITCH_L
+          - LINK_HIP_YAW_L
+          - LINK_KNEE_PITCH_L
+          - LINK_FOOT_L
+          - LINK_HIP_PITCH_R
+          - LINK_HIP_YAW_R
+          - LINK_KNEE_PITCH_R
+          - LINK_FOOT_R
+          - LINK_WAIST_YAW
+          - LINK_SHOULDER_ROLL_L
+          - LINK_SHOULDER_YAW_L
+          - LINK_ELBOW_PITCH_L
+          - LINK_ELBOW_YAW_L
+          - LINK_WRIST_END_L
+          - LINK_SHOULDER_ROLL_R
+          - LINK_SHOULDER_YAW_R
+          - LINK_ELBOW_PITCH_R
+          - LINK_ELBOW_YAW_R
+          - LINK_WRIST_END_R
+          - LINK_HEAD_YAW
+    n_step_replay_triton: true
+    compile_native_batch_norm: false
+    compile_in_graph_batch_norm: false
+    single_path_actor_next_obs: true
+    use_learner_cuda_graph: true
+    compile_actor_inference_cudagraph: true
+    compile_options:
+      triton.cudagraphs: false
+      max_autotune: true
+      fallback_random: true
+      emulate_precision_casts: true
+      max_autotune_gemm_backends: "ATEN,TRITON"
+
+action_overrides:
+  env.actions.joint_pos.robot: engineai_t800_25dof
+  env.actions.joint_pos.actuator_names:
+    - J00_HIP_PITCH_L
+    - J01_HIP_ROLL_L
+    - J02_HIP_YAW_L
+    - J03_KNEE_PITCH_L
+    - J04_ANKLE_PITCH_L
+    - J05_ANKLE_ROLL_L
+    - J06_HIP_PITCH_R
+    - J07_HIP_ROLL_R
+    - J08_HIP_YAW_R
+    - J09_KNEE_PITCH_R
+    - J10_ANKLE_PITCH_R
+    - J11_ANKLE_ROLL_R
+    - J12_TORSO_YAW
+    - J13_SHOULDER_PITCH_L
+    - J14_SHOULDER_ROLL_L
+    - J15_SHOULDER_YAW_L
+    - J16_ELBOW_PITCH_L
+    - J17_ELBOW_YAW_L
+    - J18_SHOULDER_PITCH_R
+    - J19_SHOULDER_ROLL_R
+    - J20_SHOULDER_YAW_R
+    - J21_ELBOW_PITCH_R
+    - J22_ELBOW_YAW_R
+    - J23_HEAD_PITCH
+    - J24_HEAD_YAW
+  env.actions.joint_pos.scale:
+    J00_HIP_PITCH_L: 0.5475694444444444
+    J01_HIP_ROLL_L: 0.925
+    J02_HIP_YAW_L: 0.555
+    J03_KNEE_PITCH_L: 0.5475694444444444
+    J04_ANKLE_PITCH_L: 1.0
+    J05_ANKLE_ROLL_L: 1.0
+    J06_HIP_PITCH_R: 0.5475694444444444
+    J07_HIP_ROLL_R: 0.925
+    J08_HIP_YAW_R: 0.555
+    J09_KNEE_PITCH_R: 0.5475694444444444
+    J10_ANKLE_PITCH_R: 1.0
+    J11_ANKLE_ROLL_R: 1.0
+    J12_TORSO_YAW: 0.555
+    J13_SHOULDER_PITCH_L: 0.8
+    J14_SHOULDER_ROLL_L: 0.8
+    J15_SHOULDER_YAW_L: 0.8
+    J16_ELBOW_PITCH_L: 0.8
+    J17_ELBOW_YAW_L: 0.26
+    J18_SHOULDER_PITCH_R: 0.8
+    J19_SHOULDER_ROLL_R: 0.8
+    J20_SHOULDER_YAW_R: 0.8
+    J21_ELBOW_PITCH_R: 0.8
+    J22_ELBOW_YAW_R: 0.26
+    J23_HEAD_PITCH: 0.26
+    J24_HEAD_YAW: 0.26
+  env.actions.joint_pos.reference_velocity_feedforward:
+    - 0.027777777777777776
+    - 0.03
+    - 0.03
+    - 0.027777777777777776
+    - 0.05
+    - 0.05
+    - 0.027777777777777776
+    - 0.03
+    - 0.03
+    - 0.027777777777777776
+    - 0.05
+    - 0.05
+    - 0.03
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+    - 0.006
+
+env_overrides:
+  env.scene.entities.robot:
+    root_body_name: LINK_BASE
+    joint_names:
+      - J00_HIP_PITCH_L
+      - J01_HIP_ROLL_L
+      - J02_HIP_YAW_L
+      - J03_KNEE_PITCH_L
+      - J04_ANKLE_PITCH_L
+      - J05_ANKLE_ROLL_L
+      - J06_HIP_PITCH_R
+      - J07_HIP_ROLL_R
+      - J08_HIP_YAW_R
+      - J09_KNEE_PITCH_R
+      - J10_ANKLE_PITCH_R
+      - J11_ANKLE_ROLL_R
+      - J12_TORSO_YAW
+      - J13_SHOULDER_PITCH_L
+      - J14_SHOULDER_ROLL_L
+      - J15_SHOULDER_YAW_L
+      - J16_ELBOW_PITCH_L
+      - J17_ELBOW_YAW_L
+      - J18_SHOULDER_PITCH_R
+      - J19_SHOULDER_ROLL_R
+      - J20_SHOULDER_YAW_R
+      - J21_ELBOW_PITCH_R
+      - J22_ELBOW_YAW_R
+      - J23_HEAD_PITCH
+      - J24_HEAD_YAW
+    actuator_names:
+      - J00_HIP_PITCH_L
+      - J01_HIP_ROLL_L
+      - J02_HIP_YAW_L
+      - J03_KNEE_PITCH_L
+      - J04_ANKLE_PITCH_L
+      - J05_ANKLE_ROLL_L
+      - J06_HIP_PITCH_R
+      - J07_HIP_ROLL_R
+      - J08_HIP_YAW_R
+      - J09_KNEE_PITCH_R
+      - J10_ANKLE_PITCH_R
+      - J11_ANKLE_ROLL_R
+      - J12_TORSO_YAW
+      - J13_SHOULDER_PITCH_L
+      - J14_SHOULDER_ROLL_L
+      - J15_SHOULDER_YAW_L
+      - J16_ELBOW_PITCH_L
+      - J17_ELBOW_YAW_L
+      - J18_SHOULDER_PITCH_R
+      - J19_SHOULDER_ROLL_R
+      - J20_SHOULDER_YAW_R
+      - J21_ELBOW_PITCH_R
+      - J22_ELBOW_YAW_R
+      - J23_HEAD_PITCH
+      - J24_HEAD_YAW
+    body_names:
+      - LINK_BASE
+      - LINK_HIP_ROLL_L
+      - LINK_KNEE_PITCH_L
+      - LINK_ANKLE_ROLL_L
+      - LINK_HIP_ROLL_R
+      - LINK_KNEE_PITCH_R
+      - LINK_ANKLE_ROLL_R
+      - LINK_WAIST_YAW
+      - LINK_SHOULDER_ROLL_L
+      - LINK_ELBOW_PITCH_L
+      - LINK_WRIST_END_L
+      - LINK_SHOULDER_ROLL_R
+      - LINK_ELBOW_PITCH_R
+      - LINK_WRIST_END_R
+      - LINK_ELBOW_YAW_L
+      - LINK_ELBOW_YAW_R
+    geom_names:
+      - collision_base
+      - collision_hip_left
+      - collision_hip_yaw_left
+      - collision_knee_left_1
+      - collision_knee_left_2
+      - collision_left_fore_foot
+      - collision_left_hind_foot
+      - collision_left_foot_heel
+      - collision_hip_right
+      - collision_hip_yaw_right
+      - collision_knee_right_1
+      - collision_knee_right_2
+      - collision_right_fore_foot
+      - collision_right_hind_foot
+      - collision_right_foot_heel
+      - collision_torso_lower_box
+      - collision_torso_upper_box
+      - collision_shoulder_roll_left
+      - collision_shoulder_yaw_left
+      - collision_elbow_pitch_left
+      - collision_elbow_yaw_left
+      - collision_left_wrist_end
+      - collision_shoulder_roll_right
+      - collision_shoulder_yaw_right
+      - collision_elbow_pitch_right
+      - collision_elbow_yaw_right
+      - collision_right_wrist_end
+      - collision_head
+  env.commands.motion.params.robot: engineai_t800_25dof
+  env.commands.motion.params.anchor_body_name: LINK_BASE
+  env.commands.motion.params.body_names:
+    - LINK_BASE
+    - LINK_HIP_ROLL_L
+    - LINK_KNEE_PITCH_L
+    - LINK_ANKLE_ROLL_L
+    - LINK_HIP_ROLL_R
+    - LINK_KNEE_PITCH_R
+    - LINK_ANKLE_ROLL_R
+    - LINK_WAIST_YAW
+    - LINK_SHOULDER_ROLL_L
+    - LINK_ELBOW_PITCH_L
+    - LINK_WRIST_END_L
+    - LINK_SHOULDER_ROLL_R
+    - LINK_ELBOW_PITCH_R
+    - LINK_WRIST_END_R
+  env.commands.motion.params.motion_file: null  # Bind via --motion-manifest / FLASHMIMIC_MOTION_MANIFEST
+  env.commands.motion.params.global_mmap_sidecar: null  # Optional: bind via --mmap-sidecar / FLASHMIMIC_GLOBAL_MMAP_SIDECAR
+  env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+  env.mjwarp_nconmax: 128
+  env.mjwarp_njmax: 768
+  env.fine_local_reward: v2_dual_ee
+  env.reward_reg_scale: 1.35
+  env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
+  env.control_delay_prob: 0.0
+  env.wrist_load_dr: [0.20, 0.85]
+
+critic_observations:
+  robot_body_support:
+    history_length: 4
+    params:
+      body_names:
+        - LINK_BASE
+        - LINK_HIP_PITCH_L
+        - LINK_HIP_YAW_L
+        - LINK_KNEE_PITCH_L
+        - LINK_FOOT_L
+        - LINK_HIP_PITCH_R
+        - LINK_HIP_YAW_R
+        - LINK_KNEE_PITCH_R
+        - LINK_FOOT_R
+        - LINK_WAIST_YAW
+        - LINK_SHOULDER_ROLL_L
+        - LINK_SHOULDER_YAW_L
+        - LINK_ELBOW_PITCH_L
+        - LINK_ELBOW_YAW_L
+        - LINK_WRIST_END_L
+        - LINK_SHOULDER_ROLL_R
+        - LINK_SHOULDER_YAW_R
+        - LINK_ELBOW_PITCH_R
+        - LINK_ELBOW_YAW_R
+        - LINK_WRIST_END_R
+        - LINK_HEAD_YAW
+      sensor_cfg: {name: contact_forces}
+      threshold: 1.0
+      include_log_force: true
+
+reward_overrides:
+  reward.tracking_vr_5point.func: tracking_wholebody_7point_multiscale_local
+  reward.tracking_vr_5point.params.std_wide: 0.3
+  reward.tracking_vr_5point.params.wide_fraction: 0.3
+  reward.tracking_vr_5point.params.distal_std: 0.075
+  reward.motion_anchor_displacement_xy.params.std: 0.2
+  reward.action_rate_l2.func: sonic_residual_action_rate_l2
+  reward.feet_acc.func: sonic_swing_gated_feet_acc_l2
+  reward.feet_acc.weight: -2.5e-6
+  reward.feet_acc.params.asset_cfg.joint_names:
+    - J04_ANKLE_PITCH_L
+    - J05_ANKLE_ROLL_L
+    - J10_ANKLE_PITCH_R
+    - J11_ANKLE_ROLL_R
+  reward.feet_acc.params.command_name: motion
+  reward.feet_acc.params.vel_std: 0.8
+  reward.upright_swing_foot_clearance_penalty:
+    func: upright_swing_foot_clearance_penalty
+    weight: -2.5
+    params:
+      command_name: motion
+      body_names: [LINK_ANKLE_ROLL_L, LINK_ANKLE_ROLL_R]
+      contact_body_names: [LINK_FOOT_L, LINK_FOOT_R]
+      upright_anchor_z: 0.72
+      upright_temp: 0.04
+      swing_z_min: 0.12
+      swing_z_span: 0.08
+      clearance_margin: 0.02
+      smooth_l1_beta: 0.10
+      contact_z_threshold: 0.15
+      contact_force_scale: 25.0
+      contact_weight: 1.0
+      force_history: 4
+      z_weight: 0.5
+      ext3d_weight: 0.5
+      ext3d_margin: 0.03
+  reward.limb_segment_direction_cosine:
+    func: limb_segment_direction_cosine
+    weight: 1.0
+    params:
+      command_name: motion
+      segment_pairs:
+        - [LINK_KNEE_PITCH_L, LINK_ANKLE_ROLL_L]
+        - [LINK_KNEE_PITCH_R, LINK_ANKLE_ROLL_R]
+        - [LINK_ELBOW_PITCH_L, LINK_WRIST_END_L]
+        - [LINK_ELBOW_PITCH_R, LINK_WRIST_END_R]
+  reward.joint_limit.params.reference_aware: true
+  reward.joint_limit.params.command_name: motion
+  reward.joint_limit.params.reference_margin: 0.03
+  reward.joint_limit.params.hard_limit_margin: 0.02
+  reward.residual_action_acc_l2:
+    func: sonic_residual_action_acc_l2
+    weight: -0.025
+    params:
+      action_clip_value: 20.0
+
+training:
+  task_name: FlashMimicV2DirectT800Tracking
+  async_checkpoint: true
+  log_interval: 20
+  replay_storage_dtype: float16
+  single_process_1g:
+    enabled: true
+    inference_cudagraph: true
+    pacing_mode: event_lag1
+    prefetch_stream: false
+    infer_amp: true
+    overlap_streams: true
+
+seeds:
+  seed0: 42
+  seed1: 43

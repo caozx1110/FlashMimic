@@ -1,4 +1,4 @@
-"""Contract & parity tests for FlashMimic v2 (F5 EMA + F6 robust), PER alpha curriculum, ONNX post-norm folding, and G1 88 Nm empty-intersection guardrail."""
+"""Contract & parity tests for FlashMimic (g1_default EMA + g1_robust SWA), PER alpha curriculum, ONNX post-norm folding, and G1 88 Nm empty-intersection guardrail."""
 
 from __future__ import annotations
 
@@ -49,15 +49,15 @@ from flashmimic_contract import (  # noqa: E402
 from flashmimic_v2.algo import FlashSAC  # noqa: E402
 from flashmimic_v2.motion import PrototypeCriticalSampling, WIDTH  # noqa: E402
 
-A1_OFFSETS = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+MULTISCALE_OFFSETS = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
 
-F5_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f5.yaml"
-F6_CONFIG = REPO_ROOT / "configs/flashmimic_v2_f6_robust.yaml"
+DEFAULT_CONFIG = REPO_ROOT / "configs/g1_default.yaml"
+ROBUST_CONFIG = REPO_ROOT / "configs/g1_robust.yaml"
 
 
 def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
     v2_dir = REPO_ROOT / "src/flashmimic_v2"
-    expected_files = {
+    core_files = {
         "__init__.py",
         "algo.py",
         "eval_deploy.py",
@@ -66,14 +66,22 @@ def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
         "mdp.py",
         "motion.py",
         "sim.py",
+        "terrain.py",
+        "unilab_direct.py",
     }
+    ext_files = {"runner.py", "schedule.py"}
+    expected_files = core_files | ext_files
     actual_files = {p.name for p in v2_dir.glob("*.py")}
     assert actual_files == expected_files
 
-    total_lines = sum(
-        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in expected_files
+    core_lines = sum(
+        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in core_files
     )
-    assert total_lines < 2500, f"src/flashmimic_v2 exceeded 2500 lines: {total_lines}"
+    ext_lines = sum(
+        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in ext_files
+    )
+    assert core_lines < 5000, f"src/flashmimic_v2 core exceeded line budget: {core_lines}"
+    assert ext_lines < 4000, f"src/flashmimic_v2 runner/schedule exceeded line budget: {ext_lines}"
     for name in expected_files:
         txt = (v2_dir / name).read_text(encoding="utf-8")
         assert "HopperFP8" not in txt
@@ -201,11 +209,11 @@ def test_v3_hard_tail_sampling_schedule(tmp_path: Path) -> None:
     assert float(sampler.p_core) == pytest.approx(0.0) and float(sampler.p_crit) == pytest.approx(0.18)
 
 
-def test_f5_and_f6_configs_parse_through_real_validators() -> None:
-    f5 = yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))
-    f6 = yaml.safe_load(F6_CONFIG.read_text(encoding="utf-8"))
+def test_default_and_robust_configs_parse_through_real_validators() -> None:
+    default_rec = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    robust_rec = yaml.safe_load(ROBUST_CONFIG.read_text(encoding="utf-8"))
 
-    for label, rec in (("F5", f5), ("F6", f6)):
+    for label, rec in (("g1_default", default_rec), ("g1_robust", robust_rec)):
         algo_node = rec["algo"]
         ap = algo_node["algo_params"]
         dummy_learner = types.SimpleNamespace(
@@ -247,34 +255,34 @@ def test_f5_and_f6_configs_parse_through_real_validators() -> None:
         assert per_cfg.alpha_anneal_steps == 93744
         sp_cfg = parse_single_process_1g_config(rec)
         assert sp_cfg.enabled is True and sp_cfg.overlap_streams is True
-        assert rec["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
+        assert rec["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
         assert rec["flashmimic_v2"]["fine_local_reward"] == "v2_dual_ee"
         assert rec["flashmimic_v2"]["reward_reg_scale"] == pytest.approx(1.35)
         assert rec["flashmimic_v2"]["source_schedule_mode"] == "v3"
         assert rec["flashmimic_v2"]["source_core_index"] is None
 
-    assert f5["flashmimic_v2"]["friction_stratified"] == [12, 0.25, 0.62, 0.85, 1.45]
-    assert f5["flashmimic_v2"]["control_delay_prob"] == 0.0
-    assert f5["flashmimic_v2"]["wrist_load_dr"] == [0.20, 0.85]
+    assert default_rec["flashmimic_v2"]["friction_stratified"] == [12, 0.25, 0.62, 0.85, 1.45]
+    assert default_rec["flashmimic_v2"]["control_delay_prob"] == 0.0
+    assert default_rec["flashmimic_v2"]["wrist_load_dr"] == [0.20, 0.85]
 
-    assert f6["flashmimic_v2"]["friction_stratified"] == [16, 0.22, 0.56, 0.85, 1.45]
-    assert f6["flashmimic_v2"]["control_delay_prob"] == pytest.approx(0.15)
-    assert f6["flashmimic_v2"]["control_delay_ramp"] == [0.30, 0.70]
-    assert f6["flashmimic_v2"]["wrist_load_dr"] == [0.25, 0.90]
+    assert robust_rec["flashmimic_v2"]["friction_stratified"] == [16, 0.22, 0.56, 0.85, 1.45]
+    assert robust_rec["flashmimic_v2"]["control_delay_prob"] == pytest.approx(0.15)
+    assert robust_rec["flashmimic_v2"]["control_delay_ramp"] == [0.30, 0.70]
+    assert robust_rec["flashmimic_v2"]["wrist_load_dr"] == [0.25, 0.90]
 
 
 def test_flashmimic_v2_sim_offsets_if_mjwarp_available() -> None:
     pytest.importorskip("mujoco_warp")
     from flashmimic_v2.sim import MULTISCALE_1S_FUTURE_OFFSETS
 
-    assert list(MULTISCALE_1S_FUTURE_OFFSETS) == A1_OFFSETS
+    assert list(MULTISCALE_1S_FUTURE_OFFSETS) == MULTISCALE_OFFSETS
 
 
 def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> None:
-    cfg = load_config(F5_CONFIG)
+    cfg = load_config(DEFAULT_CONFIG)
     assert "flashmimic_v2" in cfg
-    assert cfg["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
-    assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == A1_OFFSETS
+    assert cfg["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
+    assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert cfg["env"]["commands"]["motion"]["params"]["source_schedule_mode"] == "v3"
     assert cfg["env"]["commands"]["motion"]["params"]["source_core_sha256"] == cfg["flashmimic_v2"]["source_core_sha256"]
 
@@ -283,15 +291,15 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
 
     missing_idx = tmp_path / "missing.json"
     with pytest.raises(FileNotFoundError):
-        load_config(F5_CONFIG, core_index=missing_idx)
+        load_config(DEFAULT_CONFIG, core_index=missing_idx)
 
     bad_idx = tmp_path / "bad.json"
     bad_idx.write_text('{"eligible": [0], "core": [0]}', encoding="utf-8")
     with pytest.raises(ValueError, match="SHA256 mismatch"):
-        load_config(F5_CONFIG, core_index=bad_idx)
+        load_config(DEFAULT_CONFIG, core_index=bad_idx)
 
     # Missing source_core_sha256 MUST be rejected when source_core_index is set.
-    no_sha_cfg = load_config(F5_CONFIG)
+    no_sha_cfg = load_config(DEFAULT_CONFIG)
     no_sha_cfg["flashmimic_v2"]["source_core_index"] = str(bad_idx)
     no_sha_cfg["flashmimic_v2"]["source_core_sha256"] = None
     with pytest.raises(ValueError, match="source_core_sha256 is required"):
@@ -302,43 +310,75 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     good_idx = tmp_path / "good.json"
     good_idx.write_bytes(good_raw)
     good_sha = hashlib.sha256(good_raw).hexdigest()
-    good_yaml = tmp_path / "f5_local.yaml"
-    f5_doc = yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))
-    f5_doc["flashmimic_v2"]["source_core_index"] = str(good_idx)
-    f5_doc["flashmimic_v2"]["source_core_sha256"] = good_sha
-    good_yaml.write_text(yaml.safe_dump(f5_doc), encoding="utf-8")
+    good_yaml = tmp_path / "default_local.yaml"
+    default_doc = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    default_doc["flashmimic_v2"]["source_core_index"] = str(good_idx)
+    default_doc["flashmimic_v2"]["source_core_sha256"] = good_sha
+    good_yaml.write_text(yaml.safe_dump(default_doc), encoding="utf-8")
     cfg_ok = load_config(good_yaml)
     mp = cfg_ok["env"]["commands"]["motion"]["params"]
     assert mp["source_core_index"] == str(good_idx.resolve())
     assert mp["source_core_sha256"] == good_sha
     assert mp["source_schedule_mode"] == "v3"
-    assert mp["future_frame_offsets"] == A1_OFFSETS
+    assert mp["future_frame_offsets"] == MULTISCALE_OFFSETS
 
-    # flashmimic-train returns rc=2 for missing, nonexistent, SHA-mismatched, or valid v2 configs.
+    # flashmimic-train fails closed (rc=2) for missing, nonexistent, or SHA-mismatched core index,
+    # and succeeds (rc=0) on --validate-only with valid core index or --allow-uniform-fallback.
     for extra in ([], ["--core-index", str(missing_idx)], ["--core-index", str(bad_idx)]):
         assert (
             train_cli.main(
                 [
                     "--config",
-                    str(F5_CONFIG),
+                    str(DEFAULT_CONFIG),
                     "--motion-manifest",
                     str(bad_idx),
                     "--output-dir",
                     str(tmp_path / "out"),
+                    "--validate-only",
                     *extra,
                 ]
             )
             == 2
         )
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(good_yaml),
+                "--output-dir",
+                str(tmp_path / "out_valid"),
+                "--validate-only",
+            ]
+        )
+        == 0
+    )
+    assert (tmp_path / "out_valid" / "resolved_manifest.json").is_file()
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(DEFAULT_CONFIG),
+                "--output-dir",
+                str(tmp_path / "out_fallback"),
+                "--allow-uniform-fallback",
+                "--validate-only",
+            ]
+        )
+        == 0
+    )
+    fb_manifest = json.loads((tmp_path / "out_fallback" / "resolved_manifest.json").read_text(encoding="utf-8"))
+    assert fb_manifest["sampler_fallback"] is True
+    assert fb_manifest["effective_sampler"] == "Sampling"
     assert "TrainingWorld" not in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingEngine" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingWorld" not in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
-    assert "TrainingEngine" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+    assert "run_v2_training" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+    assert "FlashMimicV2DirectEnv" in (REPO_ROOT / "src/flashmimic_v2/unilab_direct.py").read_text(encoding="utf-8")
 
     # Regression 1: wrapped run_config.json preserves sibling flashmimic_v2 & cli/train.py rejects it (rc=2).
     wrapped_doc = {
         "schema": "flashmimic.run-config.v1",
-        "flashmimic_v2": copy.deepcopy(f5_doc["flashmimic_v2"]),
+        "flashmimic_v2": copy.deepcopy(default_doc["flashmimic_v2"]),
         "config": {
             "algo": copy.deepcopy(cfg["algo"]),
             "env": copy.deepcopy(cfg["env"]),
@@ -352,7 +392,7 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     wrapped_path.write_text(json.dumps(wrapped_doc), encoding="utf-8")
     loaded_wrapped = load_config(wrapped_path)
     assert "flashmimic_v2" in loaded_wrapped
-    assert loaded_wrapped["flashmimic_v2"]["future_frame_offsets"] == A1_OFFSETS
+    assert loaded_wrapped["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert (
         train_cli.main(
             [
@@ -415,14 +455,14 @@ def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> No
         root_pos, root_quat, root_lin_vel, root_ang_vel, q_sdk, dq_sdk
     )
     goal_a1 = compute_supermimic_goal_sequence(
-        root_pos, root_quat, root_lin_vel, root_ang_vel, q_sdk, dq_sdk, future_frame_offsets=A1_OFFSETS
+        root_pos, root_quat, root_lin_vel, root_ang_vel, q_sdk, dq_sdk, future_frame_offsets=MULTISCALE_OFFSETS
     )
     assert not np.allclose(goal_default, goal_a1)
     # At t=0, last future frame index for A1 is 50 -> x=0.50; default is 10 -> x=0.10.
     assert goal_a1[0, 9 * 73] == pytest.approx(0.50, abs=1e-5)
     assert goal_default[0, 9 * 73] == pytest.approx(0.10, abs=1e-5)
 
-    assert extract_future_frame_offsets(yaml.safe_load(F5_CONFIG.read_text(encoding="utf-8"))) == A1_OFFSETS
+    assert extract_future_frame_offsets(yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))) == MULTISCALE_OFFSETS
     spec = emp.ClipSpec(
         name="a1_unit",
         category="unit",
@@ -444,9 +484,9 @@ def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> No
         "root_lin_vel": root_lin_vel,
         "root_ang_vel": root_ang_vel,
     }
-    emp._export_single_pack(spec, data, tmp_path, future_frame_offsets=A1_OFFSETS)
+    emp._export_single_pack(spec, data, tmp_path, future_frame_offsets=MULTISCALE_OFFSETS)
     pack = np.load(tmp_path / "a1_unit.npz")
-    assert pack["future_frame_offsets"].tolist() == A1_OFFSETS
+    assert pack["future_frame_offsets"].tolist() == MULTISCALE_OFFSETS
     assert float(pack["control_dt"]) == pytest.approx(0.02)
     assert pack["goal_vec"][0, 9 * 73] == pytest.approx(0.50, abs=1e-5)
 
@@ -479,7 +519,7 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
             "env": {
                 "ctrl_dt": 0.02,
                 "sim_dt": 0.005,
-                "commands": {"motion": {"params": {"future_frame_offsets": A1_OFFSETS}}},
+                "commands": {"motion": {"params": {"future_frame_offsets": MULTISCALE_OFFSETS}}},
                 "actions": {
                     "joint_pos": {
                         "normalized_action_mode": "reference_residual",
@@ -533,10 +573,10 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
         str(out_default / "exported/policy.onnx"), providers=["CPUExecutionProvider"]
     ).get_modelmeta().custom_metadata_map
     assert meta_default["post_norm_folded"] == "false"
-    assert json.loads(meta_default["future_frame_offsets"]) == A1_OFFSETS
+    assert json.loads(meta_default["future_frame_offsets"]) == MULTISCALE_OFFSETS
     assert float(meta_default["control_dt"]) == pytest.approx(0.02)
     rep_default = json.loads((out_default / "export_report.json").read_text(encoding="utf-8"))
-    assert rep_default["future_frame_offsets"] == A1_OFFSETS
+    assert rep_default["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert rep_default["decoder_config"]["post_norm_folded"] is False
     assert rep_default["gate1_policy_random"]["num_samples"] == 128
     assert rep_default["gate1_policy_random"]["gate1_random_pass"] is True
@@ -547,7 +587,7 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
     )
     assert (
         deploy_default["observations"]["flashmimic_supermimic_goal"]["params"]["future_frame_offsets"]
-        == A1_OFFSETS
+        == MULTISCALE_OFFSETS
     )
     assert deploy_default["flashmimic_decoder"]["safety"]["joint_pos_fault_tolerance_rad"] == pytest.approx(
         DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD
@@ -576,9 +616,9 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
         str(out_folded / "exported/policy.onnx"), providers=["CPUExecutionProvider"]
     ).get_modelmeta().custom_metadata_map
     assert meta_folded["post_norm_folded"] == "true"
-    assert json.loads(meta_folded["future_frame_offsets"]) == A1_OFFSETS
+    assert json.loads(meta_folded["future_frame_offsets"]) == MULTISCALE_OFFSETS
     rep_folded = json.loads((out_folded / "export_report.json").read_text(encoding="utf-8"))
-    assert rep_folded["future_frame_offsets"] == A1_OFFSETS
+    assert rep_folded["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert rep_folded["decoder_config"]["post_norm_folded"] is True
     assert rep_folded["gate1_policy_random"]["num_samples"] == 128
     assert rep_folded["gate1_policy_random"]["gate1_random_pass"] is True

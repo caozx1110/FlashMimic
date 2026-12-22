@@ -10,7 +10,7 @@ with columns:
 Computes:
   - 29-joint position & velocity RMSE (rad / deg) and worst-joint breakdown
   - IMU roll/pitch RMSE (deg) & peak tilt (deg)
-  - Peak motor torque utilization (% of SONIC model-12 & standard G1 88 Nm hip-pitch limits)
+  - Peak motor torque utilization (% of extended 139 Nm & standard G1 88 Nm hip-pitch limits)
   - Joint limit margin (rad) & peak angular speed (rad/s)
   - External push recovery time t_recover (s) when a push timestamp is given
   - Hann-windowed FFT Power Spectral Density (PSD) band energy split (<5 Hz, 5-10 Hz, >10 Hz)
@@ -256,14 +256,14 @@ def analyze_telemetry(
     tau_pct_mat_m12 = 100.0 * np.abs(tau_est) / SONIC_TORQUE_LIMIT_SDK[None, :]
     tau_pct_mat_hw = 100.0 * np.abs(tau_est) / G1_HW_TORQUE_LIMIT_SDK[None, :]
     peak_tau_abs = np.max(np.abs(tau_est), axis=0)
-    tau_pct_model12 = np.max(tau_pct_mat_m12, axis=0)
+    tau_pct_ext139 = np.max(tau_pct_mat_m12, axis=0)
     tau_pct_g1_hw = np.max(tau_pct_mat_hw, axis=0)
     p99_tau_pct_m12 = float(np.percentile(tau_pct_mat_m12, 99))
     p95_tau_pct_m12 = float(np.percentile(tau_pct_mat_m12, 95))
     p99_tau_pct_hw = float(np.percentile(tau_pct_mat_hw, 99))
     sat_frames_m12 = int(np.sum(np.any(tau_pct_mat_m12 >= 99.5, axis=1)))
     sat_frames_hw = int(np.sum(np.any(tau_pct_mat_hw >= 99.5, axis=1)))
-    worst_tau_m12_idx = int(np.argmax(tau_pct_model12))
+    worst_tau_m12_idx = int(np.argmax(tau_pct_ext139))
     worst_tau_hw_idx = int(np.argmax(tau_pct_g1_hw))
 
     joint_groups = {
@@ -337,7 +337,7 @@ def analyze_telemetry(
             "has_ref_rpy": ref_rpy is not None,
         },
         "safety_envelope": {
-            "peak_torque_pct_model12": round(float(tau_pct_model12[worst_tau_m12_idx]), 2),
+            "peak_torque_pct_model12": round(float(tau_pct_ext139[worst_tau_m12_idx]), 2),
             "p99_torque_pct_model12": round(p99_tau_pct_m12, 2),
             "p95_torque_pct_model12": round(p95_tau_pct_m12, 2),
             "torque_sat_frames_model12": sat_frames_m12,

@@ -49,56 +49,32 @@ def history(obs: F, i: int, first: int, width: int, j: int, x: float, reset: boo
 
 @wp.kernel
 def decode(
-    obs: F,
-    units: F,
-    defaults: F,
-    scale: wp.array(dtype=float),
-    order: IntVector,
-    physical: F,
-    ctrl: F,
+    obs: F, units: F, defaults: F, scale: wp.array(dtype=float), vff: wp.array(dtype=float),
+    order: IntVector, physical: F, ctrl: F, dof: int, yaw_idx: int, yaw_lo: float, yaw_hi: float,
 ):
     i, j = wp.tid()
     c = order[j]
     u = units[i, j]
-    base = (obs[i, 990 + j] - defaults[i, c]) / scale[c]
-    base += 0.0637 * (10.0 * obs[i, 1063 + j]) / scale[c]
+    ref_q_off, vff_dq_off = 120 + 30 * dof, 135 + 32 * dof
+    base = (obs[i, ref_q_off + j] - defaults[i, c]) / scale[c]
+    base += vff[c] * (10.0 * obs[i, vff_dq_off + j]) / scale[c]
     a = wp.clamp(base + 2.25 * u + 2.25 * u * u * u, -20.0, 20.0)
-    ctrl[i, c] = defaults[i, c] + scale[c] * a
+    target = defaults[i, c] + scale[c] * a
+    if c == yaw_idx:
+        target = wp.clamp(target, yaw_lo, yaw_hi)
+    ctrl[i, c] = target
     physical[i, j] = a
 
 
 @wp.kernel
 def transition(
-    ref: F,
-    ends: IntVector,
-    clip: IntVector,
-    frame: IntVector,
-    ids: IntVector,
-    order: IntVector,
-    q: F,
-    v: F,
-    pos: wp.array3d(dtype=float),
-    rot: wp.array3d(dtype=float),
-    warm: F,
-    defaults: F,
-    action: F,
-    units: F,
-    prev: F,
-    obs: F,
-    mirror: F,
-    sym: IntVector,
-    sign: wp.array(dtype=float),
-    stats: F,
-    score: F,
-    flags: wp.array2d(dtype=int),
-    limits: F,
-    command_root: F,
-    future_offsets: IntVector,
-    obs_rng: IntVector,
-    training: int,
-    initial: int,
-    seed: int,
-    skip_obs: int,
+    ref: F, ends: IntVector, clip: IntVector, frame: IntVector, ids: IntVector, order: IntVector,
+    q: F, v: F, pos: wp.array3d(dtype=float), rot: wp.array3d(dtype=float), warm: F, defaults: F,
+    action: F, units: F, prev: F, obs: F, mirror: F, sym: IntVector, sign: wp.array(dtype=float),
+    stats: F, score: F, flags: wp.array2d(dtype=int), limits: F, command_root: F,
+    future_offsets: IntVector, obs_rng: IntVector, dof: int, root_z_err: float,
+    foot_l: int, foot_r: int, wrist_l: int, wrist_r: int,
+    training: int, initial: int, seed: int, skip_obs: int,
 ):
     i = wp.tid()
     if initial == 2 and flags[i, 0] == 0 and flags[i, 2] == 0:
@@ -126,13 +102,13 @@ def transition(
         dz = wp.abs(root[2] - p[2])
         down = wp.vec3(0.0, 0.0, -1.0)
         tilt = wp.abs(wp.quat_rotate(r, down)[2] - wp.quat_rotate(quat(ref, f, 3), down)[2])
-        unified = dz > 0.25 or tilt > 0.8
+        unified = dz > root_z_err or tilt > 0.8
         strict = dz > limit or angle2(delta) > 0.2
         ep = float(0.0)
         er = float(0.0)
         anchor = wp.vec3(p[0], p[1], root[2])
         if training == 2:
-            # v161 post_compute publishes relative K7 targets with the command.
+            # Command post_compute publishes relative heading targets with the command.
             # The relative heading is halved before conversion to a quaternion.
             prior = quat(command_root, i, 3)
             heading = yaw(prior * wp.quat_inverse(quat(ref, f, 3)), 0.5)
@@ -147,21 +123,21 @@ def transition(
             robot = wp.quat(rot[i, b, 1], rot[i, b, 2], rot[i, b, 3], rot[i, b, 0])
             ep += wp.dot(error, error)
             er += angle2(heading * quat(ref, f, 13 * j + 3) * wp.quat_inverse(robot))
-            foot = j == 3 or j == 6
-            if (foot or j == 10 or j == 13) and wp.abs(error[2]) > limit:
+            foot = j == foot_l or j == foot_r
+            if (foot or j == wrist_l or j == wrist_r) and wp.abs(error[2]) > limit:
                 strict = True
             if foot and wp.length(error) > 0.2:
                 strict = True
         rate = float(0.0)
         acc = float(0.0)
-        for j in range(29):
+        for j in range(dof):
             u = units[i, j]
             residual = 2.25 * u * (1.0 + u * u)
             d = residual - prev[i, j]
-            a = d - prev[i, j] + prev[i, j + 29]
+            a = d - prev[i, j] + prev[i, j + dof]
             rate += d * d
             acc += a * a
-            prev[i, j + 29] = prev[i, j]
+            prev[i, j + dof] = prev[i, j]
             prev[i, j] = residual
         score[i, 0] = mix(ep / 14.0, 0.30, 0.105)
         score[i, 1] = mix(er / 14.0, 0.40, 0.15)
@@ -193,12 +169,12 @@ def transition(
         for j in range(3):
             v[i, j] = ref[f, 7 + j]
             v[i, 3 + j] = ang[j]
-        for j in range(29):
+        for j in range(dof):
             q[i, 7 + j] = ref[f, 182 + j]
-            v[i, 6 + j] = ref[f, 211 + j]
+            v[i, 6 + j] = ref[f, 182 + dof + j]
             action[i, j] = 0.0
             prev[i, j] = 0.0
-            prev[i, j + 29] = 0.0
+            prev[i, j + dof] = 0.0
         if training > 0:
             euler = wp.quat_rpy(
                 wp.randf(state, -0.1, 0.1), wp.randf(state, -0.1, 0.1), wp.randf(state, -0.2, 0.2)
@@ -217,10 +193,10 @@ def transition(
             av = wp.quat_rotate_inv(pose, vec(ref, f, 10) + perturb)
             for j in range(3):
                 v[i, j + 3] = av[j]
-            for j in range(29):
+            for j in range(dof):
                 noisy = q[i, j + 7] + wp.randf(state, -0.1, 0.1)
                 q[i, j + 7] = wp.clamp(noisy, limits[j, 0], limits[j, 1])
-        for j in range(35):
+        for j in range(6 + dof):
             warm[i, j] = 0.0
     frame[i] = f
     robot_q = quat(q, i, 3)
@@ -245,36 +221,42 @@ def transition(
     goal_q = quat(ref, f, 3)
     inv = wp.quat_inverse(yaw(goal_q, 1.0))
     relative = wp.quat_to_matrix(wp.quat_inverse(robot_q) * goal_q)
+    grav_off = 30 + 30 * dof
+    rot_off = 60 + 30 * dof
+    ref_q_off = 120 + 30 * dof
+    goal_off = 120 + 31 * dof
+    goal_stride = 15 + 2 * dof
+    obs_dim = 270 + 51 * dof
     for j in range(3):
         history(obs, i, 0, 3, j, v[i, 3 + j] + noise * wp.randf(state, -0.2, 0.2), reset)
-        history(obs, i, 900, 3, j, gravity[j] + noise * wp.randf(state, -0.05, 0.05), reset)
+        history(obs, i, grav_off, 3, j, gravity[j] + noise * wp.randf(state, -0.05, 0.05), reset)
         for k in range(2):
             history(
                 obs,
                 i,
-                930,
+                rot_off,
                 6,
                 2 * j + k,
                 relative[j, k] + noise * wp.randf(state, -0.05, 0.05),
                 reset,
             )
-    for j in range(29):
+    for j in range(dof):
         b = order[j]
         history(
             obs,
             i,
             30,
-            29,
+            dof,
             j,
             q[i, 7 + b] - defaults[i, b] + noise * wp.randf(state, -0.01, 0.01),
             reset,
         )
-        history(obs, i, 320, 29, j, v[i, 6 + b] + noise * wp.randf(state, -0.5, 0.5), reset)
-        history(obs, i, 610, 29, j, action[i, j], reset)
-        obs[i, 990 + j] = ref[f, 182 + b]
+        history(obs, i, 30 + 10 * dof, dof, j, v[i, 6 + b] + noise * wp.randf(state, -0.5, 0.5), reset)
+        history(obs, i, 30 + 20 * dof, dof, j, action[i, j], reset)
+        obs[i, ref_q_off + j] = ref[f, 182 + b]
     for t in range(10):
         g = wp.min(last, f + future_offsets[t])
-        k0 = 1019 + t * 73
+        k0 = goal_off + t * goal_stride
         future = quat(ref, g, 3)
         xyz = wp.quat_rotate(inv, vec(ref, g, 0) - vec(ref, f, 0))
         mat = wp.quat_to_matrix(inv * future)
@@ -286,23 +268,20 @@ def transition(
             obs[i, k0 + 4 + 2 * j] = mat[j, 1]
             obs[i, k0 + 9 + j] = lin[j]
             obs[i, k0 + 12 + j] = omega[j]
-        for j in range(29):
+        for j in range(dof):
             obs[i, k0 + 15 + j] = ref[g, 182 + order[j]]
-            obs[i, k0 + 44 + j] = 0.1 * ref[g, 211 + order[j]]
+            obs[i, k0 + 15 + dof + j] = 0.1 * ref[g, 182 + dof + order[j]]
     if training == 1:
-        for j in range(1749):
+        for j in range(obs_dim):
             mirror[i, j] = obs[i, sym[j]] * sign[j]
 
 
 @wp.kernel
 def reduce_contacts(
-    n: IntVector,
-    worlds: IntVector,
-    geoms: wp.array(dtype=wp.vec2i),
-    mapping: IntVector,
-    floor: int,
-    force: wp.array(dtype=wp.spatial_vector),
-    net: wp.array3d(dtype=float),
+    n: IntVector, worlds: IntVector, geoms: wp.array(dtype=wp.vec2i), mapping: IntVector,
+    floor: int, terrain_start: int, terrain_end: int,
+    force: wp.array(dtype=wp.spatial_vector), net: wp.array3d(dtype=float),
+    num_support: int, foot_l: int, foot_r: int,
 ):
     j = wp.tid()
     if j < n[0]:
@@ -311,9 +290,15 @@ def reduce_contacts(
         for k in range(2):
             b = mapping[pair[k]]
             if b >= 0:
+                other = pair[1 - k]
+                is_ground = other == floor or (
+                    terrain_start >= 0 and other >= terrain_start and other < terrain_end
+                )
                 for axis in range(3):
                     f = wp.where(k == 0, -1.0, 1.0) * force[j][axis]
-                    if pair[1 - k] == floor:
+                    if is_ground:
                         wp.atomic_add(net, row, b, axis, f)
-                    if b == 4 or b == 8:
-                        wp.atomic_add(net, row, 18 + b // 4 - 1, axis, f)
+                    if b == foot_l:
+                        wp.atomic_add(net, row, num_support, axis, f)
+                    elif b == foot_r:
+                        wp.atomic_add(net, row, num_support + 1, axis, f)

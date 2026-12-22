@@ -1,25 +1,33 @@
-# Pretrained Weights Registry
+# Pretrained FlashMimic Weights Registry
 
-Pretrained FlashMimic checkpoints (`*.pt`) and exported Unitree G1 deployment ONNX models (`*.onnx`) are **not committed to git**. Instead, [`manifest.json`](manifest.json) records exact SHA-256 checksums, byte sizes, and verified benchmark metrics for every official release artifact.
+Pretrained binary checkpoints (`.pt` portable actor packs and `.onnx` deployment bundles) are **not** committed to git. Instead, [`weights/manifest.json`](manifest.json) tracks the canonical model identifiers and SHA-256 verification metadata for upcoming public GitHub Release artifacts.
 
-## Available Flagship Models
+## Current Deliverables (Semantic Presets)
 
-| Model ID | Training Config | Engine | Pure Train (`1×H200`) | BONES-129k `Uni` / `Nat` (%) | `MPJPE-L` (mm) | `Drift` (mm) | Gate 1 ONNX `max_abs` | `.pt` SHA-256 (prefix) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `flashmimic-w120-v1510-ema` | `configs/flashmimic_w120.yaml` | `v1510` (190k) | 109.7 min | 99.81 / 94.43 | 19.95 | 59.0 | `2.34e-6` | `79dd72fd484af8a8` |
-| `flashmimic-w120-v1510-swa` *(default G1)* | `configs/flashmimic_w120.yaml` | `v1510` (190k) | 109.7 min | 99.82 / 94.50 | 19.62 | 54.8 | `2.64e-6` | `31bf21f94e2ff1ba` |
-| `flashmimic-w180-v161-ema` | `configs/flashmimic_w180.yaml` | `v161` (350k) | 183.8 min | 99.84 / 95.19 | 19.14 | 54.2 | `1.01e-6` | `a17a8ac48864b21e` |
-| `flashmimic-w180-v161-swa` | `configs/flashmimic_w180.yaml` | `v161` (350k) | 183.8 min | 99.84 / 95.20 | 19.47 | 53.1 | `9.54e-7` | `2c41aaf2afc6f859` |
+| Model ID | Preset Config | Weight Type | Intended Use |
+| :--- | :--- | :---: | :--- |
+| `flashmimic-g1-default-ema` | [`configs/g1_default.yaml`](../configs/g1_default.yaml) | **EMA** *(default)* | Default Unitree G1 29-DoF tracking policy (`96.52%` BONES-SEED Nat, `9.61 mm` MPJPE-L, `60.2 mm` root drift) |
+| `flashmimic-g1-robust-swa` | [`configs/g1_robust.yaml`](../configs/g1_robust.yaml) | **SWA** *(all-weather)* | High-perturbation / delayed-control Unitree G1 policy (5-node FP64 SWA with `UnitLinear` reprojection) |
+| `flashmimic-g1-robust-ema` | [`configs/g1_robust.yaml`](../configs/g1_robust.yaml) | **EMA** | Companion EMA weights for the all-weather G1 preset |
 
-Each model ships three ~31 MiB artifacts (`*.pt` sanitized `flashmimic.actor-pack.v1`, `*.onnx` static `[1,1749]->[1,29]` policy, and `*_with_decoder.onnx` static policy + reference-residual soft-knee VFF decoder).
+> **Historical archive**: Earlier manager-based checkpoints and legacy configs are archived on the read-only `legacy/v1-unilab-mba` branch.
 
-## Downloading & Verifying Weights
-
-Once public release artifacts are uploaded to GitHub Releases / HuggingFace Hub, download and verify SHA-256 hashes automatically via:
+## Listing & Downloading Verified Weights
 
 ```bash
+# List staged / released models
 flashmimic-download-weights --list
-flashmimic-download-weights --model flashmimic-w120-v1510-swa --output-dir weights/downloaded
+
+# Download and SHA-256 verify a specific model once public release artifacts are published
+flashmimic-download-weights --model flashmimic-g1-default-ema --output-dir weights/downloaded
 ```
 
-Every `.pt` actor pack uses the sanitized `flashmimic.actor-pack.v1` tensor schema and loads directly into `flashmimic-eval` and `flashmimic-export` with `0.0` numerical drift.
+Every downloaded file is verified against its recorded SHA-256 digest before use; mismatches are deleted immediately.
+
+## Exporting Locally Trained Checkpoints
+
+Training with `flashmimic-train` writes sanitized portable actor packs (`actor_ema.pt` and, when SWA is enabled, `actor_swa.pt`) plus `config.json` directly into `--output-dir`. Export to static ONNX + `deploy.yaml` with:
+
+```bash
+flashmimic-export --checkpoint runs/g1_default/actor_ema.pt --output-dir bundles/g1_default
+```

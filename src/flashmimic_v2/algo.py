@@ -1,4 +1,4 @@
-"""Flat FlashSAC update cycle (Stage 3C: 3A S3d solo-UTD2 x 3B PER-alpha x 3D v2_dual).
+"""Flat FlashSAC update cycle (contention-amortized UTD=2, PER-alpha curriculum, dual-channel EE).
 
 No simulator calls or policy input assembly inside the learner. In concurrent
 mode the sampled batch precedes the physics step, and the ring publish follows
@@ -10,6 +10,8 @@ import math
 import time
 
 import torch
+
+from flashmimic.robots import from_cfg
 
 
 def learner_config(source, seed, steps, lr_scale=1.0, actor_update_every=1):
@@ -27,7 +29,7 @@ def learner_config(source, seed, steps, lr_scale=1.0, actor_update_every=1):
         ap["vector_c51"]["num_channels"],
         ap["actor_update_every"],
     ) != (0.96, 0.02, 12288, 512, 3, 4, 1):
-        raise ValueError("K7 training configuration required")
+        raise ValueError("Standard FlashMimic training configuration required")
     algo.update(seed=seed, max_iterations=steps)
     ap["actor_update_every"] = int(actor_update_every)
     if actor_update_every > 1 and ap.get("actor_ema_half_lives"):
@@ -52,7 +54,7 @@ def learner_config(source, seed, steps, lr_scale=1.0, actor_update_every=1):
     return cfg
 
 
-def make_learner(cfg, critic_dim):
+def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None):
     from flashmimic.algorithms.builder import (
         apply_configured_critic_expansion,
         apply_fastsac_paper_options,
@@ -63,6 +65,7 @@ def make_learner(cfg, critic_dim):
     from flashmimic.algorithms.fast_param_ops import install_fast_param_ops
     from flashmimic.algorithms.straight_through import install_tanh_gradient, parse_tanh_gradient
 
+    spec = from_cfg(cfg if spec is None else spec)
     algo = cfg["algo"]
     ap = algo["algo_params"]
     params = {**algo, **ap}
@@ -77,11 +80,13 @@ def make_learner(cfg, critic_dim):
         single_path_actor_next_obs use_learner_cuda_graph actor_update_every
         use_whole_cycle_cuda_graph actor_normalize_parameters critic_normalize_parameters
         crossq_joint_bn crossq_use_target_net""".split()
+    eff_obs_dim = spec.actor_dim if obs_dim is None else int(obs_dim)
     learner = SonicFlashSACLearner(
-        obs_dim=1749, action_dim=29, critic_obs_dim=critic_dim, device="cuda:0",
+        obs_dim=eff_obs_dim, action_dim=spec.dof, critic_obs_dim=critic_dim, device="cuda:0",
         use_amp=cfg["training"]["use_amp"], **{k: params[k] for k in keys if k in params},
     )
-    learner.explicit_target_entropy = ap["temp_target_entropy"]
+    learner.robot_spec = spec
+    learner.explicit_target_entropy = ap.get("temp_target_entropy")
     apply_fixed_reward_denominator(learner, ap["reward_denominator_fixed"])
     apply_configured_critic_expansion(learner, algo)
     learner.configure_gamma_ramp(ap["gamma_ramp"])
@@ -101,8 +106,10 @@ class FlashSAC:
     def __init__(
         self,
         cfg,
-        critic_dim,
+        critic_dim=None,
         *,
+        obs_dim=None,
+        spec=None,
         direct_mirror=False,
         fused_add_step=False,
         fast_pipeline=False,
@@ -117,9 +124,16 @@ class FlashSAC:
             parse_c51_per_config,
         )
 
+        self.spec = from_cfg(cfg if spec is None else spec)
+        if critic_dim is None:
+            sup = cfg["env"]["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
+            critic_dim = self.spec.critic_dim(len(sup))
+        eff_obs_dim = self.spec.actor_dim if obs_dim is None else int(obs_dim)
+        act_dim = self.spec.dof
         algo = cfg["algo"]
         ap = algo["algo_params"]
         self.n = n = algo["num_envs"]
+        self.obs_dim = eff_obs_dim
         self.batch = algo["batch_size"]
         self.learning_starts = algo["learning_starts"]
         self.direct_mirror = bool(direct_mirror)
@@ -131,9 +145,9 @@ class FlashSAC:
             raise ValueError("updates_per_env_step must be >= 1")
         self._fast_explore = None
         self._ev_sample = torch.cuda.Event() if self.fast_pipeline else None
-        self.learner = make_learner(cfg, critic_dim)
+        self.learner = make_learner(cfg, critic_dim, obs_dim=self.obs_dim, spec=self.spec)
         self.ring = InProcessDeviceReplayBuffer(
-            capacity=n * algo["replay_buffer_n"], num_envs=n, obs_dim=1749, action_dim=29,
+            capacity=n * algo["replay_buffer_n"], num_envs=n, obs_dim=self.obs_dim, action_dim=act_dim,
             critic_dim=critic_dim, sample_count=self.batch, batch_size=self.batch, device="cuda:0",
             storage_dtype="float16", n_step=ap["n_step"], triton_pack=True, vec_reward_dim=4,
             decay_step=ap.get("decay_step", 0), min_weight=ap.get("replay_min_weight", 0.1),
@@ -147,13 +161,13 @@ class FlashSAC:
         self.learner.preallocate_c51_per_buffers(self.batch)
         self.learner.prepare_for_collection(
             OffPolicyWarmupContext(
-                inference_observations=torch.zeros(n, 1749, device="cuda"),
+                inference_observations=torch.zeros(n, self.obs_dim, device="cuda"),
                 inference_dones=torch.zeros(n, device="cuda"),
                 batch_size=self.batch, replay_batch=self.ring.warmup_batch(), **self.kwargs,
             )
         )
         self.infer = SingleProcessInferenceEngine(
-            learner=self.learner, algo_type="flashsac", num_envs=n, obs_dim=1749, action_dim=29,
+            learner=self.learner, algo_type="flashsac", num_envs=n, obs_dim=self.obs_dim, action_dim=act_dim,
             obs_normalization=True, use_cudagraph=not self.fast_pipeline, use_amp=True,
         )
         self.worker = torch.cuda.Stream()
@@ -167,7 +181,7 @@ class FlashSAC:
         step = self.updates + 1
         ring = self.ring
         per = ring.c51_per
-        # Stage 3C Clause (a): ALWAYS advance PER beta & alpha BEFORE DirectMirror sampling.
+        # Always advance PER beta & alpha before DirectMirror sampling.
         if per is not None:
             per.update_beta_for_iteration(step)
             if hasattr(per, "update_alpha_for_iteration"):
@@ -191,7 +205,7 @@ class FlashSAC:
                 raise RuntimeError("missing C51 PER losses")
             per.update_priorities(per.last_chosen_indices, losses)
         self.learner.discard_deferred_cycle_metrics()
-        # As in #545 single_process_1g, the runner owns this counter, not update_cycle.
+        # As in single_process_1g, the runner owns this counter, not update_cycle.
         self.learner.update_count += 1
         self.updates = step
         if self.learner.update_count != step:
@@ -255,7 +269,7 @@ class FlashSAC:
             self._append(world, prev_obs, prev_critic)
         if ready:
             self.env_steps += k
-        # Stage 3C Clause (b): S3d contention-amortized solo updates on main stream.
+        # Contention-amortized solo updates on main stream.
         if ready and getattr(self, "updates_per_env_step", 1) > 1:
             for _ in range(self.updates_per_env_step - 1):
                 self.update()

@@ -9,12 +9,17 @@ from pathlib import Path
 
 def main(argv: list[str] | None = None) -> int:
     # Keep zero-trust import boundary: do not import torch/unilab/unisim here.
-    deploy_dir = Path(__file__).resolve().parents[3] / "deploy"
-    if not deploy_dir.is_dir():
-        deploy_dir = Path.cwd() / "deploy"
+    candidates = (
+        Path(__file__).resolve().parents[3] / "deploy",
+        Path.cwd() / "deploy",
+        Path(__file__).resolve().parents[1] / "_bundled_deploy",
+    )
+    deploy_dir = next((d for d in candidates if (d / "sim2sim_mujoco.py").is_file()), None)
+    if deploy_dir is None:
+        raise FileNotFoundError(
+            f"Could not locate 'sim2sim_mujoco.py' in {[str(c) for c in candidates]}"
+        )
     script_path = deploy_dir / "sim2sim_mujoco.py"
-    if not script_path.is_file():
-        raise FileNotFoundError(f"Could not locate {script_path}")
     if str(deploy_dir) not in sys.path:
         sys.path.insert(0, str(deploy_dir))
     spec = importlib.util.spec_from_file_location("_flashmimic_sim2sim", script_path)

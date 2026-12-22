@@ -7,6 +7,7 @@ encoder 是本实现的明确选择，论文未规定 SONIC 的 tokenizer 模态
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import math
 from pathlib import Path
@@ -16,9 +17,20 @@ import xml.etree.ElementTree as ET
 import numpy as np
 import torch
 from omegaconf import OmegaConf, open_dict
-from unilab.utils.math import quat_apply_inverse
+
+try:
+    from unilab.utils.math import quat_apply_inverse
+except ImportError:
+
+    def quat_apply_inverse(quat: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+        """Rotate ``vec`` by the inverse of unit quaternion ``quat`` (wxyz convention)."""
+        w = quat[..., :1]
+        xyz = -quat[..., 1:]
+        t = 2.0 * torch.cross(xyz, vec, dim=-1)
+        return vec + w * t + torch.cross(xyz, t, dim=-1)
 
 from flashmimic.evaluation.gmt_metrics import ANKLES, BODY_NAMES, PELVIS, WRISTS, geodesic
+from flashmimic.robots import from_cfg
 
 PROTOCOL_ID = "sonic.supermimic-evaluation.v1"
 STRICT_PROTOCOL_ID = "sonic.strict-evaluation.v1"
@@ -181,9 +193,16 @@ def strict_failure(
 
 def _configure_deterministic_eval_env(cfg: Any, *, protocol_label: str) -> dict[str, Any]:
     """Strip all stochastic noise, DR, reset perturbations, and action latency for deterministic eval."""
+    full_cfg = OmegaConf.to_container(cfg, resolve=True)
+    spec = from_cfg(full_cfg if isinstance(full_cfg, Mapping) else None)
     before = OmegaConf.to_container(cfg.env, resolve=True)
-    if cfg.env.commands.motion.params.anchor_body_name != "pelvis":
-        raise ValueError(f"{protocol_label} protocol requires the pelvis anchor")
+    expected_anchor = spec.bodies[0]
+    actual_anchor = cfg.env.commands.motion.params.anchor_body_name
+    if actual_anchor != expected_anchor:
+        raise ValueError(
+            f"{protocol_label} protocol requires anchor body {expected_anchor!r} for robot "
+            f"{spec.name!r} (got {actual_anchor!r})"
+        )
     if (
         OmegaConf.select(cfg, "env.scene.entity_variant") is not None
         or OmegaConf.select(cfg, "env.fixed_model_variants") is not None
@@ -287,15 +306,20 @@ def configure_strict(cfg):
     the 4 SONIC Strict failure criteria plus clip-end timeout.
     """
     before = _configure_deterministic_eval_env(cfg, protocol_label="Strict SONIC")
+    full_cfg = OmegaConf.to_container(cfg, resolve=True)
+    spec = from_cfg(full_cfg if isinstance(full_cfg, Mapping) else None)
+    foot_bodies = list(spec.foot_bodies) if spec.foot_bodies else list(STRICT_FOOT_BODY_NAMES)
+    wrist_bodies = list(spec.wrist_bodies) if spec.wrist_bodies else list(STRICT_EE_BODY_NAMES[len(ANKLES) :])
+    ee_bodies = [*foot_bodies, *wrist_bodies]
     with open_dict(cfg):
         cfg.env.terminations = {
             "time_out": {
-                "func": "unilab.tasks.motion_tracking.common.manager_terms.motion_clip_end",
+                "func": "motion_clip_end",
                 "time_out": True,
                 "params": {"command_name": "motion"},
             },
             "anchor_pos": {
-                "func": "flashmimic.tasks.tensor_terms.sonic_anchor_height_adaptive",
+                "func": "sonic_anchor_height_adaptive",
                 "params": {
                     "command_name": "motion",
                     "threshold": STRICT_ADAPTIVE_THRESHOLD_M,
@@ -305,29 +329,29 @@ def configure_strict(cfg):
                 },
             },
             "anchor_ori": {
-                "func": "flashmimic.tasks.tensor_terms.sonic_anchor_ori_full",
+                "func": "sonic_anchor_ori_full",
                 "params": {
                     "command_name": "motion",
                     "threshold": STRICT_ANCHOR_ORI_SQ_THRESHOLD,
                 },
             },
             "ee_body_pos": {
-                "func": "flashmimic.tasks.tensor_terms.sonic_body_height_adaptive",
+                "func": "sonic_body_height_adaptive",
                 "params": {
                     "command_name": "motion",
                     "threshold": STRICT_ADAPTIVE_THRESHOLD_M,
                     "threshold_adaptive": True,
                     "down_threshold": STRICT_ADAPTIVE_DOWN_THRESHOLD_M,
                     "root_height_threshold": STRICT_ROOT_HEIGHT_THRESHOLD_M,
-                    "body_names": list(STRICT_EE_BODY_NAMES),
+                    "body_names": ee_bodies,
                 },
             },
             "foot_pos_xyz": {
-                "func": "flashmimic.tasks.tensor_terms.sonic_foot_pos_xyz",
+                "func": "sonic_foot_pos_xyz",
                 "params": {
                     "command_name": "motion",
                     "threshold": STRICT_FOOT_POS_XYZ_THRESHOLD_M,
-                    "body_names": list(STRICT_FOOT_BODY_NAMES),
+                    "body_names": foot_bodies,
                 },
             },
         }

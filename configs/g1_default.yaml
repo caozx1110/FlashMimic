@@ -1,15 +1,15 @@
-# FlashMimic v2 — F5 EMA (W90 1.50 h on 1xH200)
-# Default best pure model-free RL recipe (1,749D pure-proprio Actor / 2,043D CSH Critic):
-# 3-way fusion (3A FastSys-UTD2 x 3B A1-Lookahead + PER-alpha + v3 hard-tail x 3D v2_dual_ee)
-# with 1.35x phase-margin smoothness, 0% delay DR, 20% [0, 0.85 kg] wrist load DR,
-# and 18.75% low-friction stratification [12, 0.25, 0.62, 0.85, 1.45].
-# Headline dual-seed (s9=42 / s10=43) EMA means in 1.50 h:
-#   BONES-129k Nat 96.52% | MPJPE-L 9.61 mm | Drift 60.2 mm | LAFAN-862 Strict 555.0 | C5a 529.5
-# All-weather / high-C7 variant (F6, C7 301.0 / s10=310): see configs/flashmimic_v2_f6_robust.yaml.
+# FlashMimic — Unitree G1 29-DoF Default Recipe (1.50 h on 1xH200)
+# Pure model-free RL recipe (1,749D pure-proprioceptive Actor / 2,043D CSH Critic):
+# contention-amortized UTD=2, 1.0 s 10-frame multi-scale lookahead [1,2,3,5,8,12,18,26,37,50],
+# dual-channel end-effector refinement, prototype-warmup + hard-tail critical rewind sampling,
+# PER alpha curriculum, 1.35x smoothness regularization, 0% delay DR, 20% [0, 0.85 kg] wrist
+# load DR, and 18.75% low-friction stratification [12, 0.25, 0.62, 0.85, 1.45].
+# Verified dual-seed EMA mean in 1.50 h (1xH200, PD-aligned protocol):
+#   BONES-129k Nat 96.52% | MPJPE-L 9.61 mm | Drift 60.2 mm | LAFAN-862 Strict 555.0
+# All-weather high-perturbation variant (FlashMimic-Robust): see configs/g1_robust.yaml.
 
 flashmimic_v2:
-  arm: F5
-  variant: default_nominal_precision
+  variant: g1_default
   checkpoint_selection: ema
   engine: src/flashmimic_v2
   wall_clock_minutes: 90
@@ -164,18 +164,18 @@ critic_observations:
       include_log_force: true
 
 reward_overrides:
-  reward.tracking_vr_5point.func: flashmimic.tasks.tensor_terms.tracking_wholebody_7point_multiscale_local
+  reward.tracking_vr_5point.func: tracking_wholebody_7point_multiscale_local
   reward.tracking_vr_5point.params.std_wide: 0.3
   reward.tracking_vr_5point.params.wide_fraction: 0.3
   reward.tracking_vr_5point.params.distal_std: 0.075
   reward.motion_anchor_displacement_xy.params.std: 0.2
-  reward.action_rate_l2.func: flashmimic.tasks.tensor_terms.sonic_residual_action_rate_l2
-  reward.feet_acc.func: flashmimic.tasks.tensor_terms.sonic_swing_gated_feet_acc_l2
+  reward.action_rate_l2.func: sonic_residual_action_rate_l2
+  reward.feet_acc.func: sonic_swing_gated_feet_acc_l2
   reward.feet_acc.weight: -2.5e-6
   reward.feet_acc.params.command_name: motion
   reward.feet_acc.params.vel_std: 0.8
   reward.upright_swing_foot_clearance_penalty:
-    func: flashmimic.tasks.tensor_terms.upright_swing_foot_clearance_penalty
+    func: upright_swing_foot_clearance_penalty
     weight: -2.5
     params:
       command_name: motion
@@ -194,7 +194,7 @@ reward_overrides:
       ext3d_weight: 0.5
       ext3d_margin: 0.03
   reward.limb_segment_direction_cosine:
-    func: flashmimic.tasks.tensor_terms.limb_segment_direction_cosine
+    func: limb_segment_direction_cosine
     weight: 1.0
     params:
       command_name: motion
@@ -203,7 +203,7 @@ reward_overrides:
   reward.joint_limit.params.reference_margin: 0.03
   reward.joint_limit.params.hard_limit_margin: 0.02
   reward.residual_action_acc_l2:
-    func: flashmimic.tasks.tensor_terms.sonic_residual_action_acc_l2
+    func: sonic_residual_action_acc_l2
     weight: -0.025
     params:
       action_clip_value: 20.0
@@ -221,5 +221,5 @@ training:
     overlap_streams: true
 
 seeds:
-  s9: 42
-  s10: 43
+  seed0: 42
+  seed1: 43

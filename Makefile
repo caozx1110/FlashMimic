@@ -22,10 +22,10 @@ hygiene:
 	$(PYTEST) -q tests/test_repo_hygiene.py
 
 lint:
-	$(RUFF) check src deploy tests
+	$(RUFF) check src deploy tests .agents/skills/flashmimic/scripts
 
 format:
-	$(RUFF) format src deploy tests
+	$(RUFF) format src deploy tests .agents/skills/flashmimic/scripts
 
 cpp-test:
 	g++ -std=c++17 -O2 -Wall -Wextra -Werror \

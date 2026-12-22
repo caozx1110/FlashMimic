@@ -1,36 +1,59 @@
-"""Single-command training CLI: ``flashmimic-train``."""
+"""Single-command training CLI: ``flashmimic-train`` (UniLab TorchEnv Direct & native MJWarp)."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
+import warnings
 from pathlib import Path
 
-from omegaconf import OmegaConf
+import yaml
 
-from flashmimic.config import load_config, validate_flashmimic_v2_config
-from flashmimic.registration import ensure_registered
-from flashmimic.runtime import apply_runtime_config, current_runtime_summary
-from flashmimic.utils import atomic_json, require_physics_step_contract
+from flashmimic.config import DEFAULT_RECIPE_NAME, load_config
+from flashmimic.runtime import ensure_cuda_home_for_torch
+from flashmimic.utils import atomic_json
+from flashmimic_v2.runner import V2AssetSpec, run_v2_training, validate_v2_config
 
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="flashmimic-train",
-        description="Train a FlashMimic Unitree G1 29-DoF whole-body motion tracking policy.",
+        description=(
+            "Validate and run FlashMimic whole-body humanoid motion tracking "
+            "via UniLab TorchEnv Direct or native MJWarp."
+        ),
     )
     p.add_argument(
         "--config",
         type=str,
-        default="configs/flashmimic_w120.yaml",
-        help="Flagship or ablation YAML config path (default: configs/flashmimic_w120.yaml)",
+        default=f"configs/{DEFAULT_RECIPE_NAME}",
+        help=f"FlashMimic recipe YAML or resolved JSON config path (default: configs/{DEFAULT_RECIPE_NAME})",
+    )
+    p.add_argument(
+        "--base-config",
+        type=Path,
+        default=None,
+        help="Optional explicit base YAML config for overlay resolution (defaults to configs/base.yaml)",
+    )
+    p.add_argument(
+        "--backend",
+        choices=("direct", "native"),
+        default="direct",
+        help="Simulation backend wrapper: 'direct' (UniLab TorchEnv Direct, default) or 'native' (TrainingEngine)",
     )
     p.add_argument(
         "--motion-manifest",
         type=Path,
         default=None,
         help="Path to motion dataset manifest.json (or set FLASHMIMIC_MOTION_MANIFEST)",
+    )
+    p.add_argument(
+        "--motion-store-dir",
+        type=Path,
+        default=None,
+        help="Path to packed motion store directory (or set FLASHMIMIC_MOTION_STORE_DIR; defaults to manifest parent)",
     )
     p.add_argument(
         "--mmap-sidecar",
@@ -42,131 +65,263 @@ def build_parser() -> argparse.ArgumentParser:
         "--core-index",
         type=Path,
         default=None,
-        help="Path to PrototypeCriticalSampling core-v1/index.json for FlashMimic v2 configs (or set FLASHMIMIC_CORE_INDEX)",
+        help=(
+            "Path to training-set prototype index JSON ({'eligible': [...], 'core': [...]}) "
+            "verified against source_core_sha256 (or set FLASHMIMIC_CORE_INDEX)"
+        ),
+    )
+    p.add_argument(
+        "--source-core-sha256",
+        type=str,
+        default=None,
+        help=(
+            "Optional expected SHA-256 hex digest for a custom --core-index file "
+            "(or set FLASHMIMIC_SOURCE_CORE_SHA256; overrides the preset's built-in "
+            "source_core_sha256 while preserving strict verification)"
+        ),
+    )
+    p.add_argument(
+        "--expected-eligible-sha256",
+        type=str,
+        default=None,
+        help=(
+            "Optional extra integrity SHA-256 hex digest of JSON-serialized core_index['eligible'] "
+            "(does not substitute for corpus order binding via manifest source_clip_id, core_index "
+            "'clip_ids', or core_index 'manifest_sha256')"
+        ),
+    )
+    p.add_argument(
+        "--allow-uniform-fallback",
+        action="store_true",
+        help=(
+            "Explicitly opt into downgrading from prototype warmup to failure-bin + "
+            "inverse-sqrt coverage Sampling when source_core_index is null/unset"
+        ),
     )
     p.add_argument(
         "--mesh-dir",
         type=Path,
         default=None,
-        help="Optional Unitree G1 STL mesh directory (or set FLASHMIMIC_G1_MESH_DIR)",
+        help=(
+            "Optional robot mesh directory (Unitree G1 meshes/*.STL or EngineAI T800 meshes/*.obj; "
+            "sets FLASHMIMIC_G1_MESH_DIR or FLASHMIMIC_T800_MESH_DIR)"
+        ),
+    )
+    p.add_argument(
+        "--xml-path",
+        type=Path,
+        default=None,
+        help="Optional explicit MJCF scene XML path overriding automatic scene materialization",
     )
     p.add_argument(
         "--output-dir",
         type=Path,
-        required=True,
-        help="Output directory for checkpoints, TensorBoard logs, and resolved config",
+        default=None,
+        help="Output directory for resolved run configuration, manifest, clocks, and checkpoints",
     )
-    p.add_argument("--seed", type=int, default=None, help="Override random seed")
-    p.add_argument("--max-iterations", type=int, default=None, help="Override max training iterations")
+    p.add_argument(
+        "--progress-clock",
+        choices=("wall_clock", "updates"),
+        default=None,
+        help="Override declared curriculum progress clock ('wall_clock' or 'updates')",
+    )
+    p.add_argument("--seed", type=int, default=None, help="Override random seed across algo, env, and mirror")
+    p.add_argument("--max-iterations", type=int, default=None, help="Override algo.max_iterations")
+    p.add_argument("--max-updates", type=int, default=None, help="Cap training window critic updates")
+    p.add_argument("--max-env-steps", type=int, default=None, help="Cap training window environment steps")
     p.add_argument("--num-envs", type=int, default=None, help="Override parallel MJWarp environment count")
     p.add_argument("--batch-size", type=int, default=None, help="Override learner minibatch size")
-    p.add_argument("--learning-starts", type=int, default=None, help="Override replay warmup steps before updates")
     p.add_argument(
-        "--motion-storage",
-        choices=("cuda", "cpu_pinned"),
-        default=None,
-        help="Motion table residency ('cuda' default or 'cpu_pinned' for large corpora on 24GB GPUs)",
+        "--no-cuda-graph",
+        action="store_true",
+        help="Disable CUDA Graph capture in the simulation backend (debugging / eager mode)",
     )
     p.add_argument(
-        "--no-fast-learner",
+        "--validate-only",
         action="store_true",
-        help="Disable FastLearner lossless Triton/graph learner optimizations",
-    )
-    p.add_argument(
-        "--no-step-graph",
-        action="store_true",
-        help="Disable MJWarp StepGraph CUDA graph capture (debug/ablation)",
-    )
-    p.add_argument(
-        "--no-obs-graph",
-        action="store_true",
-        help="Disable ObsGraph CUDA graph capture (debug/ablation)",
-    )
-    p.add_argument(
-        "--no-single-process-1g",
-        action="store_true",
-        help="Disable single-process 1-GPU dual-stream runner (use multi-process runner)",
+        help="Validate runnable config, RobotSpec, curriculum schedule, and core-index SHA256, then exit",
     )
     return p
 
 
+def _resolve_motion_store_dir(
+    args: argparse.Namespace,
+    resolved_raw_config: dict,
+    motion_manifest: Path | str | None,
+) -> Path | None:
+    """Resolve motion store directory with explicit precedence and conflict detection."""
+    if args.motion_store_dir is not None and args.mmap_sidecar is not None:
+        store_p = args.motion_store_dir.expanduser().resolve()
+        mmap_p = args.mmap_sidecar.expanduser().resolve()
+        if store_p != mmap_p:
+            raise ValueError(
+                f"Conflicting --motion-store-dir ({store_p}) and --mmap-sidecar ({mmap_p}); "
+                "specify a single motion store directory."
+            )
+        return store_p
+
+    cfg_sidecar = (
+        resolved_raw_config.get("env", {})
+        .get("commands", {})
+        .get("motion", {})
+        .get("params", {})
+        .get("global_mmap_sidecar")
+    )
+    candidate = (
+        args.motion_store_dir
+        or args.mmap_sidecar
+        or os.environ.get("FLASHMIMIC_MOTION_STORE_DIR")
+        or os.environ.get("FLASHMIMIC_GLOBAL_MMAP_SIDECAR")
+        or cfg_sidecar
+    )
+    if candidate is not None:
+        return Path(candidate).expanduser().resolve()
+    if motion_manifest is not None:
+        return Path(motion_manifest).expanduser().resolve().parent
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.mesh_dir is not None:
-        os.environ["FLASHMIMIC_G1_MESH_DIR"] = str(args.mesh_dir.expanduser().resolve())
 
+    if args.motion_store_dir is not None and args.mmap_sidecar is not None:
+        if args.motion_store_dir.expanduser().resolve() != args.mmap_sidecar.expanduser().resolve():
+            print(
+                "ERROR: Invalid configuration: Conflicting --motion-store-dir and --mmap-sidecar paths.",
+                file=sys.stderr,
+            )
+            return 2
+
+    effective_sidecar = args.motion_store_dir or args.mmap_sidecar
     try:
         cfg_dict = load_config(
             args.config,
+            base_config_path=args.base_config,
             motion_manifest=args.motion_manifest,
-            mmap_sidecar=args.mmap_sidecar,
+            mmap_sidecar=effective_sidecar,
             core_index=args.core_index,
+            source_core_sha256=args.source_core_sha256,
             seed=args.seed,
             max_iterations=args.max_iterations,
             num_envs=args.num_envs,
             output_dir=args.output_dir,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, yaml.YAMLError, json.JSONDecodeError) as exc:
         print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
         return 2
-    if "flashmimic_v2" in cfg_dict:
-        try:
-            validate_flashmimic_v2_config(cfg_dict, require_core_index=True)
-        except (ValueError, FileNotFoundError) as exc:
-            print(f"ERROR: Invalid FlashMimic v2 configuration: {exc}", file=sys.stderr)
-            return 2
+
+    if "flashmimic_v2" not in cfg_dict:
         print(
-            "ERROR: Config contains 'flashmimic_v2' (MJWarp/MuJoCo 4.2.0 flat engine). "
-            "flashmimic-train targets the official PyPI unilab==1.7.0 / mujoco==4.1.0 runner and "
-            "refuses to silently drop flashmimic_v2 settings. Launch this recipe through "
-            "flashmimic_v2.sim.TrainingEngine + flashmimic_v2.algo.FlashSAC.",
+            "ERROR: Missing required 'flashmimic_v2' engine section in resolved configuration.",
             file=sys.stderr,
         )
         return 2
-    if args.motion_storage is not None:
-        cfg_dict["env"]["commands"]["motion"]["params"]["motion_table_storage"] = args.motion_storage
+
     if args.batch_size is not None:
         cfg_dict["algo"]["batch_size"] = int(args.batch_size)
-    if args.learning_starts is not None:
-        cfg_dict["algo"]["learning_starts"] = int(args.learning_starts)
 
-    motion_file = cfg_dict["env"]["commands"]["motion"]["params"].get("motion_file")
-    if not motion_file:
+    try:
+        with warnings.catch_warnings(record=True) as caught_warnings:
+            warnings.simplefilter("always")
+            resolved = validate_v2_config(
+                cfg_dict,
+                core_index=args.core_index,
+                seed=args.seed,
+                progress_clock=args.progress_clock,
+                require_core_index=True,
+                allow_uniform_fallback=bool(args.allow_uniform_fallback),
+                verify_paths=True,
+                require_runnable=True,
+                allow_env_overrides=True,
+            )
+    except (ValueError, FileNotFoundError) as exc:
         print(
-            "ERROR: No motion manifest specified. Pass --motion-manifest /path/to/manifest.json "
-            "or export FLASHMIMIC_MOTION_MANIFEST.",
+            f"ERROR: Invalid FlashMimic training configuration: {exc}\n"
+            "HINT: Pass --core-index /path/to/core_index.json (or set FLASHMIMIC_CORE_INDEX) "
+            "with a prototype index JSON matching source_core_sha256, or pass "
+            "--allow-uniform-fallback to run with failure-bin + coverage Sampling.",
             file=sys.stderr,
         )
         return 2
 
-    cli_runtime_overrides: dict[str, bool] = {}
-    if args.no_fast_learner:
-        cli_runtime_overrides["fast_learner"] = False
-    if args.no_step_graph:
-        cli_runtime_overrides["step_graph"] = False
-    if args.no_obs_graph:
-        cli_runtime_overrides["obs_graph"] = False
-    if args.no_single_process_1g:
-        cli_runtime_overrides["single_process_1g"] = False
-        cfg_dict["training"]["single_process_1g"]["enabled"] = False
+    for w in caught_warnings:
+        print(f"WARNING: {w.message}", file=sys.stderr)
 
-    runtime_cfg = cfg_dict.pop("runtime", None)
-    apply_runtime_config(runtime_cfg, overrides=cli_runtime_overrides, mode="train")
+    manifest = resolved.to_manifest()
+    if args.validate_only:
+        out_dir = args.output_dir or (
+            Path(cfg_dict["training"]["log_dir"])
+            if cfg_dict.get("training", {}).get("log_dir")
+            else None
+        )
+        if out_dir is not None:
+            resolved_out = Path(out_dir).expanduser().resolve()
+            resolved_out.mkdir(parents=True, exist_ok=True)
+            atomic_json(
+                resolved_out / "config.json",
+                {"schema": "flashmimic.run-config", "config": resolved.raw_config},
+            )
+            atomic_json(resolved_out / "resolved_manifest.json", manifest)
+        print(json.dumps({"ok": True, "validate_only": True, "manifest": manifest}, indent=2, sort_keys=True))
+        return 0
 
-    out_dir = Path(cfg_dict["training"]["log_dir"]).resolve()
-    out_dir.mkdir(parents=True, exist_ok=True)
-    atomic_json(
-        out_dir / "config.json",
-        {"schema": "flashmimic.run-config.v1", "runtime": current_runtime_summary(), "config": cfg_dict},
+    if args.mesh_dir is not None:
+        resolved_mesh = str(args.mesh_dir.expanduser().resolve())
+        mesh_env = (
+            "FLASHMIMIC_T800_MESH_DIR"
+            if resolved.robot_spec.name == "engineai_t800_25dof"
+            else "FLASHMIMIC_G1_MESH_DIR"
+        )
+        os.environ[mesh_env] = resolved_mesh
+
+    ensure_cuda_home_for_torch(warn=False)
+
+    motion_manifest = (
+        args.motion_manifest
+        or os.environ.get("FLASHMIMIC_MOTION_MANIFEST")
+        or resolved.raw_config.get("env", {}).get("commands", {}).get("motion", {}).get("params", {}).get("motion_file")
     )
+    try:
+        motion_store_dir = _resolve_motion_store_dir(args, resolved.raw_config, motion_manifest)
+    except ValueError as exc:
+        print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
+        return 2
 
-    ensure_registered()
-    require_physics_step_contract()
+    assets = V2AssetSpec(
+        backend=args.backend,
+        xml_path=args.xml_path,
+        motion_store_dir=motion_store_dir,
+        motion_manifest_path=motion_manifest,
+        expected_eligible_sha256=args.expected_eligible_sha256,
+        use_cuda_graph=not bool(args.no_cuda_graph),
+    )
+    try:
+        result = run_v2_training(
+            resolved,
+            assets=assets,
+            max_updates=args.max_updates,
+            max_env_steps=args.max_env_steps,
+            output_dir=args.output_dir,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"ERROR: Training launch rejected: {exc}", file=sys.stderr)
+        return 2
+    except RuntimeError as exc:
+        print(f"ERROR: Training failed: {exc}", file=sys.stderr)
+        return 1
 
-    from flashmimic.algorithms.train import main as run_training
-
-    omega_cfg = OmegaConf.create(cfg_dict)
-    run_training(omega_cfg)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "clock": result.clock.to_dict(),
+                "saved_artifacts": result.saved_artifacts,
+                "warnings": list(result.warnings),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 

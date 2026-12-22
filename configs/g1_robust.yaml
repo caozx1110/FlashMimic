@@ -1,0 +1,227 @@
+# FlashMimic-Robust — Unitree G1 29-DoF All-Weather Variant (1.50 h on 1xH200)
+# Built on the same training engine as configs/g1_default.yaml (FlashMimic),
+# changing ONLY domain randomization & curriculum delay parameters for combined stress robustness:
+#   - friction_stratified: [16, 0.22, 0.56, 0.85, 1.45] (25% low/icy friction)
+#   - control_delay_prob: 0.0 -> 0.15 over [0.30, 0.70] of training progress
+#   - wrist_load_dr: [0.25, 0.90] (25% envs up to 0.90 kg wrist load)
+# Verified dual-seed SWA mean in 1.50 h (1xH200, PD-aligned protocol):
+#   Combined Stress Strict 301.0 | BONES-129k Nat 96.09% (SWA) / 96.20% (EMA) | MPJPE-L 9.90 mm (EMA)
+
+flashmimic_v2:
+  variant: g1_robust
+  checkpoint_selection: swa
+  engine: src/flashmimic_v2
+  wall_clock_minutes: 90
+  updates_per_minute: 2976
+  schedule_steps: 267840
+  lr_scale: 0.95
+  fast_env: true
+  direct_mirror: true
+  fused_add_step: true
+  fast_pipeline: true
+  updates_per_env_step: 2
+  future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+  fine_local_reward: v2_dual_ee
+  reward_reg_scale: 1.35
+  friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
+  control_delay_prob: 0.15
+  control_delay_prob_start: 0.0
+  control_delay_ramp: [0.30, 0.70]
+  wrist_load_dr: [0.25, 0.90]
+  sampler: PrototypeCriticalSampling
+  source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
+  source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
+  source_schedule_mode: v3
+  mjwarp_njmax: 768
+
+algo:
+  num_envs: 6144
+  batch_size: 8192
+  replay_buffer_n: 512
+  updates_per_step: 1
+  updates_per_env_step: 2
+  learning_starts: 98
+  policy_frequency: 1
+  max_iterations: 267840
+  gamma: 0.96
+  tau: 0.02
+  actor_lr: 0.000285
+  critic_lr: 0.000285
+  obs_normalization: true
+  critic_hidden_dim: 1024
+  critic_expansion: 2
+  num_atoms: 201
+  algo_params:
+    actor_config:
+      builder: flashmimic.algorithms.actors:build_resrms_actor
+      kwargs:
+        goal_dim: 730
+        hidden_dim: 1024
+        num_blocks: 3
+        alpha_init: 0.2
+        noise_zeta_mu: 2.0
+        noise_zeta_max: 16
+        goal_bottleneck: false
+        temporal_smoothness_weight: 0.015
+        hyperspherical_norm: true
+        hs_eps: 1.0e-06
+        hs_lerp_init: 0.2
+    actor_update_every: 1
+    actor_ema_half_lives: [8000]
+    critic_min_v: -5.0
+    critic_max_v: 15.0
+    reward_denominator_fixed: 1.58
+    learning_rate_init: 9.5e-05
+    learning_rate_peak: 0.000285
+    learning_rate_end: 2.375e-05
+    learning_rate_warmup_steps: 2000
+    learning_rate_decay_steps: 267840
+    temperature_lr: 0.0005
+    temperature_lr_end: 4.0e-05
+    gamma_ramp:
+      start_iteration: 133920
+      end_iteration: 267840
+      final_gamma: 0.96
+    temp_target_entropy_anneal:
+      start: 80352
+      end: 241056
+      final: -20.3384
+    c51_audit_iteration: 267840
+    vector_c51:
+      enabled: true
+      vector_reward_channels: true
+      num_channels: 4
+      causal_mask: false
+      foot_arm_start: 1.0
+      root_arm_start: 1.0
+      mask_start_step: 0
+      mask_end_step: 45000
+      entropy_channel_weights: [0.0, 1.0, 0.0, 0.0]
+      channel_v_bounds:
+        - [-5.0, 10.0]
+        - [-12.0, 12.0]
+        - [-8.0, 6.0]
+        - [-10.0, 6.0]
+      loss_reduction: mean
+    c51_per:
+      enabled: true
+      k_cand: 4
+      alpha: 0.6
+      alpha_start: 0.25
+      alpha_anneal_steps: 93744
+      beta_start: 0.4
+      beta_end: 1.0
+      beta_anneal_steps: 267840
+      eps: 1.0e-06
+      init_priority: 1.0
+      max_priority_clip: 10000.0
+      max_priority_decay: 0.999
+      dedup_candidates: true
+      is_log_weight_clip: 12.0
+      audit_interval: 10000
+    residual_action_acc_ramp:
+      start: 200880
+      end: 267840
+      terms:
+        residual_action_acc_l2:
+          initial: 0.0
+          final: -0.025
+    replay_batch_transform:
+      kwargs:
+        fused_cuda: false
+    n_step_replay_triton: true
+    compile_native_batch_norm: false
+    compile_in_graph_batch_norm: false
+    single_path_actor_next_obs: true
+    use_learner_cuda_graph: true
+    compile_actor_inference_cudagraph: true
+    compile_options:
+      triton.cudagraphs: false
+      max_autotune: true
+      fallback_random: true
+      emulate_precision_casts: true
+      max_autotune_gemm_backends: "ATEN,TRITON"
+
+action_overrides:
+  env.actions.joint_pos.reference_velocity_feedforward: 0.0637
+
+env_overrides:
+  env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+  env.mjwarp_nconmax: 64
+  env.mjwarp_njmax: 768
+  env.fine_local_reward: v2_dual_ee
+  env.reward_reg_scale: 1.35
+  env.friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
+  env.control_delay_prob: 0.15
+  env.control_delay_prob_start: 0.0
+  env.control_delay_ramp: [0.30, 0.70]
+  env.wrist_load_dr: [0.25, 0.90]
+
+critic_observations:
+  robot_body_support:
+    history_length: 4
+    params:
+      sensor_cfg: {name: contact_forces}
+      threshold: 1.0
+      include_log_force: true
+
+reward_overrides:
+  reward.tracking_vr_5point.func: tracking_wholebody_7point_multiscale_local
+  reward.tracking_vr_5point.params.std_wide: 0.3
+  reward.tracking_vr_5point.params.wide_fraction: 0.3
+  reward.tracking_vr_5point.params.distal_std: 0.075
+  reward.motion_anchor_displacement_xy.params.std: 0.2
+  reward.action_rate_l2.func: sonic_residual_action_rate_l2
+  reward.feet_acc.func: sonic_swing_gated_feet_acc_l2
+  reward.feet_acc.weight: -2.5e-6
+  reward.feet_acc.params.command_name: motion
+  reward.feet_acc.params.vel_std: 0.8
+  reward.upright_swing_foot_clearance_penalty:
+    func: upright_swing_foot_clearance_penalty
+    weight: -2.5
+    params:
+      command_name: motion
+      body_names: [left_ankle_roll_link, right_ankle_roll_link]
+      upright_anchor_z: 0.55
+      upright_temp: 0.04
+      swing_z_min: 0.12
+      swing_z_span: 0.08
+      clearance_margin: 0.02
+      smooth_l1_beta: 0.10
+      contact_z_threshold: 0.15
+      contact_force_scale: 25.0
+      contact_weight: 1.0
+      force_history: 4
+      z_weight: 0.5
+      ext3d_weight: 0.5
+      ext3d_margin: 0.03
+  reward.limb_segment_direction_cosine:
+    func: limb_segment_direction_cosine
+    weight: 1.0
+    params:
+      command_name: motion
+  reward.joint_limit.params.reference_aware: true
+  reward.joint_limit.params.command_name: motion
+  reward.joint_limit.params.reference_margin: 0.03
+  reward.joint_limit.params.hard_limit_margin: 0.02
+  reward.residual_action_acc_l2:
+    func: sonic_residual_action_acc_l2
+    weight: -0.025
+    params:
+      action_clip_value: 20.0
+
+training:
+  async_checkpoint: true
+  log_interval: 20
+  replay_storage_dtype: float16
+  single_process_1g:
+    enabled: true
+    inference_cudagraph: true
+    pacing_mode: event_lag1
+    prefetch_stream: false
+    infer_amp: true
+    overlap_streams: true
+
+seeds:
+  seed0: 42
+  seed1: 43

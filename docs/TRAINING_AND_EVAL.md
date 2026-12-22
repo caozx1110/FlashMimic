@@ -1,74 +1,99 @@
 # Training & Evaluation Guide
 
-## 1. Single-Command Training (`flashmimic-train`)
+FlashMimic trains whole-body humanoid motion tracking policies on **UniLab `TorchEnv` (Direct mode)** or the standalone MJWarp `TrainingEngine` (`unilab==1.7.0`, `unisim-core==2.11.1`, `mujoco>=4.1.0,<4.3`, `mujoco-warp>=4.1.0,<4.3`).
 
-All proven lossless single-GPU FlashMimic optimizations are **enabled by default** inside `flashmimic-train`:
-- Zero-MPS single-process dual-stream execution (`SingleProcessFlashSACRunner`, `event_lag1`, `overlap_streams=true`, `infer_amp=true`) — any stale `CUDA_MPS_*` variables are automatically cleared with a warning.
-- `StepGraph` + `ObsGraph` + `AutoresetGraph` (`env.autoreset_cuda_graph: true`) CUDA graph capture, deferred finite validation (`env.finite_validation_mode: deferred`, `env.finite_validation_interval: 32`), and `mjwarp_nconmax=64, mjwarp_njmax=384`.
-- Pure-downstream ground-contact force filtering (`MjwarpGroundContactStepView`) for the 18-body critic Contact-Shock History (CSH) on official PyPI `unilab==1.7.0` + `unisim-core==2.11.1` (`mujoco-warp==4.1.0`).
-- 1-pass Triton 3-step replay gather + fused kinematic left-right mirror augmentation (`FusedReplayMirror`).
-- `FastLearner` lossless learner ops (`L1` frozen critic in actor pass, `L2` half-batch critic predictor, `L3` zero-atomic Triton fused 4-channel Vector-C51 loss & analytical backward, `L4a/c` obs-norm cycle cache + device-table Triton row renorm & Polyak/EMA lerp).
-- `FastParamOps` + `LoopTrim` + `SkipFixedRewardStats` + `SkipUnusedTokenizer`.
+## Available Presets
 
-### Flagship Configs
+| Config | Robot | Role | Key Settings |
+| :--- | :--- | :--- | :--- |
+| `configs/g1_default.yaml` | Unitree G1 (29-DoF) | Default **FlashMimic** (EMA) | 1.0 s 10-frame lookahead, dual-channel EE refinement, prototype hard-tail sampling, PER alpha curriculum |
+| `configs/g1_robust.yaml` | Unitree G1 (29-DoF) | All-weather **FlashMimic-Robust** (SWA) | Stronger low-friction stratification, wrist-load DR, late control-delay ramp `[0.30, 0.70]` |
+| `configs/g1_terrain.yaml` | Unitree G1 (29-DoF) | **FlashMimic-Terrain** template (default OFF) | `terrain_enabled: false`, `terrain_box_slots: 0`, `terrain_prob_knots: null` |
+| `configs/t800_default.yaml` | EngineAI T800 (25-DoF) | Multi-robot preset (`RobotSpec`) | 25-DoF ABI, per-joint VFF (`kd/kp`), per-DoF target entropy (`final_sigma: 0.12`), symmetric `J12_TORSO_YAW` mirror guard |
 
-| Config | Budget (`1×H200`, `v170` / `v1510`) | Iterations | EMA Half-Life | SWA Checkpoints |
-| :--- | :---: | :---: | :---: | :---: |
-| `configs/flashmimic_w30.yaml` | `25.9 min` / `29.0 min` | 50,000 | 3,000 | `42k..50k` |
-| `configs/flashmimic_w90.yaml` | `~75 min` / `83.2 min` | 145,000 | 6,000 | `137k..145k` |
-| `configs/flashmimic_w120.yaml` *(default)* | `~98 min` / `109.7 min` | 190,000 | 8,000 | `182k..190k` |
-| `configs/flashmimic_w180.yaml` | `~181 min` / `~201 min` | 350,000 | 15,000 | `342k..350k` |
+## 0-GPU Validation & Preflight
 
-Run training:
+All presets fail closed when `source_core_index` is unset unless `--core-index` (verified against `source_core_sha256`) or explicit `--allow-uniform-fallback` is supplied:
 
 ```bash
+# Validate full merged runnable config, RobotSpec, curriculum schedule & core-index SHA-256
 flashmimic-train \
-  --config configs/flashmimic_w120.yaml \
-  --motion-manifest /path/to/manifest.json \
-  --output-dir runs/flashmimic_w120_s42 \
-  --seed 42
+  --config configs/g1_default.yaml \
+  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --output-dir runs/g1_default \
+  --validate-only
+
+# Standalone 0-GPU contract check via the bundled Agent Skill
+python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_default.yaml \
+  --base-config configs/base.yaml \
+  --allow-uniform-fallback \
+  --require-runnable
 ```
 
-### Ablations & Debug Opt-Outs
-
-Single-variable Table II ablation configs live under `configs/ablations/`:
-- `configs/ablations/wo_d2a.yaml`
-- `configs/ablations/wo_simbav2.yaml`
-- `configs/ablations/wo_vecc51.yaml`
-- `configs/ablations/wo_sirper.yaml`
-- `configs/ablations/wo_fastlearner.yaml`
-
-You can also disable individual runtime optimizations on the command line for profiling or debugging:
+## Launching Training
 
 ```bash
+# Default: UniLab TorchEnv Direct backend
 flashmimic-train \
-  --config configs/flashmimic_w120.yaml \
-  --motion-manifest /path/to/manifest.json \
-  --output-dir runs/debug_run \
-  --max-iterations 100 \
-  --num-envs 256 \
-  --no-fast-learner \
-  --no-step-graph
+  --config configs/g1_default.yaml \
+  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
+  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --progress-clock wall_clock \
+  --seed 42 \
+  --output-dir runs/g1_default
+
+# Optional: cap update count or switch to standalone native MJWarp TrainingEngine
+flashmimic-train \
+  --config configs/g1_robust.yaml \
+  --backend native \
+  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
+  --allow-uniform-fallback \
+  --progress-clock updates \
+  --max-updates 1000 \
+  --output-dir runs/g1_robust_smoke
 ```
 
----
+Key runtime CLI flags:
+- `--backend {direct,native}` — Choose UniLab `TorchEnv` Direct (default) or native `TrainingEngine`.
+- `--motion-store-dir <path>` / `--mmap-sidecar <path>` — Bind a contiguous `mmap` sidecar prepared by `flashmimic-prepare-data mmap`.
+- `--progress-clock {wall_clock,updates}` — Declare a single authoritative clock for curriculum progression.
+- `--core-index <path>` / `--source-core-sha256 <hex>` / `--expected-eligible-sha256 <hex>` / `--allow-uniform-fallback` — Bind a SHA-256-verified prototype core index (with corpus order proof) or explicitly opt into failure-bin + inverse-sqrt coverage sampling.
+- `--max-updates <int>` / `--max-env-steps <int>` — Bound the timed training window for short probes or smoke runs.
 
-## 2. Unified Evaluation (`flashmimic-eval`)
+## Programmatic Runner Entry Point
 
-`flashmimic-eval` evaluates both full FlashSAC learner checkpoints (`model_*.pt`, with optional `--ema-half-life`) and compact portable actor packs (`*.pt`) under either:
-- **`supermimic`** *(default)*: deterministic noiseless rollout, sliding friction `1.0`, unified pelvis height (`|Δz| > 0.25 m`) and tilt (`|ΔR22| > 0.8`) termination criteria.
-- **`strict`**: deterministic noiseless rollout at sliding friction `1.0` with the 4-term SONIC Strict failure union (`anchor_pos`, `anchor_ori`, `ee_body_pos`, `foot_pos_xyz`) intersected with unified success (`Nat ⊆ Uni`).
+```python
+from flashmimic.config import load_config
+from flashmimic_v2.runner import V2AssetSpec, run_v2_training
+
+cfg = load_config("configs/g1_default.yaml", core_index="/path/to/core_index.json")
+assets = V2AssetSpec(
+    backend="direct",
+    motion_store_dir="/path/to/motion_store",
+    motion_manifest_path="/path/to/motion_store/manifest.json",
+)
+# result = run_v2_training(cfg, assets=assets, output_dir="runs/g1_default")
+```
+
+## Evaluation Protocols & Audit
+
+`flashmimic-eval` evaluates portable actor packs (`actor_ema.pt` / `actor_swa.pt`) or full learner checkpoints (Unitree G1 or EngineAI T800) using native CPU MuJoCo (`--device cpu`) or batched GPU MJWarp (`--device cuda:0`, default `--device auto`), measures actual compiled MuJoCo actuator PD/torque/armature/scale alignment against the canonical training contract, and writes `summary.json`, single-policy `eval_summary.json`, `per_clip.csv`, and `clips.npz`:
 
 ```bash
+# Automatic device selection (cuda:0 on GPU hosts, native CPU MuJoCo on CPU-only hosts)
 flashmimic-eval \
-  --checkpoint runs/flashmimic_w120_s42/model_190000.pt \
-  --ema-half-life 8000 \
+  --checkpoint runs/g1_default/actor_ema.pt \
   --manifest /path/to/eval_manifest.json \
   --protocol supermimic \
-  --output-dir evals/w120_s42
+  --output-dir evals/g1_default
+
+# Verify evaluation summary conservation, PD alignment, and single-weight-type integrity
+python3 .agents/skills/flashmimic/scripts/check_eval.py evals/g1_default/eval_summary.json --require-pd-aligned
 ```
 
-Outputs written to `--output-dir`:
-- `summary.json`: aggregate success rates (`native_success_pct`, `unified_success_pct`) and standardized GMT metrics (`mpjpe_l_mm`, `fm_mpjpe_mm`, `pck50_pct`, `bodyori_deg`, `root_drift_mean_mm`, `wrist_pos_mm`, `ankle_pos_mm`, `evel_mm_per_frame`, `eacc_mm_per_frame2`).
-- `per_clip.csv`: per-clip GMT breakdown across all 14 tracked bodies.
-- `clips.npz`: raw per-clip step counts, returns, and geometry sums.
+> **CPU vs GPU note**: Native CPU MuJoCo evaluation (`--device cpu`) executes exact deterministic single-clip rollouts on macOS/Linux without a GPU (supply `--mesh-dir` or `--xml-path` when external robot meshes are stored outside UniLab's asset hub); full 129k BONES-SEED sweeps require `--device cuda:0` with `mujoco-warp>=4.1.0`.
+
+- **SuperMimic (`Uni`)**: Unified tracking success threshold, pelvis-local `MPJPE-L`, `PCK@50`, and mean pelvis `Drift`.
+- **Strict (`Nat`)**: Adaptive height/orientation/foot thresholds matching the onboard deployment safety contract.

@@ -20,7 +20,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# 1. Canonical 29-DoF G1 joint orders, motor ratings, and SONIC model-12 gains
+# 1. Canonical 29-DoF G1 joint orders, motor ratings, and training PD gains
 # ---------------------------------------------------------------------------
 
 SONIC_ACTION_DIM = 29
@@ -123,8 +123,8 @@ SONIC_DEFAULT_JOINT_POS_SDK = np.asarray(
 )
 SONIC_DEFAULT_JOINT_POS_POLICY = SONIC_DEFAULT_JOINT_POS_SDK[POLICY_TO_JOINT_ARR].copy()
 
-# Exact SONIC model-12 PD gains and motor effort limits from g1_flashmimic.xml (SDK order).
-# Note: SONIC model-12 assigns 7520-22 (139 Nm, kp=99.098) to hip_pitch, whereas
+# Exact canonical G1 training PD gains and motor effort limits from g1_flashmimic.xml (SDK order).
+# Note: g1_flashmimic.xml assigns 7520-22 (139 Nm, kp=99.098) to hip_pitch, whereas
 # unitree_rl_lab's dance_102 deploy.yaml uses 7520-14 (88 Nm, kp=40.2) on hip_pitch.
 SONIC_KP_SDK = np.asarray(
     [
@@ -192,7 +192,7 @@ SONIC_JOINT_LIMIT_HIGH_SDK = np.asarray(
 
 
 def compute_sonic_action_scale_policy() -> np.ndarray:
-    """Return exact SONIC model-12 action scale in ``SONIC_POLICY_JOINT_ORDER``."""
+    """Return exact canonical G1 training action scale in ``SONIC_POLICY_JOINT_ORDER``."""
     natural_frequency = 10.0 * 2.0 * math.pi
     stiffness_5020 = 0.003609725 * natural_frequency**2
     stiffness_7520_14 = 0.010177520 * natural_frequency**2

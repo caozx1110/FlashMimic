@@ -21,7 +21,6 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
-import importlib
 import inspect
 import json
 import math
@@ -48,7 +47,6 @@ from flashmimic_contract import (  # noqa: E402
     ActionDecoderConfig,
     G1_HW_TORQUE_LIMIT_SDK,
     JOINT_TO_POLICY_ARR,
-    POLICY_TO_JOINT_ARR,
     SLICE_JOINT_POS_NEWEST,
     SLICE_REFERENCE_JOINT_POS,
     SLICE_VFF_DQ_SCALED,
@@ -596,7 +594,7 @@ def _build_deploy_yaml(
     *,
     hip_pitch_139nm: bool = False,
 ) -> dict[str, Any]:
-    """Build unitree_rl_lab-compatible deploy.yaml with exact SONIC model-12 parameters."""
+    """Build unitree_rl_lab-compatible deploy.yaml with canonical G1 actuator parameters."""
     env_cfg = run_doc["config"]["env"] if "config" in run_doc else run_doc["env"]
     step_dt = float(env_cfg.get("ctrl_dt", 0.02))
     sim_dt = float(env_cfg.get("sim_dt", 0.005))
@@ -884,7 +882,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--hip-pitch-139nm",
         action="store_true",
-        help="Opt-in to 139 Nm SONIC model-12 hip-pitch torque limit instead of standard 88 Nm G1 hardware limit",
+        help="Opt-in to 139 Nm extended G1 hip-pitch torque limit instead of standard 88 Nm G1 hardware limit",
     )
     parser.add_argument(
         "--fold-post-norm",

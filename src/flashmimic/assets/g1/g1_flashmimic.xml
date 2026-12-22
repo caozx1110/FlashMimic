@@ -326,7 +326,7 @@
   </contact>
 
   <actuator>
-    <!-- SONIC model-12 uses the 7520-22 hip-pitch actuator (139 Nm). -->
+    <!-- Canonical G1 training XML uses the 7520-22 hip-pitch actuator (139 Nm). -->
     <position class="g1" kp="99.098" kv="6.309" forcerange="-139 139" name="left_hip_pitch_joint" joint="left_hip_pitch_joint"/>
     <position class="g1" kp="99.098" kv="6.309" forcerange="-139 139" name="left_hip_roll_joint" joint="left_hip_roll_joint"/>
     <position class="g1" kp="40.179" kv="2.558" forcerange="-88 88" name="left_hip_yaw_joint" joint="left_hip_yaw_joint"/>

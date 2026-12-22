@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flashmimic"
-version = "0.1.0"
-description = "Fast single-GPU model-free whole-body humanoid motion tracking and Unitree G1 deployment"
+version = "0.2.0"
+description = "Fast single-GPU model-free whole-body humanoid motion tracking on UniLab TorchEnv Direct"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
-keywords = ["humanoid", "motion-tracking", "reinforcement-learning", "unitree-g1", "mujoco", "sim2real"]
+keywords = ["humanoid", "motion-tracking", "reinforcement-learning", "unitree-g1", "engineai-t800", "mujoco", "mjwarp", "unilab", "sim2real"]
 dependencies = [
   "unilab==1.7.0",
   "unisim-core==2.11.1",
@@ -20,13 +20,13 @@ dependencies = [
   "hydra-core>=1.3",
   "omegaconf>=2.3",
   "pyyaml>=6.0",
-  "mujoco==4.1.0",
+  "mujoco>=4.1.0,<4.3",
   "onnx>=1.16",
   "onnxruntime>=1.19",
 ]
 
 [project.optional-dependencies]
-mjwarp = ["unilab[mjwarp]==1.7.0"]
+mjwarp = ["unilab[mjwarp]==1.7.0", "mujoco-warp>=4.1.0,<4.3"]
 video = ["imageio", "imageio-ffmpeg", "pillow"]
 viewer = ["viser>=1.1,<2"]
 
@@ -47,8 +47,18 @@ dev = ["pytest>=8", "ruff>=0.11", "build"]
 [tool.hatch.build.targets.wheel]
 packages = ["src/flashmimic", "src/flashmimic_v2"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"configs" = "flashmimic/_bundled_configs"
+"deploy/export_onnx.py" = "flashmimic/_bundled_deploy/export_onnx.py"
+"deploy/sim2sim_mujoco.py" = "flashmimic/_bundled_deploy/sim2sim_mujoco.py"
+"deploy/flashmimic_contract.py" = "flashmimic/_bundled_deploy/flashmimic_contract.py"
+"deploy/analyze_real_g1_log.py" = "flashmimic/_bundled_deploy/analyze_real_g1_log.py"
+"deploy/export_motion_pack.py" = "flashmimic/_bundled_deploy/export_motion_pack.py"
+"weights/manifest.json" = "flashmimic/_bundled_weights/manifest.json"
+
 [tool.hatch.build.targets.sdist]
 include = [
+  "/.agents/skills/flashmimic",
   "/src",
   "/configs",
   "/deploy",
@@ -74,3 +84,6 @@ markers = [
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "PLE"]
