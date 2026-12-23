@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from flashmimic_v2.motion import (
+from flashmimic.engine.motion import (
     FlatTerrainMixedSampling,
     PrototypeCriticalSampling,
     SourceBalancedCriticalSampling,
@@ -41,7 +41,7 @@ def _make_samplers(tmp_path: Path, excluded: set[int] = frozenset({2, 5})):
         core_path,
         num_envs=32,
         core_sha256=hashlib.sha256(raw).hexdigest(),
-        schedule_mode="v3",
+        schedule_mode="hard_tail",
         excluded_clips=set(excluded),
     )
     terr_sampler = SourceBalancedCriticalSampling(

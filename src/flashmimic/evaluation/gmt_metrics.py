@@ -67,7 +67,7 @@ def quat_wxyz_to_mat(q: torch.Tensor) -> torch.Tensor:
 
 
 def geodesic(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """旋转矩阵测地角 acos((tr(aᵀb)-1)/2)（弧度）；用 atan2 形式保证小角精度。"""
+    """Rotation-matrix geodesic angle in radians using atan2 for small-angle accuracy."""
     m = a.transpose(-1, -2) @ b
     trace = m.diagonal(dim1=-2, dim2=-1).sum(-1)
     vee = torch.stack(
@@ -77,14 +77,14 @@ def geodesic(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 
 
 def unified_failure(sim_p, sim_R, ref_p, ref_R):
-    """USM 判据：pelvis |Δz|>0.25 m 或 |ΔR22|>0.8，严格大于。"""
+    """Unified SuperMimic criterion: pelvis |dz| > 0.25 m or |dR22| > 0.8 (strictly greater)."""
     height = (ref_p[:, PELVIS, 2] - sim_p[:, PELVIS, 2]).abs()
     tilt = (ref_R[:, PELVIS, 2, 2] - sim_R[:, PELVIS, 2, 2]).abs()
     return (height > UNIFIED_HEIGHT_M) | (tilt > UNIFIED_TILT)
 
 
 class GMTAccumulator:
-    """按段累积指标；float64，按全局段号索引。"""
+    """Per-clip float64 GMT metric accumulator indexed by global clip index."""
 
     def __init__(self, num_clips: int, device):
         f64 = dict(device=device, dtype=torch.float64)
@@ -98,13 +98,13 @@ class GMTAccumulator:
         self.drift_last = torch.zeros(num_clips, **f64)
         self.failed = torch.zeros(num_clips, dtype=torch.bool, device=device)
         self.fail_frame = torch.full((num_clips,), -1, dtype=torch.int64, device=device)
-        # 差分历史：上一帧与上上一帧的世界系位置。
+        # Finite-difference history: previous and two-frames-ago world positions.
         self.prev = torch.zeros((num_clips, 2, 14, 3), **f64)
         self.prev2 = torch.zeros_like(self.prev)
         self.max_start_error = 0.0
 
     def start(self, clips, sim_p, sim_R, ref_p, ref_R):
-        """记录第 0 帧 reset 位姿；返回该帧最大位置/朝向误差供核对。"""
+        """Record frame-0 reset poses and return max position/orientation error for sanity checks."""
         clips = clips.to(self.device)
         sim_p, ref_p = sim_p.double(), ref_p.double()
         self.prev[clips, 0], self.prev[clips, 1] = sim_p, ref_p
@@ -114,14 +114,14 @@ class GMTAccumulator:
         return pos, ori
 
     def update(self, clips, sim_p, sim_R, ref_p, ref_R):
-        """累积一帧；返回统一判据失败掩码（该帧计入，随后由调用方结束该段）。"""
+        """Accumulate one frame and return the unified failure mask (frame counted before termination)."""
         clips = clips.to(self.device)
         if clips.numel() == 0:
             return torch.zeros(0, dtype=torch.bool, device=self.device)
         sim_p, sim_R = sim_p.double(), sim_R.double()
         ref_p, ref_R = ref_p.double(), ref_R.double()
         s = self.sums
-        # FlashMimic：torso 锚点、仅 yaw 对齐、13 body。
+        # Torso-anchored, yaw-only aligned local error over 13 non-torso bodies.
         m = sim_R[:, TORSO] @ ref_R[:, TORSO].transpose(-1, -2)
         yaw = torch.atan2(m[:, 1, 0], m[:, 0, 0])
         c, si = yaw.cos(), yaw.sin()
@@ -133,7 +133,7 @@ class GMTAccumulator:
         s["fm_d2"][clips] += (d * d).sum(-1)
         s["fm_d"][clips] += d.sum(-1)
         s["fm_pck"][clips] += (d <= PCK_M).double().sum(-1)
-        # SONIC：MPJPE-L 各减 pelvis；MPJPE-G 世界系；均为 14 body 平均。
+        # Pelvis-relative MPJPE-L and world-frame MPJPE-G averaged over all 14 bodies.
         rel = (sim_p - sim_p[:, :1]) - (ref_p - ref_p[:, :1])
         s["mpjpe_l"][clips] += rel.norm(dim=-1).mean(-1)
         body = (sim_p - ref_p).norm(dim=-1)
@@ -146,7 +146,7 @@ class GMTAccumulator:
         self.drift_max[clips] = torch.maximum(self.drift_max[clips], drift)
         self.drift_last[clips] = drift
         s["root_dz"][clips] += (sim_p[:, PELVIS, 2] - ref_p[:, PELVIS, 2]).abs()
-        # 速度/加速度：世界系有限差分之差，body 平均，单位 m/frame(²)。
+        # World-frame velocity/acceleration finite-difference errors averaged over bodies (m/frame, m/frame^2).
         prev, prev2 = self.prev[clips], self.prev2[clips]
         vel_sim, vel_ref = sim_p - prev[:, 0], ref_p - prev[:, 1]
         s["evel"][clips] += (vel_sim - vel_ref).norm(dim=-1).mean(-1)
@@ -165,7 +165,7 @@ class GMTAccumulator:
         return failed
 
     def per_clip(self) -> dict[str, np.ndarray]:
-        """逐段均值，单位 mm / deg / %。"""
+        """Return per-clip means in mm, deg, and percent."""
         t = self.frames.double().clamp_min(1)
         s = {k: v / t for k, v in self.sums.items()}
         deg = 180 / math.pi
@@ -247,7 +247,7 @@ def write_csv(path, names, columns: dict[str, np.ndarray], extra: dict[str, np.n
 
 
 def selfcheck(device="cpu", seed=0) -> dict[str, float]:
-    """零误差与恒等式自检：参考喂给机器人应全零；bodypos 均值恒等于 MPJPE-G。"""
+    """Zero-error and identity self-check: identical reference yields zero error and bodypos == MPJPE-G."""
     g = torch.Generator().manual_seed(seed)
     n, steps = 6, 20
     p = torch.randn((steps, n, 14, 3), generator=g, dtype=torch.float64).cumsum(0) * 0.05
@@ -274,7 +274,7 @@ def selfcheck(device="cpu", seed=0) -> dict[str, float]:
     out = acc.per_clip()
     identity = float(np.abs(out["bodypos_mm"] - out["mpjpe_g_mm"]).max())
     assert identity < 1e-9, identity
-    # 纯平移漂移：FM 与 MPJPE-L 不变（为 0），MPJPE-G 等于漂移量。
+    # Pure translation drift leaves local MPJPE unchanged (0) while MPJPE-G equals drift norm.
     acc = GMTAccumulator(n, device)
     shift = torch.tensor([0.1, -0.2, 0.0], dtype=torch.float64)
     acc.start(clips, p[0], r[0], p[0], r[0])

@@ -312,19 +312,3 @@ def install_tanh_gradient(learner: Any, mode: str | None) -> dict[str, Any] | No
         flush=True,
     )
     return state
-
-
-def straight_through_summary(learner: Any) -> dict[str, Any] | None:
-    state = getattr(learner, "tanh_gradient", None)
-    if state is None:
-        return None
-    actor = getattr(learner, "actor", None)
-    predictor = getattr(actor, "predictor", None)
-    return {
-        "mode": state["mode"],
-        "predictor_class": type(predictor).__name__,
-        "installed": isinstance(predictor, StraightThroughNormalTanhPolicy),
-        "update_actor_wrapper": isinstance(vars(learner).get("update_actor"), StraightTanhActorUpdate),
-        "install_probe": state["install_probe"],
-        "first_update": state["first_update"],
-    }

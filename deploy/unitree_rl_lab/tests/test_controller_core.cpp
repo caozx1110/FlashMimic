@@ -228,6 +228,38 @@ void test_cosine_lead_in_peak_velocity()
         }
     }
     require(max_discrete_vel <= 0.8f + 1e-4f, "cosine lead-in discrete peak velocity <= 0.8 rad/s");
+
+    // Fail-closed guard: non-finite endpoints, invalid step_dt/max_vel, or float-cast-overflow bounds must return 0u.
+    std::array<float, kNumJoints> q_nan = q_start;
+    q_nan[2] = std::numeric_limits<float>::quiet_NaN();
+    require(compute_safe_lead_in_steps(q_nan, q_target, step_dt) == 0u,
+            "NaN q_start must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_nan, step_dt) == 0u,
+            "NaN q_target must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_target, 0.0f) == 0u,
+            "non-positive step_dt must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_target, step_dt, -0.5f) == 0u,
+            "non-positive max_vel_rad_s must fail closed with 0 steps");
+    std::array<float, kNumJoints> q_one = kDefaultJointPosSdk;
+    q_one[0] += 1.0f;
+    require(compute_safe_lead_in_steps(kDefaultJointPosSdk, q_one, 0.02f, 1e-9f) == 0u,
+            "tiny max_vel causing >kMaxLeadInSteps must fail closed without float-cast-overflow");
+    require(compute_safe_lead_in_steps(kDefaultJointPosSdk, q_one, 1e-12f, 0.8f) == 0u,
+            "tiny step_dt causing >kMaxLeadInSteps must fail closed without float-cast-overflow");
+    require(compute_safe_lead_in_steps(kDefaultJointPosSdk, kDefaultJointPosSdk, 0.02f, 0.8f, kMaxLeadInSteps + 1u) == 0u,
+            "min_steps > kMaxLeadInSteps must fail closed");
+
+    // step_dt 50 Hz contract and integer nanosecond conversion (no float-cast-overflow UB).
+    require(validate_step_dt_ns(0.02f) == 20000000LL, "50 Hz step_dt must resolve to 20,000,000 ns");
+    require(validate_step_dt_ns(0.02005f) > 0, "step_dt within 50 Hz tolerance must pass");
+    require(validate_step_dt_ns(1.0e+20f) == 0, "huge step_dt must fail closed before duration cast");
+    require(validate_step_dt_ns(0.0f) == 0, "zero step_dt must fail closed");
+    require(validate_step_dt_ns(-0.02f) == 0, "negative step_dt must fail closed");
+    require(validate_step_dt_ns(0.01f) == 0, "100 Hz step_dt outside 50 Hz contract must fail closed");
+    require(validate_step_dt_ns(0.05f) == 0, "20 Hz step_dt outside 50 Hz contract must fail closed");
+    require(validate_step_dt_ns(std::numeric_limits<float>::quiet_NaN()) == 0, "NaN step_dt must fail closed");
+    require(validate_step_dt_ns(std::numeric_limits<float>::infinity()) == 0, "+Inf step_dt must fail closed");
+    require(validate_step_dt_ns(-std::numeric_limits<float>::infinity()) == 0, "-Inf step_dt must fail closed");
 }
 
 void test_motion_pack_binary_io()

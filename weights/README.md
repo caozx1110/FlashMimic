@@ -10,7 +10,7 @@ Pretrained binary checkpoints (`.pt` portable actor packs and `.onnx` deployment
 | `flashmimic-g1-robust-swa` | [`configs/g1_robust.yaml`](../configs/g1_robust.yaml) | **SWA** *(all-weather)* | High-perturbation / delayed-control Unitree G1 policy (5-node FP64 SWA with `UnitLinear` reprojection) |
 | `flashmimic-g1-robust-ema` | [`configs/g1_robust.yaml`](../configs/g1_robust.yaml) | **EMA** | Companion EMA weights for the all-weather G1 preset |
 
-> **Historical archive**: Earlier manager-based checkpoints and legacy configs are archived on the read-only `legacy/v1-unilab-mba` branch.
+For interactive policy showcases and full benchmark tables, see the official project page at [https://flashmimic.caozx.site](https://flashmimic.caozx.site).
 
 ## Listing & Downloading Verified Weights
 

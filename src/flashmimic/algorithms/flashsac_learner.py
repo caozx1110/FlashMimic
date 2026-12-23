@@ -35,7 +35,6 @@ from unilab.rl.algos.flash_sac.objectives import (
 from unilab.rl.runtime.device import sync_device
 
 from .actor_ema import ActorEMA
-from .resrms_critic import apply_critic_config, count_critic_batch_norm_modules
 from .vector_c51 import (
     VECTOR_CHANNEL_NAMES,
     accumulate_n_step_vec_returns,
@@ -194,9 +193,6 @@ class SonicFlashSACLearner(FlashSACLearner):
     Q_AUDIT_EVERY = 10000
     #: Critic-update counts at which one "[NStep] sample" diagnostic line is printed (host sync).
     N_STEP_SAMPLE_LOG_UPDATES = (0, 100, 400, 2000)
-    #: Optional two-head critic / gamma curriculum (algorithms/value_heads.py); None = off.
-    value_heads: dict[str, Any] | None = None
-    gamma_schedule: dict[str, Any] | None = None
     #: Tanh-space entropy-target anneal {"start", "end", "final"} on the actor-update
     #: clock: protocol target until start, linear to final at end, then final. None = off.
     target_entropy_anneal: dict[str, Any] | None = None
@@ -207,8 +203,6 @@ class SonicFlashSACLearner(FlashSACLearner):
     #: Linear env reward weight ramp backed by persistent 0-D CUDA
     #: tensors inside reward terms (bound & stepped by SingleProcessFlashSACRunner). None = off.
     residual_action_acc_ramp: dict[str, Any] | None = None
-    #: critic-update counts at which value-head diagnostics print one SONIC-VALUE-AUDIT line.
-    VALUE_AUDIT_UPDATES = (0, 2000, 40000, 100000, 199000)
     #: 4-channel Vector-C51 + optional KT-Causal gradient mask (algorithms/vector_c51.py); None = off.
     vector_c51: Any = None
 
@@ -274,110 +268,40 @@ class SonicFlashSACLearner(FlashSACLearner):
                 actions, rewards, next_obs, dones, truncated, critic_obs, critic_next_obs,
                 bootstrap_discount, mid_obs, mid_weight,
             )
-        if self.value_heads is None:
-            if getattr(self.critic, "is_batch_independent", False):
-                gamma = self.gamma**self.n_step
-                with torch.no_grad():
-                    with self._autocast():
-                        next_actions, actor_info = self.actor(next_obs, training=False)
-                        actor_entropy = self.temperature().detach() * actor_info["log_prob"]
-                        next_q_values, next_q_info = self.target_critic(
-                            critic_next_obs, next_actions, training=False
-                        )
-                        next_q_log_probs_full = next_q_info["log_prob"]
-                        support = cast(torch.Tensor, self.target_critic.predictor.support)
+        if self._crossq_no_target:
+            gamma = self.gamma**self.n_step
+            obs_all = torch.cat([critic_obs, critic_next_obs], dim=0)
+            with torch.no_grad():
                 with self._autocast():
-                    _, pred_info = self.critic(critic_obs, actions, training=True)
-                    pred_log_probs = pred_info["log_prob"]
-                    critic_loss = self._critic_objective(
-                        next_q_values,
-                        next_q_log_probs_full,
-                        support,
-                        rewards,
-                        dones,
-                        truncated,
-                        actor_entropy,
-                        pred_log_probs,
-                        gamma,
-                    )
-                reward_scale_std = (
-                    torch.sqrt(self.reward_normalizer.rms.var)
-                    if self.reward_normalizer is not None
-                    else torch.ones((), device=self.device)
-                )
-                return critic_loss, reward_scale_std
-            if self._crossq_no_target:
-                gamma = self.gamma**self.n_step
-                obs_all = torch.cat([critic_obs, critic_next_obs], dim=0)
-                with torch.no_grad():
-                    with self._autocast():
-                        next_actions, actor_info = self.actor(next_obs, training=False)
-                        actor_entropy = self.temperature().detach() * actor_info["log_prob"]
-                        act_all = torch.cat([actions, next_actions], dim=0)
-                with self._autocast():
-                    pred_qs_all, pred_info_all = self.critic(obs_all, act_all, training=True)
-                    pred_log_probs = pred_info_all["log_prob"].chunk(2, dim=1)[0]
-                    next_q_values = pred_qs_all.chunk(2, dim=1)[1].detach()
-                    next_q_log_probs_full = pred_info_all["log_prob"].chunk(2, dim=1)[1].detach()
-                    support = cast(torch.Tensor, self.critic.predictor.support)
-                    critic_loss = self._critic_objective(
-                        next_q_values,
-                        next_q_log_probs_full,
-                        support,
-                        rewards,
-                        dones,
-                        truncated,
-                        actor_entropy,
-                        pred_log_probs,
-                        gamma,
-                    )
-                reward_scale_std = (
-                    torch.sqrt(self.reward_normalizer.rms.var)
-                    if self.reward_normalizer is not None
-                    else torch.ones((), device=self.device)
-                )
-                return critic_loss, reward_scale_std
-            return super()._full_critic_objective(
-                actions, rewards, next_obs, dones, truncated, critic_obs, critic_next_obs
-            )
-        # MHC: rewards are raw (reward_denominator_fixed 1.0); the last next-critic column is the
-        # long-group reward of this transition. Each head: own denominator, own gamma, min-Q target.
-        r_long = critic_next_obs[:, -1]
-        r_short = (rewards - r_long) / self._vh_short_denominator
-        r_long = r_long / self._vh_long_denominator
-        obs_all = torch.cat([critic_obs, critic_next_obs], dim=0)
-        with torch.no_grad():
+                    next_actions, actor_info = self.actor(next_obs, training=False)
+                    actor_entropy = self.temperature().detach() * actor_info["log_prob"]
+                    act_all = torch.cat([actions, next_actions], dim=0)
             with self._autocast():
-                next_actions, actor_info = self.actor(next_obs, training=False)
-                actor_entropy = self.temperature().detach() * actor_info["log_prob"]
-                act_all = torch.cat([actions, next_actions], dim=0)
-                qs_all, q_info_all = self.target_critic(obs_all, act_all, training=True)
-                next_q_values = qs_all.chunk(2, dim=1)[1]
-                next_q_log_probs_full = q_info_all["log_prob"].chunk(2, dim=1)[1]
-                support = cast(torch.Tensor, self.target_critic.predictor.support)
-        with self._autocast():
-            _, pred_info_all = self.critic(obs_all, act_all, training=True)
-            pred_log_probs = pred_info_all["log_prob"].chunk(2, dim=1)[0]
-            # Entropy only in the short head, same real-unit size as the single-head critic.
-            short_entropy = actor_entropy * (self._vh_actor_denominator / self._vh_short_denominator)
-            heads = (
-                (r_short, self.gamma**self.n_step, short_entropy),
-                (r_long, self._vh_long_gamma, torch.zeros_like(actor_entropy)),
-            )
-            critic_loss = torch.zeros((), device=rewards.device, dtype=pred_log_probs.dtype)
-            for head, (reward, gamma, entropy) in enumerate(heads):
-                selected = select_min_q_log_probs(next_q_values[..., head], next_q_log_probs_full[..., head, :])
-                target = compute_categorical_td_target(
-                    support=support, target_log_probs=selected, reward=reward, dones=dones,
-                    truncated=truncated, actor_entropy=entropy, gamma=gamma,
+                pred_qs_all, pred_info_all = self.critic(obs_all, act_all, training=True)
+                pred_log_probs = pred_info_all["log_prob"].chunk(2, dim=1)[0]
+                next_q_values = pred_qs_all.chunk(2, dim=1)[1].detach()
+                next_q_log_probs_full = pred_info_all["log_prob"].chunk(2, dim=1)[1].detach()
+                support = cast(torch.Tensor, self.critic.predictor.support)
+                critic_loss = self._critic_objective(
+                    next_q_values,
+                    next_q_log_probs_full,
+                    support,
+                    rewards,
+                    dones,
+                    truncated,
+                    actor_entropy,
+                    pred_log_probs,
+                    gamma,
                 )
-                critic_loss = critic_loss - (target.unsqueeze(0) * pred_log_probs[..., head, :]).sum(dim=-1).mean()
-        reward_scale_std = (
-            torch.sqrt(self.reward_normalizer.rms.var)
-            if self.reward_normalizer is not None
-            else torch.ones((), device=self.device)
+            reward_scale_std = (
+                torch.sqrt(self.reward_normalizer.rms.var)
+                if self.reward_normalizer is not None
+                else torch.ones((), device=self.device)
+            )
+            return critic_loss, reward_scale_std
+        return super()._full_critic_objective(
+            actions, rewards, next_obs, dones, truncated, critic_obs, critic_next_obs
         )
-        return critic_loss, reward_scale_std
 
     def _n_step_critic_objective(
         self,
@@ -399,8 +323,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         ``rewards`` arrive already summed and normalized; a~ are fresh samples from the
         current actor, like the bootstrap action of the one-step target.
         """
-        if self.value_heads is not None:
-            raise ValueError("value heads assume n_step == 1")
         batch_size = next_obs.shape[0]
         mids = mid_weight.shape[1]
         if getattr(self.critic, "is_batch_independent", False):
@@ -1061,8 +983,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         distribution onto the C51 support (strict stop at done, bootstrap on timeout/frontier),
         then forms target_probs = sum_{k=0}^{N-1} w_k * probs_k in FP32 linear probability space.
         """
-        if self.value_heads is not None:
-            raise ValueError("value heads assume n_step == 1")
         if self.q_aggregation == "mean":
             raise ValueError("td_lambda is not implemented with q_aggregation='mean'")
         assert self._td_lambda_weights_tensor is not None
@@ -1250,14 +1170,6 @@ class SonicFlashSACLearner(FlashSACLearner):
             if self.td_lambda is not None:
                 return self._td_lambda_update_critic(batch, **kwargs)
             return self._n_step_update_critic(batch, **kwargs)
-        if self.gamma_schedule is not None:
-            from .value_heads import refresh_gamma_schedule
-
-            refresh_gamma_schedule(self)
-        if self.value_heads is not None or self.gamma_schedule is not None:
-            count = int(self.critic_scheduler.last_epoch)
-            if count in self.VALUE_AUDIT_UPDATES:
-                self._value_audit(batch, count)
         if self.critic_obs_normalizer is not None:
             c_obs = self._maybe_normalize_critic_obs(batch["critic"].to(self.device), update=True)
             c_next = self._maybe_normalize_critic_obs(batch["next_critic"].to(self.device), update=False)
@@ -1441,31 +1353,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         }
         print("SONIC-Q-AUDIT " + json.dumps(row), flush=True)
 
-    @torch.no_grad()
-    def _value_audit(self, batch: dict[str, torch.Tensor], count: int) -> None:
-        import json
-
-        row: dict[str, Any] = {"critic_updates": count, "gamma": float(self.gamma)}
-        denominator = getattr(self, "_reward_denominator_tensor", None)
-        if denominator is not None:
-            row["reward_denominator"] = float(denominator)
-        if self.value_heads is not None:
-            rewards = batch["rewards"].to(self.device).float()
-            r_long = batch["next_critic"].to(self.device).float()[:, -1]
-            r_short = rewards - r_long
-            q, _ = self.critic(batch["critic"].to(self.device), batch["actions"].to(self.device), training=False)
-            q_min = q.float().min(0).values
-            row.update(
-                r_total=float(rewards.mean()), r_long=float(r_long.mean()), r_long_min=float(r_long.min()),
-                r_long_max=float(r_long.max()), r_short=float(r_short.mean()),
-                r_short_norm=float(r_short.mean() / self._vh_short_denominator),
-                r_long_norm=float(r_long.mean() / self._vh_long_denominator),
-                long_gamma=float(self._vh_long_gamma),
-                q_short_norm=float(q_min[:, 0].mean()), q_long_norm=float(q_min[:, 1].mean()),
-                q_short_norm_max=float(q_min[:, 0].max()), q_long_norm_max=float(q_min[:, 1].max()),
-            )
-        print("SONIC-VALUE-AUDIT " + json.dumps(row), flush=True)
-
     def _critic_objective(
         self,
         next_q_values: torch.Tensor,
@@ -1592,8 +1479,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         vec_rewards: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compiled opt-in critic objective exposing detached (B,) C51 cross-entropy losses."""
-        if self.value_heads is not None:
-            raise ValueError("c51_per does not support value_heads")
         if vec_rewards is not None:
             assert bootstrap_discount is not None and mid_obs is not None and mid_weight is not None
             return self._vector_c51_n_step_critic_objective_with_per(
@@ -1849,20 +1734,7 @@ class SonicFlashSACLearner(FlashSACLearner):
         expert_actions: torch.Tensor,
         temp_value: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.value_heads is not None:
-            # MHC: per-head min over the two members, recombined in real units / actor_denominator.
-            q_short = torch.min(q_values[0, ..., 0], q_values[1, ..., 0])
-            q_long = torch.min(q_values[0, ..., 1], q_values[1, ..., 1])
-            min_q = (
-                self._vh_short_denominator * q_short + self._vh_long_denominator * q_long
-            ) / self._vh_actor_denominator
-            actor_loss = (temp_value.detach() * log_probs - min_q).mean()
-            if self.actor_bc_alpha > 0:
-                bc_loss = torch.mean((actions - expert_actions) ** 2)
-                actor_loss = actor_loss + self.actor_bc_alpha * min_q.abs().mean().detach() * bc_loss
-            return actor_loss, -log_probs.detach().mean()
         if self.q_aggregation != "mean" and q_values.shape[0] > 1:
-            # UniLab clipped double-Q min; for a single-member critic (critic_num_qs=1), min == mean below.
             return super()._actor_objective(log_probs, q_values, actions, expert_actions, temp_value)
         mean_q = q_values.mean(dim=0)
         actor_loss = (temp_value.detach() * log_probs - mean_q).mean()
@@ -1884,7 +1756,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         use_learner_cuda_graph: bool = False,
         compile_actor_inference_cudagraph: bool = False,
         actor_update_every: int = 1,
-        critic_config: Mapping[str, Any] | None = None,
         c51_per: Mapping[str, Any] | None = None,
         crossq_joint_bn: bool = False,
         crossq_use_target_net: bool = False,
@@ -1928,7 +1799,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         self._last_actor_aux_losses: dict[str, torch.Tensor] = {}
         self._obs_norm_batch_counts: dict[int, torch.Tensor] = {}
         self._critic_obs_norm_batch_counts: dict[int, torch.Tensor] = {}
-        self.critic_config: dict[str, Any] | None = None
         self.critic_obs_normalizer: EmpiricalNormalization | None = None
         self._target_entropy_tensor: torch.Tensor | None = None
         self._temporal_smoothness_weight_tensor: torch.Tensor | None = None
@@ -1957,12 +1827,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         self._vec_c51_foot_arm_weight: torch.Tensor | None = None
         self._vec_c51_root_arm_weight: torch.Tensor | None = None
         super().__init__(*args, **kwargs)
-        if critic_config is not None:
-            apply_critic_config(self, critic_config)
-        if self.crossq_joint_bn and getattr(self.critic, "is_batch_independent", False):
-            raise ValueError(
-                "crossq_joint_bn requires a BatchNorm critic (incompatible with batch-independent critic)"
-            )
         if self.actor_update_every > 1 and self._dp_whole_cycle_cuda_graph:
             raise ValueError(
                 "actor_update_every > 1 is not supported with dp_whole_cycle_cuda_graph"
@@ -2251,11 +2115,6 @@ class SonicFlashSACLearner(FlashSACLearner):
             return
         super().soft_update_target()
 
-    @property
-    def critic_batch_norm_module_count(self) -> int:
-        """Count BatchNorm modules in ``self.critic`` (0 for ZeroBN ResRMS Critic)."""
-        return count_critic_batch_norm_modules(self.critic)
-
     def configure_target_entropy_anneal(self, spec: Mapping[str, Any]) -> None:
         """Install opt-in linear target-entropy annealing backed by a 0-D device tensor.
 
@@ -2402,8 +2261,8 @@ class SonicFlashSACLearner(FlashSACLearner):
             raise ValueError("gamma_ramp needs integer iterations with 0 <= start < end")
         if not 0 < self.gamma <= final < 1:
             raise ValueError("gamma_ramp needs 0 < initial gamma <= final_gamma < 1")
-        if self.n_step < 2 or self.gamma_schedule is not None or self.value_heads is not None:
-            raise ValueError("gamma_ramp requires single-head n-step targets without another schedule")
+        if self.n_step < 2:
+            raise ValueError("gamma_ramp requires n_step >= 2")
         if not hasattr(self, "_reward_denominator_tensor"):
             raise ValueError("gamma_ramp requires a fixed reward denominator")
         self.gamma_ramp = (start, end, final)
@@ -2428,8 +2287,8 @@ class SonicFlashSACLearner(FlashSACLearner):
     def configure_td_lambda(self, spec: Mapping[str, Any]) -> None:
         from .n_step import resolve_td_lambda_weights
 
-        if self.n_step < 2 or self.gamma_schedule is not None or self.value_heads is not None:
-            raise ValueError("td_lambda requires single-head n_step >= 2 without gamma_schedule")
+        if self.n_step < 2:
+            raise ValueError("td_lambda requires n_step >= 2")
         if self.q_aggregation == "mean":
             raise ValueError("td_lambda is not implemented with q_aggregation='mean'")
         lam, weights = resolve_td_lambda_weights(self.n_step, spec)
@@ -3229,8 +3088,6 @@ class SonicFlashSACLearner(FlashSACLearner):
         if (
             self.n_step >= 2
             and self._discount_powers is None
-            and self.gamma_schedule is None
-            and self.value_heads is None
             and not isinstance(self.gamma, torch.Tensor)
         ):
             # Precompute constant n-step discount powers on device before CUDA Graph

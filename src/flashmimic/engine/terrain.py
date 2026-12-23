@@ -1,6 +1,6 @@
-"""Opt-in MJWarp 4.2 <=12-box analytical terrain, 11x11 height scan, and Critic privileged boxes.
+"""Opt-in MJWarp <=12-box analytical terrain, 11x11 height scan, and Critic privileged boxes.
 
-Strict Actor / Critic privilege isolation (v2 Direct, RobotSpec-generic via v2 Direct):
+Strict Actor / Critic privilege isolation (Direct engine, RobotSpec-generic):
   - Actor observes ONLY base proprio+goal (e.g. G1 1749D, T800 1545D) + 121D pelvis-yaw-aligned
     local 11x11 height scan (G1 1870D, T800 1666D). Actor NEVER receives terrain_box_00..11
     geometry, body linear velocity, global root height, or env/clip IDs.
@@ -62,7 +62,7 @@ def terrain_critic_obs_dim(spec, num_support: int, *, num_slots: int = MAX_TERRA
 
 @dataclass(frozen=True)
 class TerrainPack:
-    """Device-ready clip-indexed <=12-box analytical terrain table for FlashMimic v2."""
+    """Device-ready clip-indexed <=12-box analytical terrain table for FlashMimic."""
 
     table_pos: torch.Tensor      # (R, K, 3) float32
     table_quat: torch.Tensor     # (R, K, 4) float32 wxyz
@@ -560,8 +560,8 @@ def compute_critic_terrain_boxes_torch(
     return feats.reshape(root_pos.shape[0], -1)
 
 
-class V2TerrainAdapter:
-    """Static-shape CUDA-graph-safe analytical terrain owner for FlashMimic v2 ``Engine``."""
+class TerrainAdapter:
+    """Static-shape CUDA-graph-safe analytical terrain owner for FlashMimic ``Engine``."""
 
     def __init__(
         self,
@@ -582,7 +582,7 @@ class V2TerrainAdapter:
         self._foot_body_idxs = tuple(self.spec.bodies.index(b) for b in self.spec.foot_bodies)
         if self._foot_body_idxs != (3, 6):
             raise ValueError(
-                f"V2TerrainAdapter requires foot bodies at tracked indices (3, 6), got {self._foot_body_idxs}"
+                f"TerrainAdapter requires foot bodies at tracked indices (3, 6), got {self._foot_body_idxs}"
             )
         expected_obs_dim = terrain_actor_obs_dim(
             self.spec, actor_blind_terrain=bool(getattr(engine, "actor_blind_terrain", False))
@@ -604,7 +604,7 @@ class V2TerrainAdapter:
             gid = int(mj.mj_name2id(mj_model, mj.mjtObj.mjOBJ_GEOM, name))
             if gid < 0:
                 raise RuntimeError(
-                    f"Missing geom {name!r} in MJCF; pass terrain_box_slots=12 to flashmimic_v2.sim.model()"
+                    f"Missing geom {name!r} in MJCF; pass terrain_box_slots=12 to flashmimic.engine.sim.model()"
                 )
             if int(mj_model.geom_bodyid[gid]) != 0:
                 raise RuntimeError(f"Terrain geom {name!r} must be attached to worldbody (body 0)")
@@ -788,9 +788,31 @@ class V2TerrainAdapter:
         else:
             self.slip_streak.masked_fill_(done, 0)
 
+    def _validate_wp_ref(self, ref: torch.Tensor | wp.array, caller: str) -> wp.array:
+        expected_wp = wp.device_from_torch(self.engine.device)
+        if isinstance(ref, wp.array):
+            if ref.device != expected_wp:
+                raise ValueError(
+                    f"{caller} ref Warp array device {ref.device} does not match engine device {expected_wp}"
+                )
+            wp_ref = ref
+        elif isinstance(ref, torch.Tensor):
+            if ref.device != self.engine.device:
+                raise ValueError(
+                    f"{caller} ref device {ref.device} does not match engine device {self.engine.device}"
+                )
+            wp_ref = wp.from_torch(ref)
+        else:
+            raise TypeError(f"{caller} ref must be a torch.Tensor or wp.array, got {type(ref).__name__}")
+        if self.engine.device.type == "cuda" and wp.get_device() != expected_wp:
+            raise ValueError(
+                f"{caller} Warp active device {wp.get_device()} does not match engine device {expected_wp}"
+            )
+        return wp_ref
+
     def apply_terrain_termination(
         self,
-        ref: torch.Tensor,
+        ref: torch.Tensor | wp.array,
         ends: torch.Tensor,
         clip: torch.Tensor,
         old_frame: torch.Tensor,
@@ -814,11 +836,12 @@ class V2TerrainAdapter:
                 f"apply_terrain_termination requires contact foot cols (4, 8), "
                 f"got {(self.engine.contacts.foot_l, self.engine.contacts.foot_r)}"
             )
+        wp_ref = self._validate_wp_ref(ref, "apply_terrain_termination")
         wp.launch(
             apply_terrain_termination_kernel,
             self.n,
             inputs=[
-                wp.from_torch(ref),
+                wp_ref,
                 wp.from_torch(ends),
                 wp.from_torch(clip),
                 wp.from_torch(old_frame),
@@ -845,16 +868,17 @@ class V2TerrainAdapter:
 
     def update_ground_z_5pt(
         self,
-        ref: torch.Tensor,
+        ref: torch.Tensor | wp.array,
         old_frame: torch.Tensor,
         ids: torch.Tensor,
         pos: torch.Tensor,
     ) -> None:
+        wp_ref = self._validate_wp_ref(ref, "update_ground_z_5pt")
         wp.launch(
             terrain_ground_z_5pt_kernel,
             (self.n, 5),
             inputs=[
-                wp.from_torch(ref),
+                wp_ref,
                 wp.from_torch(old_frame),
                 wp.from_torch(ids),
                 wp.from_torch(pos),

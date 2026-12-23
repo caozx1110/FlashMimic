@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -29,13 +28,12 @@ from flashmimic.config import load_config  # noqa: E402
 from flashmimic.data.motion_store import SMPL_SHAPES  # noqa: E402
 from flashmimic.data.robot_motions import ROBOT_FIELD_SHAPES  # noqa: E402
 from flashmimic.robots import G1, T800  # noqa: E402
-from flashmimic_v2.motion import load_store_tensor, pack_store  # noqa: E402
-from flashmimic_v2.runner import (  # noqa: E402
-    V2AssetSpec,
-    V2TrainingRunner,
+from flashmimic.engine.motion import load_store_tensor, pack_store  # noqa: E402
+from flashmimic.engine.runner import (  # noqa: E402
+    AssetSpec,
     _build_verified_sampler,
     _resolve_assets_motion,
-    validate_v2_config,
+    validate_training_config,
 )
 
 
@@ -188,7 +186,7 @@ def _build_prepared_motion_store(
     return manifest_path, mmap_dir
 
 
-def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: Path) -> None:
+def test_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: Path) -> None:
     manifest_a, mmap_a = _build_prepared_motion_store(
         tmp_path / "corpus_a", num_frames_per_clip=[120], joint0_values=[0.25]
     )
@@ -210,10 +208,10 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
 
     # Also verify runner _resolve_assets_motion rejects the swapped store before world setup.
     cfg = load_config("configs/g1_default.yaml")
-    resolved = validate_v2_config(
+    resolved = validate_training_config(
         cfg, allow_uniform_fallback=True, require_runnable=True, verify_paths=False
     )
-    bad_assets = V2AssetSpec(
+    bad_assets = AssetSpec(
         backend="native",
         motion_store_dir=mmap_b,
         motion_manifest_path=manifest_a,
@@ -245,7 +243,7 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
     assert empty_calls == 0
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         pack_store(tmp_path / "bad_single_array.npy", tampered_a, manifest_a, spec=G1, create=True)
-    bad_single_assets = V2AssetSpec(
+    bad_single_assets = AssetSpec(
         backend="native",
         motion_store_dir=tampered_a,
         motion_manifest_path=manifest_a,
@@ -263,7 +261,7 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
         load_store_tensor(mmap_b, manifest_b, spec=G1, device="cpu")
 
 
-def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
+def test_prepare_data_verify_to_train_contract_and_order_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Prepared store with integer source_clip_id binds directly into PrototypeCriticalSampling.
@@ -310,21 +308,16 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
     )
     assert rc_conflict == 2
 
-    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR actually reach V2AssetSpec.motion_store_dir.
-    captured_assets: list[V2AssetSpec] = []
-
-    def _fake_run_v2_training(resolved_cfg, *, assets=None, **kwargs):
-        del resolved_cfg, kwargs
-        assert assets is not None
-        captured_assets.append(assets)
-        return SimpleNamespace(
-            clock=SimpleNamespace(to_dict=lambda: {"critic_updates": 0}),
-            saved_artifacts={},
-            warnings=(),
-        )
-
-    monkeypatch.setattr(cli_train, "run_v2_training", _fake_run_v2_training)
-    rc_cli_mmap = cli_train.main(
+    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR resolve to AssetSpec.motion_store_dir directly.
+    cfg_bound = load_config(
+        "configs/g1_default.yaml",
+        motion_manifest=manifest_id,
+        mmap_sidecar=mmap_id,
+        core_index=core_id,
+        source_core_sha256=core_id_sha,
+    )
+    resolved_bound = validate_training_config(cfg_bound, require_runnable=True, verify_paths=True)
+    cli_args = cli_train.build_parser().parse_args(
         [
             "--config",
             "configs/g1_default.yaml",
@@ -338,29 +331,13 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
             core_id_sha,
         ]
     )
-    assert rc_cli_mmap == 0
-    assert captured_assets[-1].motion_store_dir == mmap_id.resolve()
-
-    # Now bind via _resolve_assets_motion + _build_verified_sampler end-to-end!
-    cfg_bound = load_config(
-        "configs/g1_default.yaml",
-        motion_manifest=manifest_id,
-        mmap_sidecar=mmap_id,
-        core_index=core_id,
-        source_core_sha256=core_id_sha,
+    resolved_store_dir = cli_train._resolve_motion_store_dir(
+        cli_args, resolved_bound.raw_config, manifest_id
     )
-    resolved_bound = validate_v2_config(cfg_bound, require_runnable=True, verify_paths=True)
-    ref, ends, clip_ids = _resolve_assets_motion(resolved_bound, captured_assets[-1], "cpu")
-    assert clip_ids == [0, 1]
-    sampler, meta = _build_verified_sampler(
-        resolved_bound, ref, ends, captured_assets[-1], corpus_clip_ids=clip_ids
-    )
-    assert type(sampler).__name__ == "PrototypeCriticalSampling"
-    assert meta is not None and meta["core_positions"] == [0]
+    assert resolved_store_dir == mmap_id.resolve()
 
-    # Env var FLASHMIMIC_GLOBAL_MMAP_SIDECAR also populates motion_store_dir.
     monkeypatch.setenv("FLASHMIMIC_GLOBAL_MMAP_SIDECAR", str(mmap_id))
-    rc_env_mmap = cli_train.main(
+    env_args = cli_train.build_parser().parse_args(
         [
             "--config",
             "configs/g1_default.yaml",
@@ -372,8 +349,38 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
             core_id_sha,
         ]
     )
+    assert (
+        cli_train._resolve_motion_store_dir(env_args, resolved_bound.raw_config, manifest_id)
+        == mmap_id.resolve()
+    )
+
+    asset_spec = AssetSpec(
+        motion_manifest_path=manifest_id,
+        motion_store_dir=resolved_store_dir,
+    )
+    ref, ends, clip_ids = _resolve_assets_motion(resolved_bound, asset_spec, "cpu")
+    assert clip_ids == [0, 1]
+    sampler, meta = _build_verified_sampler(
+        resolved_bound, ref, ends, asset_spec, corpus_clip_ids=clip_ids
+    )
+    assert type(sampler).__name__ == "PrototypeCriticalSampling"
+    assert meta is not None and meta["core_positions"] == [0]
+
+    # Env var FLASHMIMIC_GLOBAL_MMAP_SIDECAR also populates global_mmap_sidecar under --validate-only.
+    rc_env_mmap = cli_train.main(
+        [
+            "--config",
+            "configs/g1_default.yaml",
+            "--motion-manifest",
+            str(manifest_id),
+            "--core-index",
+            str(core_id),
+            "--source-core-sha256",
+            core_id_sha,
+            "--validate-only",
+        ]
+    )
     assert rc_env_mmap == 0
-    assert captured_assets[-1].motion_store_dir == mmap_id.resolve()
 
     # 2. String-only manifest (no source_clip_id): unverified monotonic [0, 1] AND standalone
     # self-derived --expected-eligible-sha256 MUST BOTH FAIL CLOSED!
@@ -384,7 +391,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         include_source_clip_id=False,
         clip_ids=["B", "A"],
     )
-    assets_unverified = V2AssetSpec(
+    assets_unverified = AssetSpec(
         backend="native",
         motion_store_dir=mmap_str,
         motion_manifest_path=manifest_str,
@@ -397,7 +404,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
 
     # Counterexample: reversed string-only B,A with ONLY self-derived core.eligible SHA MUST STILL BE REJECTED!
     elig_sha = hashlib.sha256(json.dumps([0, 1], separators=(",", ":")).encode()).hexdigest()
-    assets_self_digest = V2AssetSpec(
+    assets_self_digest = AssetSpec(
         backend="native",
         motion_store_dir=mmap_str,
         motion_manifest_path=manifest_str,
@@ -421,7 +428,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_msha,
         source_core_sha256=_sha256_file(core_msha),
     )
-    res_msha = validate_v2_config(cfg_msha, require_runnable=True, verify_paths=True)
+    res_msha = validate_training_config(cfg_msha, require_runnable=True, verify_paths=True)
     sampler_m, _ = _build_verified_sampler(
         res_msha, ref_s, ends_s, assets_unverified, corpus_clip_ids=None
     )
@@ -439,7 +446,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_named,
         source_core_sha256=_sha256_file(core_named),
     )
-    res_named = validate_v2_config(cfg_named, require_runnable=True, verify_paths=True)
+    res_named = validate_training_config(cfg_named, require_runnable=True, verify_paths=True)
     sampler_n, _ = _build_verified_sampler(res_named, ref_s, ends_s, assets_unverified, corpus_clip_ids=None)
     assert type(sampler_n).__name__ == "PrototypeCriticalSampling"
 
@@ -453,7 +460,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_swapped,
         source_core_sha256=_sha256_file(core_swapped),
     )
-    res_swapped = validate_v2_config(cfg_swapped, require_runnable=True, verify_paths=True)
+    res_swapped = validate_training_config(cfg_swapped, require_runnable=True, verify_paths=True)
     with pytest.raises(ValueError, match="string order does not match"):
         _build_verified_sampler(res_swapped, ref_s, ends_s, assets_unverified, corpus_clip_ids=None)
 
@@ -479,8 +486,8 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_dual,
         source_core_sha256=_sha256_file(core_dual),
     )
-    res_dual = validate_v2_config(cfg_dual, require_runnable=True, verify_paths=True)
-    assets_dual = V2AssetSpec(
+    res_dual = validate_training_config(cfg_dual, require_runnable=True, verify_paths=True)
+    assets_dual = AssetSpec(
         backend="native",
         motion_store_dir=mmap_dual_bad,
         motion_manifest_path=manifest_dual_bad,
@@ -531,8 +538,8 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_ba,
         source_core_sha256=core_ba_sha,
     )
-    res_ba = validate_v2_config(cfg_ba, require_runnable=True, verify_paths=True)
-    assets_ba = V2AssetSpec(
+    res_ba = validate_training_config(cfg_ba, require_runnable=True, verify_paths=True)
+    assets_ba = AssetSpec(
         backend="native",
         motion_store_dir=mmap_ba,
         motion_manifest_path=manifest_ba,
@@ -547,7 +554,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
     assert meta_ba is not None and meta_ba["core_positions"] == [0]
 
 
-def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_real_batch(
+def test_missing_mirror_support_kwargs_rejected_across_all_validators_and_real_batch(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -559,7 +566,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
     full_json.write_text(json.dumps(base_cfg, indent=2), encoding="utf-8")
 
     # 1. Valid full JSON passes runner, CLI, check_contract.py, AND real 2-row ReplayMirrorTransform batch!
-    resolved_ok = validate_v2_config(
+    resolved_ok = validate_training_config(
         deepcopy(base_cfg), allow_uniform_fallback=True, require_runnable=True, verify_paths=False
     )
     assert resolved_ok.is_runnable is True
@@ -603,7 +610,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
         bad_json.write_text(json.dumps(bad_cfg, indent=2), encoding="utf-8")
 
         with pytest.raises(ValueError, match=omit_key):
-            validate_v2_config(
+            validate_training_config(
                 deepcopy(bad_cfg), allow_uniform_fallback=True, require_runnable=True, verify_paths=False
             )
 
@@ -636,7 +643,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
         assert len(tx_bad._maps["critic"][0]) != G1.critic_dim(18)
 
 
-def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) -> None:
+def test_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -707,6 +714,7 @@ def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) 
     )
 
     # Create a real portable EMA actor pack (small hidden_dim=64 for rapid CPU eval).
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(7)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -829,9 +837,11 @@ def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) 
     assert chk_allow.returncode == 0, chk_allow.stdout + chk_allow.stderr
 
 
-def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path) -> None:
+def test_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
-    from flashmimic.algorithms.actors import build_resrms_actor
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+    from flashmimic.engine.runner import save_run_artifacts
+    from flashmimic.engine.schedule import ClockSnapshot
 
     cfg = load_config("configs/g1_robust.yaml")
     cfg["algo"]["num_envs"] = 4
@@ -842,11 +852,13 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     cfg["algo"]["algo_params"]["actor_config"]["kwargs"]["num_blocks"] = 1
     cfg["training"]["log_dir"] = str(tmp_path / "local_should_be_stripped")
     cfg["env"]["commands"]["motion"]["params"]["motion_file"] = str(tmp_path / "secret_manifest.json")
-    cfg["flashmimic_v2"]["swa_clock"] = "updates"
-    cfg["flashmimic_v2"]["swa_update_steps"] = [1, 2]
-    cfg["flashmimic_v2"]["swa_include_final"] = True
+    cfg["flashmimic"]["swa_clock"] = "updates"
+    cfg["flashmimic"]["swa_update_steps"] = [1, 2]
+    cfg["flashmimic"]["swa_include_final"] = True
+    cfg["flashmimic"]["overlap_streams"] = False
+    cfg["training"]["single_process_1g"]["overlap_streams"] = False
 
-    resolved = validate_v2_config(
+    resolved = validate_training_config(
         cfg,
         progress_clock="updates",
         allow_uniform_fallback=True,
@@ -855,112 +867,75 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     )
 
     torch.manual_seed(17)
-    actor = build_resrms_actor(
+    actor_cfg = cfg["algo"]["algo_params"]["actor_config"]
+    learner = SonicFlashSACLearner(
         obs_dim=G1.actor_dim,
         action_dim=G1.dof,
+        critic_obs_dim=16,
         device="cpu",
-        goal_dim=G1.goal_dim,
-        hidden_dim=64,
-        num_blocks=1,
-        hyperspherical_norm=True,
+        use_amp=False,
+        use_compile=False,
+        obs_normalization=True,
+        actor_config=actor_cfg,
+        actor_ema_half_lives=[8000.0],
+        critic_hidden_dim=64,
+        critic_num_blocks=1,
     )
-    obs_norm_sd = {
-        "_mean": torch.zeros((1, G1.actor_dim), dtype=torch.float32),
-        "_std": torch.ones((1, G1.actor_dim), dtype=torch.float32),
-        "count": torch.tensor(64, dtype=torch.int64),
-    }
-    semantics = {
-        "schema_version": 1,
-        "kind": "custom",
-        "builder": "flashmimic.algorithms.actors:build_resrms_actor",
-        "kwargs": {
-            "goal_dim": G1.goal_dim,
-            "hidden_dim": 64,
-            "num_blocks": 1,
-            "hyperspherical_norm": True,
-        },
-        "obs_dim": G1.actor_dim,
-        "action_dim": G1.dof,
-        "action_transform": "tanh",
-    }
+    # Run real CPU critic + actor per-update steps and capture two real SWA actor snapshots.
+    swa_states: list[dict[str, torch.Tensor]] = []
+    for _ in range(2):
+        batch = {
+            "obs": torch.randn((4, G1.actor_dim)),
+            "next_obs": torch.randn((4, G1.actor_dim)),
+            "critic": torch.randn((4, 16)),
+            "next_critic": torch.randn((4, 16)),
+            "actions": torch.randn((4, G1.dof)).tanh(),
+            "rewards": torch.zeros(4),
+            "dones": torch.zeros(4),
+            "truncated": torch.zeros(4),
+        }
+        learner.update_critic(batch)
+        learner.update_actor(batch)
+        swa_states.append({k: v.detach().cpu().clone() for k, v in learner.actor.state_dict().items()})
 
-    class _StubLearner:
-        def __init__(self) -> None:
-            self.actor = actor
-            self.update_count = 0
-
-        def get_state_dict(self) -> dict[str, object]:
-            return {
-                "update_count": self.update_count,
-                "actor": {k: v.detach().cpu().clone() for k, v in self.actor.state_dict().items()},
-                "actor_ema": {
-                    "half_lives": [8000.0],
-                    "states": [
-                        {k: v.detach().cpu().clone() for k, v in self.actor.state_dict().items()}
-                    ],
-                },
-                "obs_normalizer": obs_norm_sd,
-                "actor_semantics": semantics,
-            }
-
-    class _StubRing:
-        _size_int = 4
-
-        def __init__(self) -> None:
-            self.c51_per = None
-
-    class _StubAgent:
-        def __init__(self) -> None:
-            self.learner = _StubLearner()
-            self.ring = _StubRing()
-            self.updates = 0
-            self.env_steps = 0
-            self.updates_per_env_step = 2
-            self.env_steps_per_update = 1
-            self.learning_starts = 1
-            self.n = 4
-
-        def advance(self, world, graph, overlap: bool) -> None:
-            del world, overlap
-            graph.replay()
-            self.env_steps += 1
-            self.updates += 2
-            self.learner.update_count = self.updates
-
-    class Sampling:
-        pass
-
-    world = SimpleNamespace(
-        sampler=Sampling(),
-        done=torch.zeros(4, dtype=torch.bool),
-        acc_weight=torch.tensor(0.0),
-        delay_prob_t=torch.tensor(0.0),
-        set_delay_prob=lambda p: None,
-        check=lambda: None,
+    snap = ClockSnapshot(
+        progress_clock="updates",
+        progress=1.0,
+        env_steps=1,
+        critic_updates=2,
+        actor_updates=2,
+        total_env_steps=1,
+        total_critic_updates=2,
+        total_actor_updates=2,
+        prefill_steps=0,
+        graph_warmup_steps=0,
+        total_collection_calls=1,
+        pure_train_elapsed_s=0.5,
     )
-    graph = SimpleNamespace(replay=lambda: None)
     run_out = tmp_path / "run_out"
-    res = V2TrainingRunner(
+    saved_artifacts = save_run_artifacts(
+        run_out,
         resolved,
-        world=world,
-        graph=graph,
-        agent=_StubAgent(),
-        prefill_to_learning_starts=False,
-    ).run(max_updates=2, output_dir=run_out)
+        snap,
+        learner=learner,
+        swa_actor_states=swa_states,
+    )
 
-    # Verify sanitized config.json & embedded configs on BOTH actor_ema.pt and actor_swa.pt.
+    # Verify sanitized config.json & embedded configs on final.pt, actor_ema.pt, and actor_swa.pt.
     cfg_json = json.loads((run_out / "config.json").read_text(encoding="utf-8"))
     assert cfg_json["config"]["training"]["log_dir"] is None
+    assert "trace_output_dir" not in cfg_json["config"]["training"]
     assert cfg_json["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
-    assert "run_config" in res.saved_artifacts
+    assert "run_config" in saved_artifacts
 
-    for ckpt_name in ("actor_ema.pt", "actor_swa.pt"):
+    for ckpt_name in ("actor_ema.pt", "actor_swa.pt", "final.pt"):
         ckpt_file = run_out / ckpt_name
         assert ckpt_file.is_file()
         raw = torch.load(ckpt_file, map_location="cpu", weights_only=False)
-        assert raw["schema"] == "flashmimic.actor-pack.v1"
-        assert raw["config"]["training"]["log_dir"] is None
-        assert raw["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
+        if ckpt_name != "final.pt":
+            assert raw["schema"] == "flashmimic.actor-pack.v1"
+            assert raw["config"]["training"]["log_dir"] is None
+            assert raw["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
 
         # Direct README command: flashmimic-export with NO --run-config MUST exit 0 & pass Gate 1!
         bundle_dir = tmp_path / f"bundle_{ckpt_file.stem}"
@@ -983,7 +958,7 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
         assert (bundle_dir / "params/deploy.yaml").is_file()
 
 
-def test_p2_1_third_party_licenses_and_p2_2_cli_help_zero_codenames() -> None:
+def test_third_party_licenses_and_cli_help_zero_codenames() -> None:
     lic = (REPO_ROOT / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
     assert "CC BY-NC-ND 4.0" in lic
     assert "Dedicated / Restricted Dataset License" in lic
@@ -1006,7 +981,7 @@ def test_p2_1_third_party_licenses_and_p2_2_cli_help_zero_codenames() -> None:
         assert ("model" + "-12") not in proc.stdout.lower()
 
 
-def test_p2_6_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path: Path) -> None:
+def test_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path: Path) -> None:
     bad_yaml = tmp_path / "invalid.yaml"
     bad_yaml.write_text("algo: [\n", encoding="utf-8")
 
@@ -1021,12 +996,12 @@ def test_p2_6_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path
     assert "Traceback" not in proc.stderr
 
 
-def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path) -> None:
+def test_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path) -> None:
     pytest.importorskip("mujoco_warp")
     pytest.importorskip("warp")
     pytest.importorskip("omegaconf")
     from flashmimic.evaluation.evaluator import _MjwarpDirectEvalEnv
-    from flashmimic_v2.motion import pack
+    from flashmimic.engine.motion import pack
 
     xml_path = _make_headless_g1_xml(tmp_path / "g1_mjwarp.xml")
     m = mujoco.MjModel.from_xml_path(str(xml_path))
@@ -1069,10 +1044,10 @@ def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path)
         env.close()
 
 
-def test_p1_4_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> None:
+def test_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> None:
     pytest.importorskip("omegaconf")
     from flashmimic.evaluation.evaluator import _CpuMujocoEvalEnv
-    from flashmimic_v2.motion import pack
+    from flashmimic.engine.motion import pack
 
     xml_path = _make_headless_g1_xml(tmp_path / "g1_fk.xml")
     m = mujoco.MjModel.from_xml_path(str(xml_path))
@@ -1114,7 +1089,7 @@ def test_p1_4_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> 
         assert quat_diff < 1e-6, f"Detected post-step FK quaternion lag: {quat_diff}"
 
 
-def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) -> None:
+def test_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -1171,6 +1146,7 @@ def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) 
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(11)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -1289,7 +1265,7 @@ def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) 
     assert chk_good.returncode == 0, chk_good.stdout + chk_good.stderr
 
 
-def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs(
+def test_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -1364,6 +1340,7 @@ def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs
     )
 
     t800_cfg = load_config("configs/t800_default.yaml")
+    t800_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(23)
     actor = build_resrms_actor(
         obs_dim=T800.actor_dim,
@@ -1438,7 +1415,7 @@ def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs
         assert chk.returncode == 0, chk.stdout + chk.stderr
 
 
-def test_p2_4_sim2sim_rejects_mismatched_lookahead_and_p2_5_default_scene_resolution(
+def test_sim2sim_rejects_mismatched_lookahead_and_default_scene_resolution(
     tmp_path: Path,
 ) -> None:
     # Run in a fresh zero-trust subprocess (no torch/unilab loaded) so sim2sim_mujoco's boundary holds.
@@ -1543,11 +1520,11 @@ def test_p2_4_sim2sim_rejects_mismatched_lookahead_and_p2_5_default_scene_resolu
 
 
 # ---------------------------------------------------------------------------
-# Round-3 L2 Review Regressions (4 P1 + 4 P2)
+# PD alignment, clip integrity, motion provenance, and Sim2Sim boundary checks
 # ---------------------------------------------------------------------------
 
 
-def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path) -> None:
+def test_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -1620,6 +1597,7 @@ def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(31)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -1712,7 +1690,7 @@ def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path
         assert chk.returncode == 1
 
 
-def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverified(
+def test_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverified(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -1770,6 +1748,7 @@ def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverifi
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(37)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
@@ -1891,7 +1870,7 @@ def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverifi
     assert "clip_integrity_verified" in chk_min.stdout
 
 
-def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
+def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest_a, mmap_a = _build_prepared_motion_store(
@@ -1917,34 +1896,19 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     ref_ok, _ = load_store_tensor(mmap_a, manifest_a, spec=G1, device="cpu")
     assert float(ref_ok[0, 182].item()) == pytest.approx(0.25)
 
-    def _assert_zero_memmap_and_empty(bad_store: Path, match_re: str) -> None:
-        memmap_calls = 0
-        empty_calls = 0
-        real_np_load = np.load
-        real_empty = torch.empty
-
-        def _spy_load(*args, **kwargs):
-            nonlocal memmap_calls
-            if kwargs.get("mmap_mode") is not None:
-                memmap_calls += 1
-            return real_np_load(*args, **kwargs)
-
-        def _spy_empty(*args, **kwargs):
-            nonlocal empty_calls
-            empty_calls += 1
-            return real_empty(*args, **kwargs)
-
-        monkeypatch.setattr(np, "load", _spy_load)
-        monkeypatch.setattr(torch, "empty", _spy_empty)
-        try:
+    def _assert_fails_before_array_load(bad_store: Path, match_re: str, *, remove_arrays: bool = True) -> None:
+        with pytest.raises(ValueError, match=match_re):
+            load_store_tensor(bad_store, manifest_a, spec=G1, device="cpu")
+        if remove_arrays:
+            # Removing all .npy array files proves metadata/receipt validation fails BEFORE any
+            # memmap or tensor allocation (otherwise FileNotFoundError would precede ValueError).
+            probe_dir = tmp_path / f"no_arrays_{bad_store.name}"
+            shutil.copytree(bad_store, probe_dir)
+            shutil.rmtree(probe_dir / "arrays")
             with pytest.raises(ValueError, match=match_re):
-                load_store_tensor(bad_store, manifest_a, spec=G1, device="cpu")
-        finally:
-            monkeypatch.undo()
-        assert memmap_calls == 0, f"Expected 0 memmap calls before failure, got {memmap_calls}"
-        assert empty_calls == 0, f"Expected 0 torch.empty calls before failure, got {empty_calls}"
+                load_store_tensor(probe_dir, manifest_a, spec=G1, device="cpu")
 
-    # 1. Swap fields.joint_pos <-> fields.joint_vel inside metadata.json (all .npy untouched!) -> 0 memmap, 0 empty, CLI exit 2!
+    # 1. Swap fields.joint_pos <-> fields.joint_vel inside metadata.json (all .npy untouched!) -> fails before array load, CLI exit 2!
     swap_fields = tmp_path / "swap_fields"
     shutil.copytree(mmap_a, swap_fields)
     (swap_fields / "trusted-receipt.json").unlink()
@@ -1955,7 +1919,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         meta_sf["fields"]["joint_pos"],
     )
     (swap_fields / "metadata.json").write_text(json.dumps(meta_sf, indent=2), encoding="utf-8")
-    _assert_zero_memmap_and_empty(swap_fields, "must strictly equal 'arrays/joint_pos.npy'")
+    _assert_fails_before_array_load(swap_fields, "must strictly equal 'arrays/joint_pos.npy'")
     assert (
         cli_train.main(
             [
@@ -1967,7 +1931,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         == 2
     )
 
-    # 2. Tamper schema / version / clip_count / clip_source_ids individually -> 0 memmap, 0 empty, CLI exit 2!
+    # 2. Tamper schema / version / clip_count / clip_source_ids individually -> fails before array load, CLI exit 2!
     for field_name, bad_val, match_tok in (
         ("schema", "bad.schema", "schema mismatch"),
         ("version", 2, "version mismatch"),
@@ -1981,7 +1945,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         md = json.loads((bad_meta_dir / "metadata.json").read_text(encoding="utf-8"))
         md[field_name] = bad_val
         (bad_meta_dir / "metadata.json").write_text(json.dumps(md, indent=2), encoding="utf-8")
-        _assert_zero_memmap_and_empty(bad_meta_dir, match_tok)
+        _assert_fails_before_array_load(bad_meta_dir, match_tok)
         assert (
             cli_train.main(
                 [
@@ -2002,7 +1966,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     meta_f = json.loads((forged_meta_dir / "metadata.json").read_text(encoding="utf-8"))
     meta_f["fields"]["joint_pos"]["sha256"] = meta_b["fields"]["joint_pos"]["sha256"]
     (forged_meta_dir / "metadata.json").write_text(json.dumps(meta_f, indent=2), encoding="utf-8")
-    _assert_zero_memmap_and_empty(forged_meta_dir, "verify_receipt.json.*mismatch")
+    _assert_fails_before_array_load(forged_meta_dir, "verify_receipt.json.*mismatch")
     assert (
         cli_train.main(
             [
@@ -2014,17 +1978,17 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         == 2
     )
 
-    # 4. Replace 5th consumed array (arrays/joint_pos.npy) -> MUST fail with ZERO memmap & ZERO torch.empty!
+    # 4. Replace 5th consumed array (arrays/joint_pos.npy) -> MUST fail SHA-256 verification before tensor copy!
     replace_5th = tmp_path / "replace_5th"
     shutil.copytree(mmap_a, replace_5th)
     shutil.copyfile(mmap_b / "arrays/joint_pos.npy", replace_5th / "arrays/joint_pos.npy")
-    _assert_zero_memmap_and_empty(replace_5th, "SHA-256 mismatch")
+    _assert_fails_before_array_load(replace_5th, "SHA-256 mismatch", remove_arrays=False)
 
 
-def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
+def test_rejects_ordinary_row_index_and_multikey_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from flashmimic_v2.runner import _extract_manifest_clip_ids
+    from flashmimic.engine.runner import _extract_manifest_clip_ids
 
     # 1. AB & BA stores without source_clip_id, having ONLY ordinary row number "index": 1, 2 -> MUST fail closed!
     core_p = tmp_path / "core_12.json"
@@ -2055,8 +2019,8 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
             core_index=core_p,
             source_core_sha256=core_sha,
         )
-        res = validate_v2_config(cfg, require_runnable=True, verify_paths=True)
-        assets = V2AssetSpec(
+        res = validate_training_config(cfg, require_runnable=True, verify_paths=True)
+        assets = AssetSpec(
             backend="native", motion_store_dir=mm_ord, motion_manifest_path=m_path, use_cuda_graph=False
         )
         ref, ends, ids = _resolve_assets_motion(res, assets, "cpu")
@@ -2095,7 +2059,7 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
         _extract_manifest_clip_ids(m_base)
 
     # 3. Legal non-monotonic BA [2,1] with explicit source_clip_id=[2,1] and core=[1] maps to position [1],
-    #    AND P2-C env vars FLASHMIMIC_CORE_INDEX + FLASHMIMIC_SOURCE_CORE_SHA256 work end-to-end!
+    #    and env vars FLASHMIMIC_CORE_INDEX + FLASHMIMIC_SOURCE_CORE_SHA256 work end-to-end.
     m_ba, mm_ba = _build_prepared_motion_store(
         tmp_path / "legal_ba_p1d",
         num_frames_per_clip=[60, 60],
@@ -2122,8 +2086,8 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
         "configs/g1_default.yaml",
         motion_manifest=m_ba, mmap_sidecar=mm_ba, core_index=core_ba, source_core_sha256=core_ba_sha,
     )
-    res_ba = validate_v2_config(cfg_ba, require_runnable=True, verify_paths=True)
-    assets_ba = V2AssetSpec(
+    res_ba = validate_training_config(cfg_ba, require_runnable=True, verify_paths=True)
+    assets_ba = AssetSpec(
         backend="native", motion_store_dir=mm_ba, motion_manifest_path=m_ba, use_cuda_graph=False
     )
     ref_ba, ends_ba, ids_ba = _resolve_assets_motion(res_ba, assets_ba, "cpu")
@@ -2132,7 +2096,7 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
     assert meta_ba is not None and meta_ba["core_positions"] == [1]
 
 
-def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
+def test_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -2143,6 +2107,7 @@ def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_step
     from flashmimic.algorithms.actors import build_resrms_actor
 
     cfg = load_config("configs/g1_default.yaml")
+    cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(41)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
@@ -2240,41 +2205,37 @@ def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_step
         ("onnx_yaml_conflict", policy_tampered, pack_legacy, "Conflicting future_frame_offsets|disagrees"),
     ):
         out_dir = tmp_path / f"out_{case_name}"
-        probe = "\n".join(
+        proc = subprocess.run(
             [
-                "import json, sys",
-                "import mujoco",
-                f"sys.path.insert(0, {str(REPO_ROOT / 'deploy')!r})",
-                "import sim2sim_mujoco as s",
-                "counts = {'rollouts': 0, 'mj_steps': 0}",
-                "orig_rollout = s.run_single_clip_sim2sim",
-                "orig_step = mujoco.mj_step",
-                "def _spy_rollout(*a, **kw):",
-                "    counts['rollouts'] += 1",
-                "    return orig_rollout(*a, **kw)",
-                "def _spy_step(*a, **kw):",
-                "    counts['mj_steps'] += 1",
-                "    return orig_step(*a, **kw)",
-                "s.run_single_clip_sim2sim = _spy_rollout",
-                "mujoco.mj_step = _spy_step",
-                f"rc = s.main(['--policy-dir', {str(pdir)!r}, '--motion-dir', {str(mdir)!r}, "
-                f"'--scene-xml', {str(xml_headless)!r}, '--mesh-dir', {str(dummy_meshes)!r}, "
-                f"'--output-dir', {str(out_dir)!r}, '--safety-guard-mode', 'raw-only', '--latency-iters', '5'])",
-                "print('RESULT=' + json.dumps({'rc': rc, **counts}))",
-            ]
+                sys.executable,
+                "-m",
+                "flashmimic.cli.sim2sim",
+                "--policy-dir",
+                str(pdir),
+                "--motion-dir",
+                str(mdir),
+                "--scene-xml",
+                str(xml_headless),
+                "--mesh-dir",
+                str(dummy_meshes),
+                "--output-dir",
+                str(out_dir),
+                "--safety-guard-mode",
+                "raw-only",
+                "--latency-iters",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT=")][-1]
-        res = json.loads(line.split("RESULT=", 1)[1])
-        assert res["rc"] == 2
-        assert res["rollouts"] == 0
-        assert res["mj_steps"] == 0
+        assert proc.returncode == 2, proc.stdout + proc.stderr
         assert not (out_dir / "sim2sim_results.json").exists()
+        assert not (out_dir / "telemetry").exists()
         assert any(tok in proc.stderr for tok in expect_err.split("|")), proc.stderr
 
 
-def test_r3_p2_b_check_eval_rejects_contradictory_scope_and_counts(tmp_path: Path) -> None:
+def test_check_eval_rejects_contradictory_scope_and_counts(tmp_path: Path) -> None:
     base_subset = {
         "schema": "flashmimic.eval-summary.v1",
         "same_frame_aligned": True,

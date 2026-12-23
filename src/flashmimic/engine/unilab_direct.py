@@ -1,11 +1,11 @@
-"""Zero-overhead UniLab TorchEnv Direct wrapper over FlashMimic v2 & unisim MjwarpBackend.
+"""Zero-overhead UniLab TorchEnv Direct wrapper over FlashMimic & unisim MjwarpBackend.
 
 Design goals:
   1. Subclass ``unilab.base.torch_env.TorchEnv`` (``unilab==1.7.0``) backed by a real
      ``unisim`` ``MjwarpBackend`` (``unisim-core==2.11.1``), exposing the standard
      UniLab contract (``step``, ``reset``, ``obs_groups``, ``obs_groups_spec``,
      ``num_envs``, ``device``, ``action_space``, ``observation_space``, ``state``,
-     ``close``) and optional ``unilab.tasks`` registry entry points.
+     ``close``) and ``unilab.tasks`` registry entry points.
   2. Override ``step()`` and ``reset()`` to bypass default ``TorchEnv._step()``
      host-side overhead and CPU-GPU synchronization points (``PhaseTimer``,
      ``done.any()``, ``torch.nonzero(done)``, and per-step ``poll_finite_validation``
@@ -13,7 +13,7 @@ Design goals:
   3. Capture the entire policy step (action decode + 4x MJWarp physics + fused
      contacts/obs/rewards/critic + masked autoreset + scalar reward/terminated
      publication) into static-shape CUDA Graphs through ``unisim``'s public
-     ``backend.torch_graph_capture_scope(...)`` while preserving ``S3d`` dual-stream
+     ``backend.torch_graph_capture_scope(...)`` while preserving dual-stream
      overlap with ``FlashSAC``.
   4. Isolate every remaining private ``unisim`` attribute access and ``TorchEnv``
      bypass in ``_UnisimMjwarpDirectAdapter`` with ``UPSTREAM-PROPOSAL-HOOK`` markers
@@ -49,9 +49,9 @@ from flashmimic.robots import G1, T800, RobotSpec, from_cfg
 from .motion import load_store_tensor
 from .sim import TrainingEngine, _require_mj_mjw_version, extract_drive, prepare_mjcf_xml
 
-DIRECT_G1_TASK_NAME = "FlashMimicV2DirectG1Tracking"
-DIRECT_T800_TASK_NAME = "FlashMimicV2DirectT800Tracking"
-__unilab_registry_modules__ = ("flashmimic_v2.unilab_direct",)
+DIRECT_G1_TASK_NAME = "FlashMimicDirectG1Tracking"
+DIRECT_T800_TASK_NAME = "FlashMimicDirectT800Tracking"
+__unilab_registry_modules__ = ("flashmimic.engine.unilab_direct",)
 
 
 @dataclass(frozen=True)
@@ -135,7 +135,7 @@ def _materialize_prepared_mjcf(
     spec: RobotSpec | None = None,
     cache_root: Path | None = None,
 ) -> tuple[Path, RobotSpec]:
-    """Write a prepared single-file MJCF matching ``flashmimic_v2.sim.model()`` for ``unisim``."""
+    """Write a prepared single-file MJCF matching ``flashmimic.engine.sim.model()`` for ``unisim``."""
     xml_str, resolved_spec = prepare_mjcf_xml(
         xml,
         action_cfg,
@@ -157,7 +157,7 @@ def _materialize_prepared_mjcf(
     payload = xml_str.encode("utf-8")
     digest = hashlib.sha256(payload).hexdigest()[:20]
     base = cache_root or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    out_dir = base / "flashmimic_v2_direct" / digest
+    out_dir = base / "flashmimic_direct" / digest
     out_dir.mkdir(parents=True, exist_ok=True)
     target = out_dir / "scene_prepared.xml"
     if not target.exists():
@@ -171,7 +171,7 @@ def _materialize_prepared_mjcf(
 class _DirectStepGraphs:
     """Two-variant static CUDA Graph selector captured via ``backend.torch_graph_capture_scope``."""
 
-    def __init__(self, env: "FlashMimicV2DirectEnv", capture_scope: Callable[..., Any]):
+    def __init__(self, env: "FlashMimicDirectEnv", capture_scope: Callable[..., Any]):
         self._sampler = env.world.sampler
         self.normal = env.world._capture(
             lambda: env._direct_step_body(False), capture_scope=capture_scope
@@ -189,10 +189,10 @@ class _StepGraphProxy:
     """Expose ``direct_env.step(direct_env.action_buffer)`` under a ``.replay()`` handle.
 
     Lets ``FlashSAC.advance(env.world, env.as_step_graph_proxy(), overlap=True)`` route
-    every single S3d overlapped training step through ``FlashMimicV2DirectEnv.step()``.
+    every overlapped training step through ``FlashMimicDirectEnv.step()``.
     """
 
-    def __init__(self, env: "FlashMimicV2DirectEnv"):
+    def __init__(self, env: "FlashMimicDirectEnv"):
         self._env = env
 
     def replay(self) -> None:
@@ -200,8 +200,8 @@ class _StepGraphProxy:
 
 
 @dataclass
-class FlashMimicV2DirectEnvCfg(EnvCfg):
-    """Configuration for ``FlashMimicV2DirectEnv``."""
+class FlashMimicDirectEnvCfg(EnvCfg):
+    """Configuration for ``FlashMimicDirectEnv``."""
 
     sim_dt: float = 0.005
     ctrl_dt: float = 0.02
@@ -227,7 +227,7 @@ class FlashMimicV2DirectEnvCfg(EnvCfg):
     pre_capture_check: Callable[[Any], None] | None = None
 
 
-def _resolve_run_config(cfg: FlashMimicV2DirectEnvCfg) -> dict[str, Any]:
+def _resolve_run_config(cfg: FlashMimicDirectEnvCfg) -> dict[str, Any]:
     raw = cfg.run_config
     if raw is None:
         from flashmimic.config import load_config
@@ -249,23 +249,63 @@ def _resolve_run_config(cfg: FlashMimicV2DirectEnvCfg) -> dict[str, Any]:
 
 
 def _resolve_motion_tensors(
-    cfg: FlashMimicV2DirectEnvCfg, spec: RobotSpec, device: torch.device
+    cfg: FlashMimicDirectEnvCfg,
+    spec: RobotSpec,
+    device: torch.device,
+    *,
+    run_cfg: dict[str, Any] | None = None,
 ) -> tuple[torch.Tensor, np.ndarray]:
-    if cfg.motion_ref is not None and cfg.motion_ends is not None:
-        ref = cfg.motion_ref.to(device=device, dtype=torch.float32).contiguous()
-        ends = np.asarray(cfg.motion_ends, dtype=np.int64)
-        return ref, ends
-    if cfg.motion_store_dir is not None and cfg.motion_manifest_path is not None:
-        return load_store_tensor(
-            cfg.motion_store_dir, cfg.motion_manifest_path, spec=spec, device=device
-        )
-    raise ValueError(
-        "FlashMimicV2DirectEnvCfg requires either (motion_ref, motion_ends) "
-        "or (motion_store_dir, motion_manifest_path)"
+    from flashmimic.tasks.pinned_motion_table import (
+        MOTION_TABLE_STORAGE_CPU_PINNED,
+        normalize_motion_table_storage,
     )
 
+    raw_storage = None
+    if run_cfg is not None:
+        mp_storage = (
+            run_cfg.get("env", {})
+            .get("commands", {})
+            .get("motion", {})
+            .get("params", {})
+            .get("motion_table_storage")
+        )
+        fm_storage = (
+            run_cfg.get("flashmimic", {}).get("motion_table_storage")
+            if isinstance(run_cfg.get("flashmimic"), dict)
+            else None
+        )
+        if mp_storage is not None and fm_storage is not None:
+            if normalize_motion_table_storage(mp_storage) != normalize_motion_table_storage(fm_storage):
+                raise ValueError(
+                    f"Conflicting motion_table_storage: flashmimic={fm_storage!r} vs "
+                    f"env.commands.motion.params={mp_storage!r}"
+                )
+        raw_storage = fm_storage if fm_storage is not None else mp_storage
+    storage_mode = normalize_motion_table_storage(raw_storage)
+    use_cpu_pinned = storage_mode == MOTION_TABLE_STORAGE_CPU_PINNED and device.type == "cuda"
+    ref_device = torch.device("cpu") if use_cpu_pinned else device
+    if cfg.motion_ref is not None and cfg.motion_ends is not None:
+        raw_ref = cfg.motion_ref
+        if raw_ref.device == ref_device and raw_ref.dtype == torch.float32 and raw_ref.is_contiguous():
+            ref = raw_ref
+        else:
+            ref = raw_ref.to(device=ref_device, dtype=torch.float32).contiguous()
+        ends = np.asarray(cfg.motion_ends, dtype=np.int64)
+    elif cfg.motion_store_dir is not None and cfg.motion_manifest_path is not None:
+        # Leave host tables unpinned here; Engine owns in-place cudaHostRegister(Mapped)
+        # so no duplicate host allocation or double CUDA registration occurs.
+        ref, ends = load_store_tensor(
+            cfg.motion_store_dir, cfg.motion_manifest_path, spec=spec, device=ref_device
+        )
+    else:
+        raise ValueError(
+            "FlashMimicDirectEnvCfg requires either (motion_ref, motion_ends) "
+            "or (motion_store_dir, motion_manifest_path)"
+        )
+    return ref, ends
 
-class FlashMimicV2DirectEnv(TorchEnv):
+
+class FlashMimicDirectEnv(TorchEnv):
     """Thin zero-overhead UniLab ``TorchEnv`` Direct wrapper over ``TrainingEngine``.
 
     Inherits ``unilab.base.torch_env.TorchEnv`` and binds zero-copy to an ``unisim``
@@ -276,7 +316,7 @@ class FlashMimicV2DirectEnv(TorchEnv):
 
     def __init__(
         self,
-        cfg: FlashMimicV2DirectEnvCfg,
+        cfg: FlashMimicDirectEnvCfg,
         backend: SimBackend,
         num_envs: int,
         *,
@@ -305,10 +345,16 @@ class FlashMimicV2DirectEnv(TorchEnv):
         )
 
         drive = extract_drive(handles.cpu_model, self._run_cfg["env"]["actions"]["joint_pos"], spec=spec)
+        if ref.dtype == torch.float32 and ref.is_contiguous() and (ref.device.type == "cpu" or ref.device == self.device):
+            target_ref = ref
+        else:
+            target_ref = ref.to(dtype=torch.float32).contiguous()
+            if target_ref.device.type != "cpu" and target_ref.device != self.device:
+                target_ref = target_ref.to(device=self.device)
         self.world = TrainingEngine(
             handles.cpu_model,
             drive,
-            ref.to(device=self.device, dtype=torch.float32).contiguous(),
+            target_ref,
             np.asarray(ends, dtype=np.int64),
             self._run_cfg,
             fast_env=bool(cfg.fast_env),
@@ -317,6 +363,7 @@ class FlashMimicV2DirectEnv(TorchEnv):
             spec=spec,
             device_model=handles.device_model,
             device_data=handles.device_data,
+            device=self.device,
         )
         self._units_ptr = int(self.world.units.data_ptr())
         self._obs_groups_spec = {"obs": int(self.world.obs_dim), "critic": int(self.world.critic_dim)}
@@ -510,18 +557,20 @@ class FlashMimicV2DirectEnv(TorchEnv):
         self._step_graphs = None
         if hasattr(self.world, "_ext_captures"):
             self.world._ext_captures.clear()
+        if hasattr(self.world, "close"):
+            self.world.close()
         super().close()
 
 
 def make_direct_env(
-    cfg: FlashMimicV2DirectEnvCfg,
+    cfg: FlashMimicDirectEnvCfg,
     *,
     num_envs: int = 1,
     backend_type: str = "mjwarp",
-) -> FlashMimicV2DirectEnv:
-    """Construct a ``FlashMimicV2DirectEnv`` backed by ``unisim`` ``MjwarpBackend``."""
+) -> FlashMimicDirectEnv:
+    """Construct a ``FlashMimicDirectEnv`` backed by ``unisim`` ``MjwarpBackend``."""
     if backend_type != "mjwarp":
-        raise ValueError(f"FlashMimicV2DirectEnv supports backend_type='mjwarp', got {backend_type!r}")
+        raise ValueError(f"FlashMimicDirectEnv supports backend_type='mjwarp', got {backend_type!r}")
     _require_mj_mjw_version()
     wp.init()
 
@@ -572,8 +621,8 @@ def make_direct_env(
     )
     try:
         device = torch.device("cuda", torch.cuda.current_device())
-        ref, ends = _resolve_motion_tensors(cfg, spec, device)
-        return FlashMimicV2DirectEnv(
+        ref, ends = _resolve_motion_tensors(cfg, spec, device, run_cfg=run_cfg)
+        return FlashMimicDirectEnv(
             cfg,
             backend,
             int(num_envs),
@@ -590,7 +639,7 @@ def make_direct_env(
 
 
 def register_direct_tasks() -> None:
-    """Idempotently register FlashMimic v2 Direct tasks in ``unilab.base.registry``."""
+    """Idempotently register FlashMimic Direct tasks in ``unilab.base.registry``."""
     for name, robot_name in (
         (DIRECT_G1_TASK_NAME, G1.name),
         (DIRECT_T800_TASK_NAME, T800.name),
@@ -598,7 +647,7 @@ def register_direct_tasks() -> None:
         if not registry.contains(name):
             registry.register_env_config(
                 name,
-                lambda r=robot_name: FlashMimicV2DirectEnvCfg(robot=r),
+                lambda r=robot_name: FlashMimicDirectEnvCfg(robot=r),
             )
             registry.register_env(name, make_direct_env, sim_backend="mjwarp")
 

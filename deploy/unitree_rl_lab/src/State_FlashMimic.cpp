@@ -44,6 +44,16 @@ std::array<float, N> yaml_to_array_strict(
     return out;
 }
 
+float yaml_to_finite_float(const YAML::Node& node, const char* field_name)
+{
+    const float val = node.as<float>();
+    if (!std::isfinite(val)) {
+        throw std::runtime_error(
+            std::string("State_FlashMimic deploy.yaml field '") + field_name + "' must be finite");
+    }
+    return val;
+}
+
 std::string make_timestamp_slug()
 {
     const auto now = std::chrono::system_clock::now();
@@ -75,9 +85,21 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
     const YAML::Node deploy_cfg = YAML::LoadFile((policy_dir / "params" / "deploy.yaml").string());
     load_decoder_params_from_yaml(deploy_cfg);
 
+    const double max_lead_in_s =
+        static_cast<double>(flashmimic::kMaxLeadInSteps) * static_cast<double>(step_dt_);
     if (cfg["lead_in_duration_s"]) {
-        lead_in_duration_s_ = std::max(0.0f, cfg["lead_in_duration_s"].as<float>());
+        const float raw_lead_in = yaml_to_finite_float(cfg["lead_in_duration_s"], "lead_in_duration_s");
+        if (raw_lead_in < 0.0f || static_cast<double>(raw_lead_in) > max_lead_in_s) {
+            throw std::runtime_error(
+                "State_FlashMimic 'lead_in_duration_s' must be in [0, " +
+                std::to_string(max_lead_in_s) + "]");
+        }
+        lead_in_duration_s_ = raw_lead_in;
     } else {
+        if (motion_pack_.safe_lead_in_frames() > flashmimic::kMaxLeadInSteps) {
+            throw std::runtime_error(
+                "State_FlashMimic motion pack 'safe_lead_in_frames' exceeds kMaxLeadInSteps");
+        }
         lead_in_duration_s_ = static_cast<float>(motion_pack_.safe_lead_in_frames()) * step_dt_;
     }
 
@@ -116,9 +138,14 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
 
 void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cfg)
 {
-    step_dt_ = deploy_cfg["step_dt"] ? deploy_cfg["step_dt"].as<float>() : 0.02f;
-    if (!std::isfinite(step_dt_) || step_dt_ <= 0.0f) {
-        throw std::runtime_error("State_FlashMimic deploy.yaml 'step_dt' must be finite and positive");
+    step_dt_ = deploy_cfg["step_dt"]
+                   ? yaml_to_finite_float(deploy_cfg["step_dt"], "step_dt")
+                   : flashmimic::kExpectedControlDtS;
+    step_dt_ns_ = flashmimic::validate_step_dt_ns(step_dt_);
+    if (step_dt_ns_ <= 0) {
+        throw std::runtime_error(
+            "State_FlashMimic deploy.yaml 'step_dt' must be finite and within the 50 Hz control "
+            "contract (0.02 +/- 1e-4 s)");
     }
 
     decoder_params_.kp_sdk =
@@ -352,15 +379,42 @@ void State_FlashMimic::enter()
         target_q_sdk_ = init_safe.joint_pos_target_sdk;
     }
 
-    const uint32_t configured_lead_in_steps =
-        static_cast<uint32_t>(std::round(lead_in_duration_s_ / step_dt_));
+    const int64_t validated_dt_ns = flashmimic::validate_step_dt_ns(step_dt_);
+    if (validated_dt_ns <= 0) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Invalid step_dt={} violated 50 Hz timing contract; entering Passive.",
+            state_name_, step_dt_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+    const auto steady_dt =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(validated_dt_ns));
+    if (steady_dt <= std::chrono::steady_clock::duration::zero()) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Resolved non-positive steady_clock tick duration; entering Passive.",
+            state_name_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+
+    const double configured_steps_d =
+        std::round(static_cast<double>(lead_in_duration_s_) / static_cast<double>(step_dt_));
+    if (!std::isfinite(configured_steps_d) || configured_steps_d < 0.0 ||
+        configured_steps_d > static_cast<double>(flashmimic::kMaxLeadInSteps)) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Configured lead_in_duration_s={:.3f}s exceeds safe step bound; entering Passive.",
+            state_name_, lead_in_duration_s_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+    const uint32_t configured_lead_in_steps = static_cast<uint32_t>(configured_steps_d);
     telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + configured_lead_in_steps + 256);
 
     policy_thread_running_.store(true, std::memory_order_release);
-    policy_thread_ = std::thread([this, configured_lead_in_steps]() {
+    policy_thread_ = std::thread([this, configured_lead_in_steps, steady_dt]() {
         using clock = std::chrono::steady_clock;
-        const auto dt = std::chrono::duration_cast<clock::duration>(
-            std::chrono::duration<double>(step_dt_));
+        const auto dt = steady_dt;
         auto next_tick = clock::now() + dt;
 
         auto read_state = [&](std::array<float, 4>& quat_wxyz,
@@ -395,6 +449,13 @@ void State_FlashMimic::enter()
         }
         const uint32_t required_lead_in_steps =
             flashmimic::compute_safe_lead_in_steps(q0_start, q0_ref_sdk, step_dt_);
+        if (required_lead_in_steps == 0u) {
+            spdlog::error(
+                "[State_FlashMimic:{}] Non-finite startup pose or invalid timing prevented safe lead-in computation; entering Passive.",
+                state_name_);
+            fault_triggered_.store(true, std::memory_order_release);
+            return;
+        }
         const uint32_t lead_in_steps = std::max(configured_lead_in_steps, required_lead_in_steps);
 
         controller_->reset_safety_guard_state();

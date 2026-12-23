@@ -1,4 +1,4 @@
-"""机器人本体、策略与动作库共用的不可变布局。"""
+"""Immutable robot morphology, policy ABI, and motion-store layout specification."""
 from collections.abc import Sequence
 from dataclasses import dataclass
 from math import isfinite
@@ -63,7 +63,7 @@ class RobotSpec:
     efforts: tuple[float, ...] = ()
     yaw_limit: tuple[int, float, float] | None = None
     mirror_body_perm: tuple[int, ...] = (0, 4, 5, 6, 1, 2, 3, 7, 11, 12, 13, 8, 9, 10)
-    root_z_error: float = 0.25  # 固定评测协议的相对高度误差，单位 m
+    root_z_error: float = 0.25  # Relative root height failure threshold in meters
     joint_limits: tuple[tuple[float, float], ...] = ()
     # Single-source semantic & physical metadata (eliminates G1->robot string shims and DoF guessing)
     foot_bodies: tuple[str, ...] = ()

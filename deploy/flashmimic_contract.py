@@ -429,8 +429,8 @@ def extract_future_frame_offsets(
     params = motion.get("params", {}) if isinstance(motion, Mapping) else {}
     raw_offsets = params.get("future_frame_offsets") if isinstance(params, Mapping) else None
     dt = params.get("supermimic_goal_dt") if isinstance(params, Mapping) else None
-    if raw_offsets is None and isinstance(run_config.get("flashmimic_v2"), Mapping):
-        raw_offsets = run_config["flashmimic_v2"].get("future_frame_offsets")
+    if raw_offsets is None and isinstance(run_config.get("flashmimic"), Mapping):
+        raw_offsets = run_config["flashmimic"].get("future_frame_offsets")
     if raw_offsets is not None:
         if dt is not None and abs(float(dt) - 0.02) > 1e-9:
             raise ValueError(

@@ -10,7 +10,6 @@ preserve exact mathematical semantics with zero host synchronization.
 from __future__ import annotations
 
 import math
-import os
 from typing import Any
 
 import torch

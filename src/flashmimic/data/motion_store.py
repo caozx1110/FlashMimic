@@ -1,7 +1,7 @@
-"""官方数值适配器的 CPU 编排：独立 NPZ store、开发交集与可移植 mmap。
+"""CPU orchestration for motion-store preparation: NPZ archives, dev subsets, and portable mmaps.
 
-不实现插值/FK/速度计算；所有数值委托 official_robot / official_smpl。
-训练库只在全部片段成功且校验后发布 manifest，不修改任何旧数据。
+Delegates interpolation, forward kinematics, and velocities to ``robot_motions`` and
+``smpl_motions``. Publishes ``manifest.json`` only after all clips succeed and pass validation.
 """
 
 from __future__ import annotations
@@ -10,11 +10,11 @@ import argparse
 import ast
 import concurrent.futures
 import hashlib
+import importlib.metadata
 import json
 import multiprocessing
 import os
 from pathlib import Path
-import subprocess
 import time
 
 import numpy as np
@@ -57,18 +57,64 @@ def stat_identity(path):
     }
 
 
-def validate_manifest(manifest):
-    from .robot_motions import ROBOT_FIELD_SHAPES, TRACKED_BODIES
-    from flashmimic.tasks.constants import SONIC_JOINT_ORDER
+def package_provenance() -> dict[str, object]:
+    """Return wheel-safe FlashMimic package metadata and SHA-256 digests of the real data modules."""
+    import flashmimic
 
-    expected = ROBOT_FIELD_SHAPES | SMPL_SHAPES
+    try:
+        pkg_version = importlib.metadata.version("flashmimic")
+    except importlib.metadata.PackageNotFoundError:
+        pkg_version = getattr(flashmimic, "__version__", "unknown")
+
+    direct_url: dict[str, object] | None = None
+    try:
+        dist = importlib.metadata.distribution("flashmimic")
+        raw_du = dist.read_text("direct_url.json")
+        if raw_du:
+            parsed_du = json.loads(raw_du)
+            if isinstance(parsed_du, dict):
+                direct_url = parsed_du
+    except (importlib.metadata.PackageNotFoundError, OSError, json.JSONDecodeError):
+        direct_url = None
+
+    data_dir = Path(__file__).resolve().parent
+    module_names = ("motion_store.py", "robot_motions.py", "smpl_motions.py")
+    source_files = {name: sha(data_dir / name) for name in module_names if (data_dir / name).is_file()}
+    if len(source_files) != len(module_names):
+        missing = sorted(set(module_names) - set(source_files))
+        raise FileNotFoundError(f"Missing required data module(s) in {data_dir}: {missing}")
+    return {
+        "package": "flashmimic",
+        "version": pkg_version,
+        "materializer": "flashmimic.data.motion_store",
+        "direct_url": direct_url,
+        "source_files": source_files,
+    }
+
+
+def validate_manifest(manifest):
+    from flashmimic.robots import REGISTERED_ROBOT_SPECS
+    from .robot_motions import robot_field_shapes_for_spec
+
+    matched_spec = None
+    j_order = manifest.get("joint_order")
+    b_order = manifest.get("body_order")
+    for spec in REGISTERED_ROBOT_SPECS:
+        if j_order == list(spec.joints) and b_order == list(spec.bodies):
+            matched_spec = spec
+            break
+    if matched_spec is None:
+        raise ValueError(
+            "Invalid motion-store joint_order / body_order; expected a registered RobotSpec "
+            f"({', '.join(s.name for s in REGISTERED_ROBOT_SPECS)})"
+        )
+
+    expected = robot_field_shapes_for_spec(matched_spec) | SMPL_SHAPES
     fields = manifest.get("fields", [])
     if (
         manifest.get("schema") != "unilab.sonic.motion"
         or type(manifest.get("version")) is not int
         or manifest["version"] != 1
-        or manifest.get("joint_order") != list(SONIC_JOINT_ORDER)
-        or manifest.get("body_order") != list(TRACKED_BODIES)
         or len(fields) != len(expected)
         or {f.get("name") for f in fields} != set(expected)
         or any(
@@ -140,7 +186,7 @@ def validate_clip_archive(path, clip, shapes):
 
 
 def validate_selection(selection, official_root):
-    """从固定源码读取默认词，直接调用官方匹配函数，不复制匹配算法。"""
+    """Read upstream filter defaults from pinned source and call the upstream filter directly."""
     import importlib
     from .robot_motions import OFFICIAL_COMMIT
 
@@ -192,7 +238,7 @@ def validate_selection(selection, official_root):
 
 
 def bounded_results(pool, records, window):
-    """只预派有限片段，某片段失败后不继续把整库送入后台。"""
+    """Maintain a bounded in-flight window so a failing clip aborts submission promptly."""
     source = iter(enumerate(records))
     pending = {}
 
@@ -304,16 +350,13 @@ def build(args):
     output = Path(args.output).resolve()
     adapter = OfficialRobotAdapter(args.official_root, asset_root=args.asset_root)
     selection_audit = validate_selection(selection, args.official_root)
-    source_root = Path(__file__).resolve().parents[3]
-    source_commit = subprocess.check_output(
-        ["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True
-    ).strip()
+    prov = package_provenance()
     contract = {
         "schema": "sonic.official-store-build.v1",
         "selection": identity(selection_path),
         "csv_root": str(Path(args.csv_root).resolve()),
-        "source_commit": source_commit,
-        "source_files": {p.name: sha(p) for p in Path(__file__).parent.glob("official_*.py")},
+        "package_provenance": prov,
+        "source_files": prov["source_files"],
         "official": adapter.provenance(),
         "selection_audit": selection_audit,
         "count": len(records),
@@ -361,7 +404,7 @@ def build(args):
         ],
         "clips": clips,
         "metadata": {
-            "materializer": "flashmimic.data.official_store",
+            "materializer": "flashmimic.data.motion_store",
             "build_contract": identity(output / "build-contract.json"),
             "official_commit": selection["official_commit"],
             "source_count": len(clips),
@@ -525,7 +568,7 @@ def subset(args):
 
 
 def verify(args):
-    """独立读回逐片段 SHA/数值及可选 mmap，跨机拉取后也可执行。"""
+    """Independently verify per-clip SHA-256 digests, array values, and optional mmap sidecar."""
     manifest_path = Path(args.manifest).resolve()
     manifest = json.loads(manifest_path.read_text())
     shapes = validate_manifest(manifest)

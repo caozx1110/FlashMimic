@@ -95,11 +95,16 @@ def test_actor_forward_and_forward_actor_update_smoothness_parity() -> None:
             assert torch.isfinite(p.grad).all()
 
 
-def test_resolve_actor_builder_supports_canonical_and_legacy_suffixes() -> None:
+def test_resolve_actor_builder_requires_exact_canonical_name() -> None:
     assert resolve_actor_builder("flashmimic.algorithms.actors:build_resrms_actor") is build_resrms_actor
-    assert resolve_actor_builder("legacy_pkg.supermimic_actor:build_resrms_actor") is build_resrms_actor
-    assert resolve_actor_builder("build_resrms_actor") is build_resrms_actor
     assert resolve_actor_builder("flashmimic.algorithms.actors:build_actor") is build_actor
-    assert resolve_actor_builder("legacy_pkg.supermimic_actor:build_actor") is build_actor
-    with pytest.raises(ValueError, match="Unsupported actor builder"):
-        resolve_actor_builder("os:system")
+    for retired in (
+        ("flashmimic_" + "v2") + ".actors:build_resrms_actor",
+        "legacy_pkg.supermimic_actor:build_resrms_actor",
+        "legacy_pkg.supermimic_actor:build_actor",
+        "build_resrms_actor",
+        "flashmimic_typo.algorithms.actors:build_resrms_actor",
+        "os:system",
+    ):
+        with pytest.raises(ValueError, match="Unsupported actor builder"):
+            resolve_actor_builder(retired)

@@ -20,13 +20,17 @@ YAML configs and NumPy for .npz motion scanning.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
+import importlib
+import importlib.util
 import json
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -45,7 +49,7 @@ _ALLOWED_SAMPLERS = frozenset({
     "FlatTerrainMixedSampling",
 })
 _ALLOWED_TOP_KEYS = frozenset({
-    "flashmimic_v2", "algo", "env", "training", "reward",
+    "flashmimic", "algo", "env", "training", "reward",
     "action_overrides", "env_overrides", "critic_observations", "reward_overrides",
     "seeds", "schedule", "run", "config", "runtime", "contract_snapshot",
     "interactive", "viser",
@@ -70,12 +74,252 @@ _ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({
     "reference_velocity_feedforward", "robot", "scale", "simulate_action_latency",
     "use_default_offset",
 })
+_ALLOWED_TRAINING_KEYS = frozenset({
+    "task_name", "sim_backend", "use_amp", "log_dir", "log_root",
+    "log_interval", "replay_storage_dtype", "single_process_1g",
+})
+_ALLOWED_SINGLE_PROCESS_KEYS = frozenset({"overlap_streams"})
+_ALLOWED_RUNTIME_KEYS = frozenset({
+    "fast_param_ops",
+    "fast_learner",
+    "freeze_critic_in_actor",
+    "critic_half_predictor",
+    "fused_vector_c51",
+    "fused_learner_steps",
+})
+_ALLOWED_ENGINE_NAMES = frozenset({"flashmimic.engine"})
+_CANONICAL_ACTOR_BUILDERS = frozenset({
+    "flashmimic.algorithms.actors:build_resrms_actor",
+    "flashmimic.algorithms.actors:build_actor",
+})
+_CANONICAL_MIRROR_BUILDER = "flashmimic.algorithms.mirror:ReplayMirrorTransform"
+_CANONICAL_TASK_ROBOTS: dict[str, str] = {
+    "FlashMimicDirectG1Tracking": "g1_29dof",
+    "FlashMimicDirectT800Tracking": "engineai_t800_25dof",
+}
+_CANONICAL_TASK_NAMES = frozenset(_CANONICAL_TASK_ROBOTS.keys())
+_CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
+_VALID_TRITON_N_STEPS = frozenset({3})
+_CANONICAL_TARGET_ROOTS = frozenset({"flashmimic", "unilab", "unisim", "torch"})
+_RETIRED_TARGET_PREFIXES: tuple[str, ...] = (
+    "unilab.managers.",
+    "unilab.tasks.motion_tracking.common.manager_terms.",
+)
+_DOTTED_TARGET_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+(:[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*)?$"
+)
+_TARGET_KEY_NAMES = frozenset({"_target_", "func", "target"})
+
+
+def _ast_body_find_symbol(body: list[ast.stmt], symbol: str) -> ast.AST | None:
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+            return node
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == symbol:
+                    return node
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
+            return node
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (alias.asname or alias.name) == symbol:
+                    return node
+    return None
+
+
+def _ast_module_defines_symbol_path(source_path: Path, attrs: list[str]) -> bool:
+    if not attrs:
+        return False
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return False
+    node = _ast_body_find_symbol(tree.body, attrs[0])
+    if node is None:
+        return False
+    for attr in attrs[1:]:
+        if not isinstance(node, ast.ClassDef):
+            return False
+        node = _ast_body_find_symbol(node.body, attr)
+        if node is None:
+            return False
+    return True
+
+
+def _validate_dotted_target_value(value: str, path: str, errors: list[str]) -> None:
+    spec_str = value.strip()
+    if not _DOTTED_TARGET_RE.match(spec_str):
+        errors.append(f"Invalid dotted target syntax at {path}: {value!r}")
+        return
+    root_pkg = spec_str.split(".", 1)[0]
+    if root_pkg not in _CANONICAL_TARGET_ROOTS:
+        errors.append(
+            f"Non-canonical dotted target at {path}: {value!r} "
+            f"(root package must be one of {sorted(_CANONICAL_TARGET_ROOTS)})"
+        )
+        return
+    normalized = spec_str.replace(":", ".")
+    for retired_prefix in _RETIRED_TARGET_PREFIXES:
+        if normalized.startswith(retired_prefix):
+            errors.append(
+                f"Retired UniLab manager/noise target at {path}: {value!r} "
+                "(FlashMimic TorchEnv Direct uses canonical short term IDs only)"
+            )
+            return
+    if ":" in spec_str:
+        mod_name, attr_path = spec_str.split(":", 1)
+    else:
+        mod_name, attr_path = spec_str.rsplit(".", 1)
+    attrs = attr_path.split(".")
+    if not attrs or any(not part for part in attrs):
+        errors.append(f"Invalid empty segment in dotted target at {path}: {value!r}")
+        return
+
+    # Support source-checkout invocation without PYTHONPATH while preferring installed wheel.
+    added_src: str | None = None
+    if root_pkg == "flashmimic":
+        try:
+            has_pkg = importlib.util.find_spec("flashmimic") is not None
+        except (ModuleNotFoundError, ValueError):
+            has_pkg = False
+        if not has_pkg:
+            candidate_src = Path(__file__).resolve().parents[4] / "src"
+            if (candidate_src / "flashmimic" / "__init__.py").is_file():
+                added_src = str(candidate_src)
+                sys.path.insert(0, added_src)
+    try:
+        try:
+            mod_spec = importlib.util.find_spec(mod_name)
+        except (ModuleNotFoundError, ValueError):
+            mod_spec = None
+        if mod_spec is None:
+            errors.append(f"Nonexistent dotted target module at {path}: {value!r}")
+            return
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            origin = getattr(mod_spec, "origin", None)
+            if origin and origin.endswith(".py") and Path(origin).is_file():
+                if _ast_module_defines_symbol_path(Path(origin), attrs):
+                    return
+            errors.append(f"Unimportable or unverifiable dotted target at {path}: {value!r} ({exc})")
+            return
+        obj: Any = mod
+        for part in attrs:
+            if not hasattr(obj, part):
+                errors.append(f"Nonexistent dotted target symbol at {path}: {value!r}")
+                return
+            obj = getattr(obj, part)
+    finally:
+        if added_src is not None and added_src in sys.path:
+            sys.path.remove(added_src)
+
+
+def _validate_dotted_targets(cfg: Mapping[str, Any], errors: list[str]) -> None:
+    def _is_target_key(key: Any) -> bool:
+        if not isinstance(key, str):
+            return False
+        if key in _TARGET_KEY_NAMES:
+            return True
+        return key.rsplit(".", 1)[-1] in _TARGET_KEY_NAMES
+
+    def _walk(obj: Any, path: str = "") -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                child = f"{path}.{k}" if path else str(k)
+                if _is_target_key(k) and isinstance(v, str) and ("." in v or ":" in v):
+                    _validate_dotted_target_value(v, child, errors)
+                _walk(v, child)
+        elif isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(cfg)
+
+
+def _check_explicit_motion_param_conflicts(raw: Mapping[str, Any], errors: list[str]) -> None:
+    """Detect conflicts across ALL explicit declarations BEFORE merging/override expansion."""
+    docs: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
+    if isinstance(raw.get("config"), Mapping):
+        docs.append(("config.", raw["config"]))
+
+    def _collect(key: str) -> list[tuple[str, Any]]:
+        sources: list[tuple[str, Any]] = []
+        dotted = f"env.commands.motion.params.{key}"
+        for prefix, doc in docs:
+            fm = doc.get("flashmimic")
+            if isinstance(fm, Mapping) and fm.get(key) is not None:
+                sources.append((f"{prefix}flashmimic.{key}", fm[key]))
+            ov = doc.get("env_overrides")
+            if isinstance(ov, Mapping) and dotted in ov and ov[dotted] is not None:
+                sources.append((f"{prefix}env_overrides.{dotted}", ov[dotted]))
+            env_blk = doc.get("env")
+            if isinstance(env_blk, Mapping):
+                cmds = env_blk.get("commands")
+                mot = cmds.get("motion") if isinstance(cmds, Mapping) else None
+                mp = mot.get("params") if isinstance(mot, Mapping) else None
+                if isinstance(mp, Mapping) and key in mp and mp[key] is not None:
+                    sources.append((f"{prefix}env.commands.motion.params.{key}", mp[key]))
+            if key == "source_schedule_mode":
+                sched = doc.get("schedule")
+                if isinstance(sched, Mapping) and sched.get("sampler_schedule_mode") is not None:
+                    sources.append((f"{prefix}schedule.sampler_schedule_mode", sched["sampler_schedule_mode"]))
+        return sources
+
+    storage_sources = _collect("motion_table_storage")
+    if len(storage_sources) > 1:
+        norm = {str(v).strip().lower() for _, v in storage_sources}
+        if len(norm) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in storage_sources)
+            errors.append(f"Conflicting motion_table_storage declarations: {detail}")
+
+    offset_sources = _collect("future_frame_offsets")
+    if len(offset_sources) > 1:
+        norm_off = {tuple(v) if isinstance(v, (list, tuple)) else (v,) for _, v in offset_sources}
+        if len(norm_off) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in offset_sources)
+            errors.append(f"Conflicting future_frame_offsets declarations: {detail}")
+
+    mode_sources = _collect("source_schedule_mode")
+    if len(mode_sources) > 1:
+        norm_mode = {str(v) for _, v in mode_sources}
+        if len(norm_mode) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in mode_sources)
+            errors.append(f"Conflicting source_schedule_mode declarations: {detail}")
+
+    for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
+        delay_sources: list[tuple[str, Any]] = []
+        for prefix, doc in docs:
+            fm = doc.get("flashmimic")
+            if isinstance(fm, Mapping) and fm.get(dk) is not None:
+                delay_sources.append((f"{prefix}flashmimic.{dk}", fm[dk]))
+            ov = doc.get("env_overrides")
+            if isinstance(ov, Mapping) and f"env.{dk}" in ov and ov[f"env.{dk}"] is not None:
+                delay_sources.append((f"{prefix}env_overrides.env.{dk}", ov[f"env.{dk}"]))
+            env_blk = doc.get("env")
+            if isinstance(env_blk, Mapping) and dk in env_blk and env_blk[dk] is not None:
+                delay_sources.append((f"{prefix}env.{dk}", env_blk[dk]))
+        if len(delay_sources) > 1:
+            first = delay_sources[0][1]
+            conflict = False
+            for _, val in delay_sources[1:]:
+                if isinstance(first, (list, tuple)) or isinstance(val, (list, tuple)):
+                    if list(first) != list(val):
+                        conflict = True
+                        break
+                elif _is_real(first) and _is_real(val) and abs(float(first) - float(val)) > 1e-9:
+                    conflict = True
+                    break
+            if conflict:
+                detail = ", ".join(f"{src}={val!r}" for src, val in delay_sources)
+                errors.append(f"Conflicting {dk} declarations: {detail}")
 _ALLOWED_ENGINE_KEYS = frozenset({
     "robot", "arm", "variant", "checkpoint_selection", "engine", "progress_clock",
     "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
     "lr_scale", "fast_env", "direct_mirror", "fused_add_step", "fast_pipeline",
     "updates_per_env_step", "updates_per_step", "env_steps_per_update", "overlap_streams",
-    "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
+    "motion_table_storage", "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
     "friction_stratified", "control_delay_prob", "control_delay_prob_start",
     "control_delay_ramp", "wrist_load_dr", "sampler", "source_core_index",
     "source_core_sha256", "source_schedule_mode", "allow_uniform_fallback",
@@ -309,6 +553,8 @@ def _runnable_missing_fields(
     training = doc.get("training")
     if not isinstance(training, Mapping) or not isinstance(training.get("use_amp"), bool):
         missing.append("training.use_amp (strict bool)")
+    if not isinstance(training, Mapping) or not isinstance(training.get("log_dir"), str) or not training["log_dir"].strip():
+        missing.append("training.log_dir (explicit non-empty output directory required)")
     algo = doc.get("algo") if isinstance(doc.get("algo"), Mapping) else {}
     for k in ("num_envs", "batch_size", "replay_buffer_n", "learning_starts", "gamma", "tau", "actor_lr", "critic_lr", "critic_hidden_dim", "num_atoms", "obs_normalization"):
         if algo.get(k) is None:
@@ -317,6 +563,9 @@ def _runnable_missing_fields(
     for k in ("n_step", "reward_denominator_fixed", "gamma_ramp", "temp_target_entropy_anneal", "c51_per", "vector_c51", "actor_config"):
         if ap.get(k) is None:
             missing.append(f"algo.algo_params.{k}")
+    ns_v = ap.get("n_step")
+    if ns_v is not None and (isinstance(ns_v, bool) or not isinstance(ns_v, int) or ns_v not in _VALID_TRITON_N_STEPS):
+        missing.append(f"algo.algo_params.n_step (Triton replay requires n_step in {sorted(_VALID_TRITON_N_STEPS)})")
     gr = ap.get("gamma_ramp")
     if isinstance(gr, Mapping):
         fg = gr.get("final_gamma")
@@ -327,20 +576,20 @@ def _runnable_missing_fields(
     ac = ap.get("actor_config")
     if isinstance(ac, Mapping):
         b = ac.get("builder")
-        if not isinstance(b, str) or not b.strip():
-            missing.append("algo.algo_params.actor_config.builder")
+        if not isinstance(b, str) or b.strip() not in _CANONICAL_ACTOR_BUILDERS:
+            missing.append(f"algo.algo_params.actor_config.builder (must be one of {sorted(_CANONICAL_ACTOR_BUILDERS)})")
         kw = ac.get("kwargs")
         if not isinstance(kw, Mapping):
             missing.append("algo.algo_params.actor_config.kwargs")
-        elif isinstance(b, str) and ("resrms" in b.lower() or "actor" in b.lower()):
+        elif isinstance(b, str) and b.strip() in _CANONICAL_ACTOR_BUILDERS:
             if not _is_pos_int(kw.get("goal_dim")):
                 missing.append("algo.algo_params.actor_config.kwargs.goal_dim")
     elif ac is not None:
         missing.append("algo.algo_params.actor_config")
     rbt = ap.get("replay_batch_transform")
-    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or not rbt["builder"].strip():
-        missing.append("algo.algo_params.replay_batch_transform.builder")
-    elif "ReplayMirrorTransform" in rbt["builder"]:
+    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or rbt["builder"].strip() != _CANONICAL_MIRROR_BUILDER:
+        missing.append(f"algo.algo_params.replay_batch_transform.builder (must be {_CANONICAL_MIRROR_BUILDER!r})")
+    else:
         rkw_chk = rbt.get("kwargs")
         if not isinstance(rkw_chk, Mapping):
             missing.append("algo.algo_params.replay_batch_transform.kwargs")
@@ -381,7 +630,7 @@ def _runnable_missing_fields(
     )
     if not isinstance(bs, Mapping) or not isinstance(bs.get("body_names"), list) or not bs["body_names"]:
         missing.append("env.observations.critic.terms.body_support.params.body_names")
-    eng = doc.get("flashmimic_v2") if isinstance(doc.get("flashmimic_v2"), Mapping) else {}
+    eng = doc.get("flashmimic") if isinstance(doc.get("flashmimic"), Mapping) else {}
     terr_on = bool(terrain_enabled) if terrain_enabled is not None else (eng.get("terrain_enabled") is True)
     actor_blind = bool(eng.get("actor_blind_terrain", env.get("actor_blind_terrain", False)))
     raw_slots = terrain_box_slots if terrain_box_slots is not None else eng.get("terrain_box_slots", 12)
@@ -410,19 +659,25 @@ def _runnable_missing_fields(
             missing.append("env.observations.actor.terms.terrain_height_scan (forbidden for actor_blind_terrain=true)")
     if isinstance(rbt, Mapping) and isinstance(rbt.get("kwargs"), Mapping):
         rkw = rbt["kwargs"]
-        def _short(seq: Any) -> list[tuple[str, int]]:
+        def _short(seq: Any, label: str = "terms") -> list[tuple[str, int]]:
             if not isinstance(seq, list):
                 return []
             out: list[tuple[str, int]] = []
             for it in seq:
                 if isinstance(it, (list, tuple)) and len(it) == 2 and isinstance(it[0], str) and _is_pos_int(it[1]):
-                    out.append((it[0].rsplit(".", 1)[-1], int(it[1])))
+                    if "." in it[0] or ":" in it[0]:
+                        missing.append(
+                            f"algo.algo_params.replay_batch_transform.kwargs.{label} "
+                            f"(canonical short term ID required, got {it[0]!r})"
+                        )
+                        continue
+                    out.append((it[0], int(it[1])))
             return out
         raw_hg = rkw.get("height_scan_grid", [11, 11])
         hg_ok = isinstance(raw_hg, (list, tuple)) and len(raw_hg) == 2 and all(_is_pos_int(x) for x in raw_hg)
         hgrid = (int(raw_hg[0]), int(raw_hg[1])) if hg_ok else (11, 11)
-        ct_m = _short(rkw.get("critic_terms"))
-        at_m = _short(rkw.get("actor_terms"))
+        ct_m = _short(rkw.get("critic_terms"), "critic_terms")
+        at_m = _short(rkw.get("actor_terms"), "actor_terms")
         if terr_on:
             if not hg_ok or hgrid != (11, 11):
                 missing.append(f"algo.algo_params.replay_batch_transform.kwargs.height_scan_grid (must be [11, 11], got {raw_hg!r})")
@@ -515,7 +770,14 @@ def check_config(
     errors: list[str] = []
     warnings: list[str] = []
     raw = _load_structured(path)
-    _check_unknown("top-level", raw, _ALLOWED_TOP_KEYS, errors)
+    top_allowed = (
+        _ALLOWED_TOP_KEYS | frozenset({"schema", "robot"})
+        if isinstance(raw.get("config"), Mapping)
+        else _ALLOWED_TOP_KEYS
+    )
+    _check_unknown("top-level", raw, top_allowed, errors)
+    _check_explicit_motion_param_conflicts(raw, errors)
+    _validate_dotted_targets(raw, errors)
 
     if base_config is not None:
         base_raw = _load_structured(base_config)
@@ -530,7 +792,7 @@ def check_config(
             for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
                 if f"env.{dk}" in overlay["env_overrides"] and overlay["env_overrides"][f"env.{dk}"] is not None:
                     explicit_env_delay.add(dk)
-        for sec in ("algo", "training", "env", "reward", "runtime", "flashmimic_v2", "schedule", "seeds"):
+        for sec in ("algo", "training", "env", "reward", "runtime", "flashmimic", "schedule", "seeds"):
             if sec in overlay and isinstance(overlay[sec], Mapping):
                 doc.setdefault(sec, {})
                 if isinstance(doc[sec], dict):
@@ -573,10 +835,27 @@ def check_config(
                     "params": params,
                     "history_length": int(spec_entry.get("history_length", existing_bs.get("history_length", 4))),
                 }
-        ov_v2 = overlay.get("flashmimic_v2") if isinstance(overlay.get("flashmimic_v2"), Mapping) else {}
+        ov_fm = overlay.get("flashmimic") if isinstance(overlay.get("flashmimic"), Mapping) else {}
         for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
-            if dk in ov_v2 and ov_v2[dk] is not None and dk not in explicit_env_delay:
-                doc.setdefault("env", {})[dk] = deepcopy(ov_v2[dk])
+            if dk in ov_fm and ov_fm[dk] is not None and dk not in explicit_env_delay:
+                doc.setdefault("env", {})[dk] = deepcopy(ov_fm[dk])
+        if "motion_table_storage" in ov_fm and ov_fm["motion_table_storage"] is not None:
+            ov_mp = (
+                overlay.get("env", {}).get("commands", {}).get("motion", {}).get("params", {})
+                if isinstance(overlay.get("env"), Mapping)
+                and isinstance(overlay.get("env", {}).get("commands"), Mapping)
+                and isinstance(overlay.get("env", {}).get("commands", {}).get("motion"), Mapping)
+                else {}
+            )
+            ov_env_ov = overlay.get("env_overrides") if isinstance(overlay.get("env_overrides"), Mapping) else {}
+            explicit_mp_storage = (
+                "env.commands.motion.params.motion_table_storage" in ov_env_ov
+                or (isinstance(ov_mp, Mapping) and "motion_table_storage" in ov_mp)
+            )
+            if not explicit_mp_storage:
+                doc.setdefault("env", {}).setdefault("commands", {}).setdefault("motion", {}).setdefault("params", {})[
+                    "motion_table_storage"
+                ] = str(ov_fm["motion_table_storage"]).strip().lower()
         mirror_cfg = doc.get("algo", {}).get("algo_params", {}).get("replay_batch_transform")
         if isinstance(mirror_cfg, dict):
             mkw = mirror_cfg.setdefault("kwargs", {})
@@ -589,7 +868,7 @@ def check_config(
     elif isinstance(raw.get("config"), Mapping):
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, _ALLOWED_TOP_KEYS, errors)
-        for k in ("flashmimic_v2", "schedule", "seeds"):
+        for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in doc:
                 doc[k] = deepcopy(raw[k])
     else:
@@ -606,13 +885,25 @@ def check_config(
                         else:
                             _set_dotted(doc, dk, dv)
 
+    _validate_dotted_targets(doc, errors)
+
+    runtime_doc = doc.get("runtime")
+    if runtime_doc is not None:
+        if not isinstance(runtime_doc, Mapping):
+            errors.append(f"runtime must be a mapping, got {type(runtime_doc).__name__}")
+        else:
+            _check_unknown("runtime", runtime_doc, _ALLOWED_RUNTIME_KEYS, errors)
+            for rk, rv in runtime_doc.items():
+                if rv is not None and not isinstance(rv, bool):
+                    errors.append(f"runtime.{rk} must be a strict bool, got {rv!r}")
+
     if isinstance(doc.get("env"), Mapping):
         _check_unknown("env", doc["env"], _ALLOWED_ENV_KEYS, errors)
         acts_blk = doc["env"].get("actions")
         if isinstance(acts_blk, Mapping) and isinstance(acts_blk.get("joint_pos"), Mapping):
             _check_unknown("env.actions.joint_pos", acts_blk["joint_pos"], _ALLOWED_ACTION_JOINT_POS_KEYS, errors)
 
-    engine_key = "flashmimic_v2"
+    engine_key = "flashmimic"
     eng = doc.get(engine_key)
     if eng is None:
         eng = {}
@@ -652,11 +943,142 @@ def check_config(
                 else:
                     _check_unknown(f"algo.algo_params.{sub_key}", sub_val, allowed, errors)
 
-    # Robot check
-    robot = eng.get("robot", "g1_29dof")
-    if not isinstance(robot, str) or not robot.strip():
-        errors.append(f"Invalid robot identifier: {robot!r}")
-    elif not allow_custom_robot and robot not in _KNOWN_ROBOTS:
+    # Training section, engine identifier, canonical builders/URIs, and Triton n_step runtime constraints
+    training_doc = doc.get("training")
+    if training_doc is not None:
+        if not isinstance(training_doc, Mapping):
+            errors.append(f"training must be a mapping, got {type(training_doc).__name__}")
+        else:
+            _check_unknown("training", training_doc, _ALLOWED_TRAINING_KEYS, errors)
+            sp1g_doc = training_doc.get("single_process_1g")
+            if sp1g_doc is not None:
+                if not isinstance(sp1g_doc, Mapping):
+                    errors.append(f"training.single_process_1g must be a mapping, got {type(sp1g_doc).__name__}")
+                else:
+                    _check_unknown("training.single_process_1g", sp1g_doc, _ALLOWED_SINGLE_PROCESS_KEYS, errors)
+            tname = training_doc.get("task_name")
+            if tname is not None and str(tname) not in _CANONICAL_TASK_NAMES:
+                errors.append(f"Unsupported training.task_name={tname!r}; expected one of {sorted(_CANONICAL_TASK_NAMES)}")
+
+    raw_engine = eng.get("engine")
+    if raw_engine is not None and (not isinstance(raw_engine, str) or raw_engine.strip() not in _ALLOWED_ENGINE_NAMES):
+        errors.append(f"Unsupported {engine_key}.engine={raw_engine!r}; expected one of {sorted(_ALLOWED_ENGINE_NAMES)}")
+
+    env_scene = doc.get("env", {}).get("scene") if isinstance(doc.get("env"), Mapping) else None
+    if isinstance(env_scene, Mapping):
+        mf = env_scene.get("model_file")
+        if isinstance(mf, str) and "://" in mf and mf != _CANONICAL_SCENE_URI:
+            errors.append(f"Unsupported env.scene.model_file URI {mf!r}; expected {_CANONICAL_SCENE_URI!r}")
+
+    if ap.get("n_step") is not None:
+        ns_val = ap["n_step"]
+        if isinstance(ns_val, bool) or not isinstance(ns_val, int) or ns_val not in _VALID_TRITON_N_STEPS:
+            errors.append(
+                f"Unsupported algo.algo_params.n_step={ns_val!r}: Triton replay requires n_step in {sorted(_VALID_TRITON_N_STEPS)}"
+            )
+    if isinstance(ap.get("actor_config"), Mapping) and ap["actor_config"].get("builder") is not None:
+        ac_b = ap["actor_config"]["builder"]
+        if not isinstance(ac_b, str) or ac_b.strip() not in _CANONICAL_ACTOR_BUILDERS:
+            errors.append(
+                f"Unsupported algo.algo_params.actor_config.builder={ac_b!r}; expected one of {sorted(_CANONICAL_ACTOR_BUILDERS)}"
+            )
+    if isinstance(ap.get("replay_batch_transform"), Mapping) and ap["replay_batch_transform"].get("builder") is not None:
+        rbt_b = ap["replay_batch_transform"]["builder"]
+        if not isinstance(rbt_b, str) or rbt_b.strip() != _CANONICAL_MIRROR_BUILDER:
+            errors.append(
+                f"Unsupported algo.algo_params.replay_batch_transform.builder={rbt_b!r}; expected {_CANONICAL_MIRROR_BUILDER!r}"
+            )
+
+    # Robot & task_name reconciliation (including wrapper robot and actuator count)
+    outer_robot = raw.get("robot") if isinstance(raw.get("config"), Mapping) else None
+    robot_sources: list[tuple[str, str]] = []
+    if outer_robot is not None:
+        if not isinstance(outer_robot, str) or not outer_robot.strip():
+            errors.append(f"Invalid wrapper robot identifier: {outer_robot!r}")
+        else:
+            robot_sources.append(("wrapper.robot", outer_robot.strip()))
+    if eng.get("robot") is not None:
+        if not isinstance(eng["robot"], str) or not eng["robot"].strip():
+            errors.append(f"Invalid {engine_key}.robot identifier: {eng['robot']!r}")
+        else:
+            robot_sources.append((f"{engine_key}.robot", eng["robot"].strip()))
+    env_for_rob = doc.get("env") if isinstance(doc.get("env"), Mapping) else {}
+    if env_for_rob.get("robot") is not None:
+        if not isinstance(env_for_rob["robot"], str) or not env_for_rob["robot"].strip():
+            errors.append(f"Invalid env.robot identifier: {env_for_rob['robot']!r}")
+        else:
+            robot_sources.append(("env.robot", env_for_rob["robot"].strip()))
+    jp_for_rob = env_for_rob.get("actions", {}).get("joint_pos") if isinstance(env_for_rob.get("actions"), Mapping) else None
+    if isinstance(jp_for_rob, Mapping) and jp_for_rob.get("robot") is not None:
+        robot_sources.append(("env.actions.joint_pos.robot", str(jp_for_rob["robot"]).strip()))
+    mp_for_rob = (
+        env_for_rob.get("commands", {}).get("motion", {}).get("params")
+        if isinstance(env_for_rob.get("commands"), Mapping) and isinstance(env_for_rob.get("commands", {}).get("motion"), Mapping)
+        else None
+    )
+    if isinstance(mp_for_rob, Mapping) and mp_for_rob.get("robot") is not None:
+        robot_sources.append(("env.commands.motion.params.robot", str(mp_for_rob["robot"]).strip()))
+    if isinstance(training_doc, Mapping) and isinstance(training_doc.get("task_name"), str):
+        tname_s = training_doc["task_name"]
+        if tname_s in _CANONICAL_TASK_ROBOTS and not allow_custom_robot:
+            robot_sources.append((f"training.task_name({tname_s})", _CANONICAL_TASK_ROBOTS[tname_s]))
+    if not allow_custom_robot and isinstance(jp_for_rob, Mapping) and jp_for_rob.get("actuator_names") is not None:
+        raw_act_names = jp_for_rob["actuator_names"]
+        if (
+            not isinstance(raw_act_names, (list, tuple))
+            or not raw_act_names
+            or not all(isinstance(n, str) and n for n in raw_act_names)
+        ):
+            errors.append(
+                f"env.actions.joint_pos.actuator_names must be a non-empty list of joint names, got {raw_act_names!r}"
+            )
+        else:
+            matched_robot: str | None = None
+            try:
+                from flashmimic.robots import REGISTERED_ROBOT_SPECS
+
+                matched = [spec.name for spec in REGISTERED_ROBOT_SPECS if tuple(raw_act_names) == spec.joints]
+                if len(matched) == 1:
+                    matched_robot = matched[0]
+            except ImportError:
+                _g1_joints = (
+                    "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint",
+                    "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+                    "right_hip_pitch_joint", "right_hip_roll_joint", "right_hip_yaw_joint",
+                    "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+                    "waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint",
+                    "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
+                    "left_elbow_joint", "left_wrist_roll_joint", "left_wrist_pitch_joint", "left_wrist_yaw_joint",
+                    "right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+                    "right_elbow_joint", "right_wrist_roll_joint", "right_wrist_pitch_joint", "right_wrist_yaw_joint",
+                )
+                _t800_joints = (
+                    "J00_HIP_PITCH_L", "J01_HIP_ROLL_L", "J02_HIP_YAW_L", "J03_KNEE_PITCH_L",
+                    "J04_ANKLE_PITCH_L", "J05_ANKLE_ROLL_L", "J06_HIP_PITCH_R", "J07_HIP_ROLL_R",
+                    "J08_HIP_YAW_R", "J09_KNEE_PITCH_R", "J10_ANKLE_PITCH_R", "J11_ANKLE_ROLL_R",
+                    "J12_TORSO_YAW", "J13_SHOULDER_PITCH_L", "J14_SHOULDER_ROLL_L", "J15_SHOULDER_YAW_L",
+                    "J16_ELBOW_PITCH_L", "J17_ELBOW_YAW_L", "J18_SHOULDER_PITCH_R", "J19_SHOULDER_ROLL_R",
+                    "J20_SHOULDER_YAW_R", "J21_ELBOW_PITCH_R", "J22_ELBOW_YAW_R", "J23_HEAD_PITCH", "J24_HEAD_YAW",
+                )
+                if tuple(raw_act_names) == _g1_joints:
+                    matched_robot = "g1_29dof"
+                elif tuple(raw_act_names) == _t800_joints:
+                    matched_robot = "engineai_t800_25dof"
+            if matched_robot is not None:
+                robot_sources.append(("env.actions.joint_pos.actuator_names", matched_robot))
+            else:
+                errors.append(
+                    "env.actions.joint_pos.actuator_names does not match any registered robot's "
+                    f"canonical joint order ({len(raw_act_names)} entries)"
+                )
+
+    distinct_robots = {rob for _, rob in robot_sources}
+    if len(distinct_robots) > 1:
+        detail = ", ".join(f"{lbl}={rob!r}" for lbl, rob in robot_sources)
+        errors.append(f"Conflicting robot/task declarations: {detail}")
+
+    robot = robot_sources[0][1] if robot_sources else "g1_29dof"
+    if not allow_custom_robot and robot not in _KNOWN_ROBOTS:
         errors.append(f"Unknown built-in robot {robot!r}; expected one of {sorted(_KNOWN_ROBOTS)} or pass --allow-custom-robot")
 
     # Core numeric & seed requirements (parity with runner.py!)
@@ -729,11 +1151,11 @@ def check_config(
             _check_strict_bool(f"schedule.{bkey}", sched[bkey], errors)
 
     # Explicit updates_per_env_step / inner updates_per_step validation
-    v2_upes, v2_ups = eng.get("updates_per_env_step"), eng.get("updates_per_step")
+    fm_upes, fm_ups = eng.get("updates_per_env_step"), eng.get("updates_per_step")
     algo_upes, algo_ups = algo.get("updates_per_env_step"), algo.get("updates_per_step")
     for name, val in (
-        (f"{engine_key}.updates_per_env_step", v2_upes),
-        (f"{engine_key}.updates_per_step", v2_ups),
+        (f"{engine_key}.updates_per_env_step", fm_upes),
+        (f"{engine_key}.updates_per_step", fm_ups),
         ("algo.updates_per_env_step", algo_upes),
         ("algo.updates_per_step", algo_ups),
     ):
@@ -741,13 +1163,13 @@ def check_config(
             errors.append(f"{name} must be int >= 1, got {val!r}")
     if algo_ups is not None and algo_ups != 1:
         errors.append(f"Unsupported inner algo.updates_per_step={algo_ups} (inner update cycle requires 1; set updates_per_env_step)")
-    if v2_upes is not None and v2_ups is not None and v2_upes != v2_ups:
-        errors.append(f"Conflicting {engine_key} updates_per_env_step ({v2_upes}) vs updates_per_step ({v2_ups})")
-    v2_eff = v2_upes if v2_upes is not None else v2_ups
-    if v2_eff is not None and algo_upes is not None and v2_eff != algo_upes:
-        errors.append(f"Conflicting {engine_key} ({v2_eff}) vs algo.updates_per_env_step ({algo_upes})")
-    if v2_eff is not None or algo_upes is not None:
-        resolved_upes = v2_eff if v2_eff is not None else algo_upes
+    if fm_upes is not None and fm_ups is not None and fm_upes != fm_ups:
+        errors.append(f"Conflicting {engine_key} updates_per_env_step ({fm_upes}) vs updates_per_step ({fm_ups})")
+    fm_eff = fm_upes if fm_upes is not None else fm_ups
+    if fm_eff is not None and algo_upes is not None and fm_eff != algo_upes:
+        errors.append(f"Conflicting {engine_key} ({fm_eff}) vs algo.updates_per_env_step ({algo_upes})")
+    if fm_eff is not None or algo_upes is not None:
+        resolved_upes = fm_eff if fm_eff is not None else algo_upes
     elif algo_ups == 1:
         resolved_upes = 1
     else:
@@ -803,7 +1225,7 @@ def check_config(
             errors.append(f"Invalid future_frame_offsets: {offsets!r}")
 
     fine_mode = eng.get("fine_local_reward")
-    if fine_mode is not None and fine_mode is not False and fine_mode not in ("off", "v2_dual", "v2_dual_ee"):
+    if fine_mode is not None and fine_mode is not False and fine_mode not in ("off", "dual", "dual_ee"):
         errors.append(f"Invalid fine_local_reward: {fine_mode!r}")
 
     fric = eng.get("friction_stratified")
@@ -885,9 +1307,19 @@ def check_config(
         if sf is not None and ef is not None and _is_real(sf) and _is_real(ef) and not (float(sf) < float(ef)):
             errors.append(f"Invalid schedule entropy_anneal fraction window: ({sf!r}, {ef!r})")
 
-    # Sampler + source_core_index checks (matching runner.py both ways!)
+    # Sampler, motion_table_storage, and source_core_index checks (matching runner.py both ways!)
     env_cfg = doc.get("env") if isinstance(doc.get("env"), Mapping) else {}
     mp = env_cfg.get("commands", {}).get("motion", {}).get("params", {}) if isinstance(env_cfg.get("commands"), Mapping) else {}
+    fm_storage = eng.get("motion_table_storage")
+    mp_storage = mp.get("motion_table_storage")
+    if fm_storage is not None and mp_storage is not None and str(fm_storage).strip().lower() != str(mp_storage).strip().lower():
+        errors.append(f"Conflicting motion_table_storage: {engine_key}={fm_storage!r} vs env.commands.motion.params={mp_storage!r}")
+    raw_storage = fm_storage if fm_storage is not None else mp_storage
+    motion_table_storage = "cuda" if raw_storage is None else str(raw_storage).strip().lower()
+    if motion_table_storage not in ("cuda", "cpu_pinned"):
+        errors.append(f"motion_table_storage must be 'cuda' or 'cpu_pinned', got {raw_storage!r}")
+    elif terr_enabled and motion_table_storage == "cpu_pinned":
+        errors.append("motion_table_storage='cpu_pinned' is incompatible with terrain_enabled=true")
     raw_sampler = eng.get("sampler")
     if raw_sampler is not None:
         requested_sampler = str(raw_sampler)
@@ -928,6 +1360,9 @@ def check_config(
     }
     if len(mode_vals) > 1:
         errors.append(f"Conflicting sampler schedule modes across schedule/engine/motion params: {sorted(mode_vals)}")
+    for mv in mode_vals:
+        if mv not in ("standard", "fast_decay", "hard_tail"):
+            errors.append(f"Unsupported sampler schedule mode: {mv!r}")
 
     proto_needed = (
         requested_sampler == "PrototypeCriticalSampling"
@@ -982,6 +1417,7 @@ def check_config(
             "robot": robot,
             "progress_clock": pclock,
             "updates_per_env_step": resolved_upes,
+            "motion_table_storage": motion_table_storage,
             "requested_sampler": requested_sampler,
             "effective_sampler": effective_sampler,
             "sampler_fallback": sampler_fallback,
@@ -1147,7 +1583,7 @@ def check_mjcf(
             continue
         all_body_geoms = body_geoms[fb]
         floor_name = floor_attrs.get("name", "") if floor_attrs is not None else ""
-        # Include geoms active via contype/conaffinity OR explicitly referenced in <contact><pair> (P1-9).
+        # Include geoms active via contype/conaffinity OR explicitly referenced in <contact><pair>.
         col_geoms = [
             g for g in all_body_geoms
             if _is_active_collision_geom(g)

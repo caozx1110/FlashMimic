@@ -11,7 +11,6 @@ from pathlib import Path
 from flashmimic.robots import T800, robot_spec
 
 SCENE_URI = "flashmimic://scene_flashmimic.xml"
-SCENE_URI_ALIASES = frozenset({SCENE_URI, "sonic://scene_sonic.xml"})
 
 
 def resolve_g1_mesh_dir(mesh_dir: Path | str | None = None) -> Path:

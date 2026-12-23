@@ -1,4 +1,4 @@
-"""S1 fused non-physics env kernels (contacts, health, v2_dual/v2_dual_ee rewards, 2D obs/critic)."""
+"""Fused non-physics environment kernels (contacts, health, dual-channel EE rewards, 2D obs/critic)."""
 
 import torch
 import warp as wp
@@ -206,7 +206,7 @@ def fused_rewards_kernel(
     dof: int, num_support: int, upright_z: float, head_off: wp.vec3,
     fine_mode: int, reg_scale: float, use_terrain_gz: int,
 ):
-    """fine_mode: 0=off, 1=v2_dual, 2=v2_dual_ee (distal-EE + balanced root/ori)."""
+    """fine_mode: 0=off, 1=dual, 2=dual_ee (distal-EE + balanced root/ori)."""
     i = wp.tid()
     f = old_frame[i]
     head_idx, knee_l, knee_r = body_roles[0], body_roles[1], body_roles[2]

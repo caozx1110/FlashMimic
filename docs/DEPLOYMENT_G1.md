@@ -22,7 +22,7 @@ This produces:
 
 ## 2. Zero-Trust CPU MuJoCo Sim2Sim Verification (Gates 3 & 4)
 
-`flashmimic-sim2sim` (wrapping [`deploy/sim2sim_mujoco.py`](../deploy/sim2sim_mujoco.py)) enforces a strict zero-trust import boundary: it **never** imports `torch`, `unilab`, `unisim`, or `mjwarp`. It executes ONLY native CPU `mujoco` + `onnxruntime` + `numpy`, mirroring the real C++ onboard controller 1:1:
+`flashmimic-sim2sim` (wrapping [`deploy/sim2sim_mujoco.py`](../deploy/sim2sim_mujoco.py)) enforces a strict zero-trust import boundary: it **never** imports `torch`, `unilab`, `unisim`, or `mjwarp`. It executes ONLY native CPU `mujoco` + `onnxruntime` + `numpy`, honoring the exact `deploy.yaml` decoder and safety settings loaded by `State_FlashMimic.cpp` (and reporting configured YAML safety flags separately from any opt-in `--force-safety-regression` check profile):
 
 ```bash
 flashmimic-sim2sim \

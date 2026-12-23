@@ -1,8 +1,7 @@
-"""SuperMimic 式确定性评测配置；不改变训练或历史 strict 协议。
+"""Deterministic SuperMimic and Strict evaluation protocol configuration.
 
-论文附录 A/F：https://arxiv.org/pdf/2610.28480v1 。这里复用失败定义与
-无随机化评测条件，仍使用 SONIC 的物理模型、观测和动作 ABI。固定 G1
-encoder 是本实现的明确选择，论文未规定 SONIC 的 tokenizer 模态。
+Reuses the SuperMimic failure definitions and noise-free evaluation conditions
+with the FlashMimic physical model, observation layout, and action ABI.
 """
 
 from __future__ import annotations
@@ -58,7 +57,7 @@ STRICT_TERMINATION_NAMES = (
 
 
 def tracking_errors(ref_pos, robot_pos, ref_quat, robot_quat):
-    """世界系根高度差与各自 pelvis 系重力 z 差；四元数为 wxyz。"""
+    """Compute world root height error and pelvis-frame projected gravity z error (wxyz quats)."""
     gravity = torch.zeros_like(ref_quat[..., 1:])
     gravity[..., 2] = -1
     height = (ref_pos[..., 2] - robot_pos[..., 2]).abs()
@@ -70,29 +69,12 @@ def tracking_errors(ref_pos, robot_pos, ref_quat, robot_quat):
 
 
 def tracking_failures(ref_pos, robot_pos, ref_quat, robot_quat):
-    """严格大于阈值才失败；第二项是 abs(ref_R22-robot_R22)，不是弧度。
+    """Fail strictly above threshold; second term is abs(ref_R22 - robot_R22), not radians.
 
-    yaw、水平位移和末端误差不参与此判定。
+    Yaw, horizontal drift, and end-effector errors are excluded from this check.
     """
     height, tilt = tracking_errors(ref_pos, robot_pos, ref_quat, robot_quat)
     return height > ROOT_Z_THRESHOLD_M, tilt > GRAVITY_Z_THRESHOLD
-
-
-def supermimic_root_z(env, command_name="motion"):
-    command = env.command_manager.get_term(command_name)
-    return (command.anchor_pos_w[:, 2] - command.robot_anchor_pos_w[:, 2]).abs() > (
-        ROOT_Z_THRESHOLD_M
-    )
-
-
-def supermimic_gravity_z(env, command_name="motion"):
-    command = env.command_manager.get_term(command_name)
-    return tracking_failures(
-        command.anchor_pos_w,
-        command.robot_anchor_pos_w,
-        command.anchor_quat_w,
-        command.robot_anchor_quat_w,
-    )[1]
 
 
 def strict_failure_terms(
@@ -225,13 +207,10 @@ def _configure_deterministic_eval_env(cfg: Any, *, protocol_label: str) -> dict[
             previous = cfg.env.get(field) or {}
             cfg.env[field] = {name: None for name in previous}
         params = cfg.env.commands.motion.params
-        params.tokenizer_enable_corruption = False
         params.pose_range = {axis: [0.0, 0.0] for axis in ("x", "y", "z", "roll", "pitch", "yaw")}
         params.velocity_range = {axis: [0.0, 0.0] for axis in params.pose_range}
         params.joint_position_range = [0.0, 0.0]
         params.joint_default_position_range = [0.0, 0.0]
-        params.encoder_sample_probs = [1.0, 0.0, 0.0]
-        params.teleop_sample_prob_when_smpl = 0.0
         params.sampling_start_ratio = 0.0
         params.truncate_on_clip_end = True
         cfg.env.commands.motion.resampling_time_range = [1.0e9, 1.0e9]
@@ -242,26 +221,25 @@ def _configure_deterministic_eval_env(cfg: Any, *, protocol_label: str) -> dict[
 
 
 def configure_supermimic(cfg):
-    """仅在明确选中协议时调用，返回完整覆盖记录供审计。
+    """Configure deterministic SuperMimic evaluation and return a full override audit record.
 
-    group corruption 与 tokenizer corruption 是不同开关；delay 也能在
-    corruption=false 时随机采样。所有 manager 随机事件和 curriculum
-    禁用，初态扰动范围为零，固定 sampler 仍由原 evaluation lane 实现。
+    Disables observation corruption, tokenizer corruption, delay randomization,
+    DR events, curriculum hooks, and reset perturbations.
     """
     before = _configure_deterministic_eval_env(cfg, protocol_label="SuperMimic SONIC")
     with open_dict(cfg):
         cfg.env.terminations = {
             "time_out": {
-                "func": "unilab.tasks.motion_tracking.common.manager_terms.motion_clip_end",
+                "func": "motion_clip_end",
                 "time_out": True,
                 "params": {"command_name": "motion"},
             },
             "supermimic_root_z": {
-                "func": "flashmimic.evaluation.protocols.supermimic_root_z",
+                "func": "supermimic_root_z",
                 "params": {"command_name": "motion"},
             },
             "supermimic_gravity_z": {
-                "func": "flashmimic.evaluation.protocols.supermimic_gravity_z",
+                "func": "supermimic_gravity_z",
                 "params": {"command_name": "motion"},
             },
         }
@@ -403,7 +381,7 @@ def _identity(path):
 
 
 def materialize_friction_scene(source, output, *, friction: float = 1.0):
-    """通过独立 MJCF 冷路径改变滑动摩擦，绝不原地改旧 XML/活跃 backend。"""
+    """Materialize a standalone MJCF with uniform sliding friction without mutating source XMLs."""
     import mujoco
 
     if isinstance(friction, bool) or not isinstance(friction, (int, float)):
@@ -527,109 +505,6 @@ def materialize_friction_scene(source, output, *, friction: float = 1.0):
         "pair_friction_after": actual.pair_friction.tolist(),
         "non_friction_roundtrip_max_abs": max_errors,
         "unchanged_physics_options": physics_options,
-    }
-
-
-def _array(value):
-    if isinstance(value, torch.Tensor):
-        return value.detach().cpu().numpy()
-    if hasattr(value, "numpy"):
-        return value.numpy()
-    return np.asarray(value)
-
-
-def runtime_evidence(env, command, clip_indices, *, initial):
-    """读取已构造的 manager 与设备物理参数；仅 config 声明不能代替此证据。"""
-    from flashmimic.tasks.tensor_command import SonicEvaluationMotionSampler
-
-    if not isinstance(command.tensor_sampler, SonicEvaluationMotionSampler):
-        raise ValueError("SuperMimic evaluation requires the fixed full-clip sampler")
-    expected_frames = command.motion.clip_offsets[clip_indices]
-    np.testing.assert_array_equal(_array(command.tensor_sampler.evaluation_frames), expected_frames)
-    if initial:
-        np.testing.assert_array_equal(_array(command.time_steps), expected_frames)
-        np.testing.assert_array_equal(_array(env.state.info["steps"]), 0)
-    params = command.cfg.params
-    if params.tokenizer_enable_corruption or not params.truncate_on_clip_end:
-        raise ValueError("SuperMimic tokenizer/clip-end settings differ at runtime")
-    ranges = {
-        "pose_range": params.pose_range,
-        "velocity_range": params.velocity_range,
-        "joint_position_range": params.joint_position_range,
-        "joint_default_position_range": params.joint_default_position_range,
-    }
-    for name, value in ranges.items():
-        values = list(value.values()) if isinstance(value, dict) else value
-        if np.asarray(values).size and np.any(np.asarray(values) != 0):
-            raise ValueError(f"SuperMimic runtime reset perturbation remains: {name}")
-    np.testing.assert_array_equal(params.encoder_sample_probs, [1, 0, 0])
-    np.testing.assert_array_equal(_array(command.encoder_index), [[1, 0, 0]] * env.num_envs)
-    observations = {}
-    for name, group in env.observation_manager.cfg.items():
-        if group is None:
-            continue
-        if group.enable_corruption:
-            raise ValueError(f"Runtime observation corruption remains in {name}")
-        observations[name] = {"enable_corruption": False, "terms": {}}
-        for term_name, term in group.terms.items():
-            if term is None:
-                continue
-            if term.noise is not None or term.delay_max_lag or term.delay_hold_prob:
-                raise ValueError(f"Runtime observation noise/delay remains in {name}/{term_name}")
-            observations[name]["terms"][term_name] = {"noise": None, "delay_max_lag": 0}
-    events = {str(k): list(v) for k, v in env.event_manager.active_terms.items()}
-    if any(events.values()):
-        raise ValueError("SuperMimic evaluation has active event randomization")
-    for field in ("curriculum", "reset_owners"):
-        if any(value is not None for value in getattr(env.cfg, field).values()):
-            raise ValueError(f"SuperMimic evaluation has active {field}")
-    if set(env.termination_manager.active_terms) != set(TERMINATION_NAMES):
-        raise ValueError("SuperMimic runtime termination terms differ from the protocol")
-    action = env.cfg.actions["joint_pos"]
-    if action.simulate_action_latency:
-        raise ValueError("SuperMimic evaluation has action latency enabled")
-    backend = env.backend
-    # Public MJWarp.model is the actual device model. get_geom_friction alone
-    # only returns the canonical CPU model and cannot establish live values.
-    device_model = backend.model
-    device_friction = _array(device_model.geom_friction)
-    canonical_friction = backend.get_geom_friction()
-    np.testing.assert_array_equal(device_friction[..., 0], 1.0)
-    np.testing.assert_array_equal(canonical_friction[..., 0], 1.0)
-    np.testing.assert_array_equal(
-        device_friction, np.broadcast_to(canonical_friction, device_friction.shape)
-    )
-    device_pairs = _array(device_model.pair_friction)
-    if device_pairs.size:
-        np.testing.assert_array_equal(device_pairs[..., :2], 1.0)
-    options = {}
-    for name in ("timestep", "gravity", "integrator", "solver", "iterations", "tolerance"):
-        if hasattr(device_model.opt, name):
-            options[name] = _array(getattr(device_model.opt, name)).tolist()
-    return {
-        "phase": "after_initial_reset" if initial else "after_replay",
-        "backend": backend.backend_type,
-        "scene_model": _identity(backend.get_scene_model_file()),
-        "physics_readback_api": "backend.model device fields + backend.get_geom_friction",
-        "device_geom_friction": device_friction.tolist(),
-        "canonical_geom_friction": np.asarray(canonical_friction).tolist(),
-        "device_pair_friction": device_pairs.tolist(),
-        "device_physics_options": options,
-        "fixed_clip_start_frames": _array(command.tensor_sampler.evaluation_frames).tolist(),
-        "observations": observations,
-        "tokenizer_enable_corruption": params.tokenizer_enable_corruption,
-        "reset_perturbation_ranges": {
-            k: dict(v) if isinstance(v, dict) else list(v) for k, v in ranges.items()
-        },
-        "encoder_index": _array(command.encoder_index).tolist(),
-        "active_events": events,
-        "termination_terms": list(env.termination_manager.active_terms),
-        "simulate_action_latency": action.simulate_action_latency,
-        "action_gain": getattr(action, "normalized_action_gain", None),
-        "action_mode": getattr(action, "normalized_action_mode", None),
-        "sim_dt": env.cfg.sim_dt,
-        "ctrl_dt": env.cfg.ctrl_dt,
-        "reset_joint_limit_note": "Native motion reset retains its joint soft-limit clamp; zero perturbation does not remove this deterministic constraint",
     }
 
 

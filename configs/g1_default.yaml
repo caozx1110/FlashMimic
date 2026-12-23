@@ -8,10 +8,11 @@
 #   BONES-129k Nat 96.52% | MPJPE-L 9.61 mm | Drift 60.2 mm | LAFAN-862 Strict 555.0
 # All-weather high-perturbation variant (FlashMimic-Robust): see configs/g1_robust.yaml.
 
-flashmimic_v2:
+flashmimic:
   variant: g1_default
   checkpoint_selection: ema
-  engine: src/flashmimic_v2
+  engine: flashmimic.engine
+  motion_table_storage: cuda
   wall_clock_minutes: 90
   updates_per_minute: 2976
   schedule_steps: 267840
@@ -22,7 +23,7 @@ flashmimic_v2:
   fast_pipeline: true
   updates_per_env_step: 2
   future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
-  fine_local_reward: v2_dual_ee
+  fine_local_reward: dual_ee
   reward_reg_scale: 1.35
   friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   control_delay_prob: 0.0
@@ -31,7 +32,7 @@ flashmimic_v2:
   sampler: PrototypeCriticalSampling
   source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
   source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
-  source_schedule_mode: v3
+  source_schedule_mode: hard_tail
   mjwarp_njmax: 768
 
 algo:
@@ -149,7 +150,7 @@ env_overrides:
   env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
   env.mjwarp_nconmax: 64
   env.mjwarp_njmax: 768
-  env.fine_local_reward: v2_dual_ee
+  env.fine_local_reward: dual_ee
   env.reward_reg_scale: 1.35
   env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   env.control_delay_prob: 0.0
@@ -209,15 +210,10 @@ reward_overrides:
       action_clip_value: 20.0
 
 training:
-  async_checkpoint: true
+  log_dir: runs/g1_default
   log_interval: 20
   replay_storage_dtype: float16
   single_process_1g:
-    enabled: true
-    inference_cudagraph: true
-    pacing_mode: event_lag1
-    prefetch_stream: false
-    infer_amp: true
     overlap_streams: true
 
 seeds:

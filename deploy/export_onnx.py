@@ -2,7 +2,7 @@
 """Export a flashmimic FlashSAC actor (+ frozen Welford obs normalizer) to unitree_rl_lab ONNX.
 
 Supports:
-  1. Compact portable actor packs (``flashmimic.actor-pack.v1`` and legacy actor packs).
+  1. Compact portable actor packs (``flashmimic.actor-pack.v1``).
   2. Full FlashSAC learner checkpoints loaded via ``flashmimic.algorithms.checkpoint``.
   3. SimBaV2 hyperspherical ResRMS, standard ResRMS, and SuperMimicStyleActor variants.
 
@@ -31,7 +31,6 @@ from typing import Any, Mapping
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 import yaml
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -74,186 +73,6 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-class _FallbackUnitLinear(nn.Module):
-    """Forward-compatible UnitLinear mirror for SimBaV2 ResRMS checkpoints."""
-
-    def __init__(self, in_features: int, out_features: int) -> None:
-        super().__init__()
-        self.w = nn.Linear(in_features, out_features, bias=False)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.w(x)
-
-
-class _FallbackUnitRMSNorm(nn.Module):
-    def __init__(self, dim: int, eps: float = 1e-6) -> None:
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(dim))
-        self.eps = eps
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = torch.sqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps)
-        return (x / rms) * self.weight
-
-
-def _fallback_l2_normalize(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    inv_norm = torch.rsqrt(x.float().square().sum(dim=-1, keepdim=True) + eps)
-    return (x.float() * inv_norm).to(x.dtype)
-
-
-class _FallbackSimBaV2ResBlock(nn.Module):
-    """Forward-compatible Pre-RMSNorm residual block supporting UnitLinear or Linear layers."""
-
-    def __init__(
-        self,
-        width: int,
-        *,
-        use_unit_linear: bool,
-        use_bias: bool,
-        hyperspherical_norm: bool = False,
-        hs_eps: float = 1e-6,
-    ) -> None:
-        super().__init__()
-        self.hyperspherical_norm = bool(hyperspherical_norm)
-        self.hs_eps = float(hs_eps)
-        self.norm = _FallbackUnitRMSNorm(width)
-        if use_unit_linear:
-            self.fc1: nn.Module = _FallbackUnitLinear(width, width)
-            self.fc2: nn.Module = _FallbackUnitLinear(width, width)
-        else:
-            self.fc1 = nn.Linear(width, width, bias=use_bias)
-            self.fc2 = nn.Linear(width, width, bias=use_bias)
-        self.alpha = nn.Parameter(torch.full((width,), 0.2))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.fc2(F.silu(self.fc1(self.norm(x))))
-        if not self.hyperspherical_norm:
-            return x + self.alpha * h
-        h_norm = _fallback_l2_normalize(h, self.hs_eps)
-        alpha = self.alpha.clamp(0.0, 1.0)
-        return _fallback_l2_normalize(x + alpha * (h_norm - x), self.hs_eps)
-
-
-class _FallbackSimBaV2ResRMSActor(nn.Module):
-    """Fallback deterministic actor loader for UnitLinear-based SimBaV2 ResRMS weights."""
-
-    def __init__(
-        self,
-        *,
-        input_dim: int,
-        hidden_dim: int,
-        num_blocks: int,
-        action_dim: int,
-        in_proj_unit_linear: bool,
-        block_unit_linear: bool,
-        block_bias: bool,
-        hyperspherical_norm: bool = False,
-        hs_eps: float = 1e-6,
-    ) -> None:
-        super().__init__()
-        self.hyperspherical_norm = bool(hyperspherical_norm)
-        self.hs_eps = float(hs_eps)
-        self.in_proj: nn.Module = (
-            _FallbackUnitLinear(input_dim, hidden_dim)
-            if in_proj_unit_linear
-            else nn.Linear(input_dim, hidden_dim, bias=True)
-        )
-        self.in_norm = _FallbackUnitRMSNorm(hidden_dim)
-        self.encoder = nn.ModuleList(
-            [
-                _FallbackSimBaV2ResBlock(
-                    hidden_dim,
-                    use_unit_linear=block_unit_linear,
-                    use_bias=block_bias,
-                    hyperspherical_norm=self.hyperspherical_norm,
-                    hs_eps=self.hs_eps,
-                )
-                for _ in range(num_blocks)
-            ]
-        )
-        self.post_norm = _FallbackUnitRMSNorm(hidden_dim)
-        self.predictor = nn.Module()
-        self.predictor.mean_w = _FallbackUnitLinear(hidden_dim, action_dim)
-        self.predictor.mean_bias = nn.Parameter(torch.zeros(action_dim))
-        self.predictor.std_w = _FallbackUnitLinear(hidden_dim, action_dim)
-        self.predictor.std_bias = nn.Parameter(torch.zeros(action_dim))
-        self.register_buffer("zeta_cdf", torch.zeros(16))
-
-    def get_mean_and_std(self, obs: torch.Tensor, training: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-        del training
-        h = F.silu(self.in_norm(self.in_proj(obs)))
-        if self.hyperspherical_norm:
-            h = _fallback_l2_normalize(h, self.hs_eps)
-        for block in self.encoder:
-            h = block(h)
-        h = self.post_norm(h)
-        mean = F.linear(h, self.predictor.mean_w.w.weight, self.predictor.mean_bias)
-        std = torch.ones_like(mean)
-        return mean, std
-
-
-def _resolve_builder(builder_spec: str):
-    from flashmimic.algorithms.actors import resolve_actor_builder
-
-    return resolve_actor_builder(builder_spec)
-
-
-def _build_actor_from_semantics(
-    semantics: Mapping[str, Any],
-    actor_state: Mapping[str, torch.Tensor],
-) -> nn.Module:
-    obs_dim = int(semantics.get("obs_dim", ACTOR_OBS_DIM))
-    action_dim = int(semantics.get("action_dim", SONIC_ACTION_DIM))
-    builder_spec = semantics.get("builder")
-    kwargs = dict(semantics.get("kwargs", {}))
-
-    if builder_spec:
-        try:
-            builder = _resolve_builder(str(builder_spec))
-            sig = inspect.signature(builder)
-            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-            actor = builder(obs_dim=obs_dim, action_dim=action_dim, device="cpu", **filtered)
-            actor.load_state_dict(actor_state, strict=True)
-            return actor.eval()
-        except (ImportError, AttributeError, RuntimeError):
-            pass
-
-    # Fallback for forward-compatible SimBaV2 UnitLinear ResRMS actor weights.
-    if "in_proj.weight" in actor_state or "in_proj.w.weight" in actor_state:
-        in_proj_ul = "in_proj.w.weight" in actor_state
-        w_in = actor_state["in_proj.w.weight" if in_proj_ul else "in_proj.weight"]
-        hidden_dim, inferred_in = int(w_in.shape[0]), int(w_in.shape[1])
-        block_indices = sorted(
-            {
-                int(k.split(".")[1])
-                for k in actor_state
-                if k.startswith("encoder.") and len(k.split(".")) >= 3 and k.split(".")[1].isdigit()
-            }
-        )
-        num_blocks = len(block_indices)
-        block_ul = any(k.startswith("encoder.0.fc1.w.") for k in actor_state)
-        block_bias = "encoder.0.fc1.bias" in actor_state
-        actor = _FallbackSimBaV2ResRMSActor(
-            input_dim=inferred_in,
-            hidden_dim=hidden_dim,
-            num_blocks=num_blocks,
-            action_dim=action_dim,
-            in_proj_unit_linear=in_proj_ul,
-            block_unit_linear=block_ul,
-            block_bias=block_bias,
-            hyperspherical_norm=bool(kwargs.get("hyperspherical_norm", in_proj_ul)),
-            hs_eps=float(kwargs.get("hs_eps", 1e-6)),
-        )
-        if "zeta_cdf" in actor_state:
-            actor.register_buffer("zeta_cdf", torch.zeros_like(actor_state["zeta_cdf"]))
-        actor.load_state_dict(actor_state, strict=True)
-        return actor.eval()
-
-    raise RuntimeError(
-        f"Unable to reconstruct actor for semantics={dict(semantics)} with keys={sorted(actor_state)[:10]}"
-    )
 
 
 class FrozenEmpiricalNorm(nn.Module):
@@ -382,62 +201,10 @@ def load_actor_and_config(
     *,
     ema_half_life: float | None = None,
 ) -> tuple[nn.Module, nn.Module, dict[str, Any], dict[str, Any]]:
-    """Load either a portable actor-pack OR a full FlashSAC learner checkpoint."""
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if not isinstance(raw, dict):
-        raise ValueError(f"Unsupported checkpoint payload type: {type(raw).__name__}")
-
-    # Branch 1: Compact portable actor pack (contains 'actor', 'obs_normalizer', 'actor_semantics', no full critic)
-    if "actor" in raw and "actor_semantics" in raw and "critic" not in raw:
-        if run_config_path is not None:
-            text = run_config_path.read_text(encoding="utf-8")
-            run_doc = (
-                json.loads(text)
-                if run_config_path.suffix.lower() == ".json"
-                else yaml.safe_load(text)
-            )
-        else:
-            run_doc = raw.get("config") or raw.get("portable_run_config")
-        if run_doc is None:
-            raise ValueError("Actor pack lacks embedded config; pass --run-config explicitly")
-        semantics = dict(raw["actor_semantics"])
-        actor = _build_actor_from_semantics(semantics, raw["actor"])
-        cfg = run_doc["config"] if "config" in run_doc else run_doc
-        use_obs_norm = bool(cfg["algo"].get("obs_normalization", True))
-        if use_obs_norm:
-            norm_sd = raw.get("obs_normalizer")
-            if not isinstance(norm_sd, Mapping) or "_mean" not in norm_sd or (
-                "_std" not in norm_sd and "_var" not in norm_sd
-            ):
-                raise ValueError(
-                    "obs_normalization is enabled in config, but actor pack is missing obs_normalizer statistics"
-                )
-            std = norm_sd["_std"] if "_std" in norm_sd else torch.sqrt(norm_sd["_var"].clamp_min(0.0))
-            obs_norm: nn.Module = FrozenEmpiricalNorm(
-                mean=norm_sd["_mean"], std=std, eps=1e-2
-            )
-            obs_norm_count = int(norm_sd["count"].item()) if "count" in norm_sd else None
-        else:
-            obs_norm = nn.Identity()
-            obs_norm_count = 0
-        meta = {
-            "source_kind": "portable_actor_pack",
-            "schema": raw.get("schema"),
-            "run_id": raw.get("run_id"),
-            "variant": raw.get("variant"),
-            "seed": raw.get("seed"),
-            "window": raw.get("window"),
-            "method": raw.get("method"),
-            "update_count": raw.get("update_count"),
-            "actor_semantics": semantics,
-            "obs_normalizer_enabled": use_obs_norm,
-            "obs_normalizer_count": obs_norm_count,
-            "obs_normalizer_eps": 1e-2 if use_obs_norm else None,
-        }
-        return actor.eval(), obs_norm.eval(), run_doc, meta
-
-    # Branch 2: Full learner checkpoint via flashmimic.algorithms.checkpoint.load_actor_checkpoint
+    """Load either a portable actor-pack OR a full FlashSAC learner checkpoint strictly."""
     from flashmimic.algorithms.checkpoint import load_actor_checkpoint
+    from flashmimic.config_schema import normalize_joint_pos_scale
+    from flashmimic.robots import from_cfg
 
     restored = load_actor_checkpoint(
         checkpoint_path,
@@ -445,11 +212,38 @@ def load_actor_and_config(
         device="cpu",
         ema_half_life=ema_half_life,
     )
+    robot_spec = from_cfg(restored.config)
+    if robot_spec.name != "g1_29dof":
+        raise ValueError(
+            f"G1 ONNX export requires g1_29dof config, got robot={robot_spec.name!r}"
+        )
+    jp_cfg = restored.config.get("env", {}).get("actions", {}).get("joint_pos", {})
+    act_names = jp_cfg.get("actuator_names") if isinstance(jp_cfg, Mapping) else None
+    if act_names is not None and tuple(act_names) != tuple(SONIC_JOINT_ORDER):
+        raise ValueError(
+            "G1 ONNX export refuses non-canonical env.actions.joint_pos.actuator_names order"
+        )
+    declared_scale = normalize_joint_pos_scale(restored.config, robot_spec.name)
+    if declared_scale is not None:
+        for jname, sc, canon in zip(
+            SONIC_JOINT_ORDER, declared_scale, SONIC_ACTION_SCALE_SDK, strict=True
+        ):
+            if not math.isclose(float(sc), float(canon), rel_tol=1e-4, abs_tol=1e-5):
+                raise ValueError(
+                    f"G1 ONNX export refuses mismatched env.actions.joint_pos.scale[{jname!r}]="
+                    f"{sc:.8g} != canonical G1 scale {float(canon):.8g}"
+                )
+    semantics = restored.metadata["actor_semantics"]
+    if int(semantics["obs_dim"]) != ACTOR_OBS_DIM or int(semantics["action_dim"]) != SONIC_ACTION_DIM:
+        raise ValueError(
+            f"G1 ONNX export requires obs_dim={ACTOR_OBS_DIM}, action_dim={SONIC_ACTION_DIM}; "
+            f"got ({semantics['obs_dim']}, {semantics['action_dim']})"
+        )
     run_doc = {"config": restored.config}
     norm = restored.obs_normalizer
     if hasattr(norm, "_mean") and hasattr(norm, "_std"):
         eps = float(getattr(norm, "eps", 1e-2))
-        obs_norm = FrozenEmpiricalNorm(mean=norm._mean, std=norm._std, eps=eps)
+        obs_norm: nn.Module = FrozenEmpiricalNorm(mean=norm._mean, std=norm._std, eps=eps)
         obs_norm_count = restored.metadata.get("obs_normalizer_count")
         use_obs_norm = True
     else:
@@ -459,8 +253,14 @@ def load_actor_and_config(
         eps = None
     meta = {
         "source_kind": restored.metadata.get("source_kind", "full_learner_checkpoint"),
+        "schema": restored.metadata.get("schema"),
+        "run_id": restored.metadata.get("run_id"),
+        "variant": restored.metadata.get("variant"),
+        "seed": restored.metadata.get("seed"),
+        "window": restored.metadata.get("window"),
+        "method": restored.metadata.get("method"),
         "update_count": restored.metadata.get("update_count"),
-        "actor_semantics": restored.metadata.get("actor_semantics"),
+        "actor_semantics": semantics,
         "obs_normalizer_enabled": use_obs_norm,
         "obs_normalizer_count": obs_norm_count,
         "obs_normalizer_eps": eps,

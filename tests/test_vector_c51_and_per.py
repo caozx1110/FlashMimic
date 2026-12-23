@@ -11,33 +11,11 @@ from flashmimic.algorithms.c51_per import (
     parse_c51_per_config,
 )
 from flashmimic.algorithms.vector_c51 import (
-    DEFAULT_CHANNEL_TERMS,
-    NUM_VECTOR_CHANNELS,
     EnsembleVectorCategoricalValue,
-    build_reward_channel_matrix,
     compute_vector_categorical_td_target,
     vector_c51_critic_losses,
     vector_c51_critic_losses_with_per,
 )
-
-
-def test_reward_channel_matrix_is_exhaustive_partition() -> None:
-    terms = [
-        *DEFAULT_CHANNEL_TERMS["r_root"],
-        *DEFAULT_CHANNEL_TERMS["r_body"],
-        *DEFAULT_CHANNEL_TERMS["r_foot"],
-        *DEFAULT_CHANNEL_TERMS["r_reg"],
-        "residual_action_acc_l2",  # extra term must fall back to r_reg (ch 3)
-    ]
-    mat, assignment = build_reward_channel_matrix(terms)
-    assert mat.shape == (len(terms), NUM_VECTOR_CHANNELS)
-    # Every term maps to exactly one channel -> exact algebraic sum conservation.
-    torch.testing.assert_close(mat.sum(dim=1), torch.ones(len(terms)))
-    assert "residual_action_acc_l2" in assignment["r_reg"]
-
-    raw_step_rewards = torch.randn(32, len(terms))
-    vec = raw_step_rewards @ mat
-    torch.testing.assert_close(vec.sum(dim=-1), raw_step_rewards.sum(dim=-1), atol=1e-5, rtol=0.0)
 
 
 def test_ensemble_vector_c51_expectation_and_bellman_projection() -> None:

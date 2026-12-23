@@ -14,7 +14,7 @@ import yaml
 from flashmimic.config import DEFAULT_RECIPE_NAME, load_config
 from flashmimic.runtime import ensure_cuda_home_for_torch
 from flashmimic.utils import atomic_json
-from flashmimic_v2.runner import V2AssetSpec, run_v2_training, validate_v2_config
+from flashmimic.engine.runner import AssetSpec, run_training, validate_training_config
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -192,6 +192,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
+    if args.max_iterations is not None and args.progress_clock == "wall_clock":
+        print(
+            "ERROR: Invalid configuration: --max-iterations cannot be combined with --progress-clock wall_clock.",
+            file=sys.stderr,
+        )
+        return 2
+
     effective_sidecar = args.motion_store_dir or args.mmap_sidecar
     try:
         cfg_dict = load_config(
@@ -210,9 +217,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
         return 2
 
-    if "flashmimic_v2" not in cfg_dict:
+    if "flashmimic" not in cfg_dict:
         print(
-            "ERROR: Missing required 'flashmimic_v2' engine section in resolved configuration.",
+            "ERROR: Missing required 'flashmimic' engine section in resolved configuration.",
             file=sys.stderr,
         )
         return 2
@@ -223,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with warnings.catch_warnings(record=True) as caught_warnings:
             warnings.simplefilter("always")
-            resolved = validate_v2_config(
+            resolved = validate_training_config(
                 cfg_dict,
                 core_index=args.core_index,
                 seed=args.seed,
@@ -248,20 +255,27 @@ def main(argv: list[str] | None = None) -> int:
         print(f"WARNING: {w.message}", file=sys.stderr)
 
     manifest = resolved.to_manifest()
-    if args.validate_only:
-        out_dir = args.output_dir or (
-            Path(cfg_dict["training"]["log_dir"])
-            if cfg_dict.get("training", {}).get("log_dir")
-            else None
+    effective_output_dir = (
+        args.output_dir.expanduser().resolve()
+        if args.output_dir is not None
+        else (Path(resolved.output_dir).expanduser().resolve() if resolved.output_dir else None)
+    )
+    if effective_output_dir is None:
+        print(
+            "ERROR: Invalid configuration: Missing output/log destination; "
+            "set training.log_dir in the config or pass --output-dir explicitly.",
+            file=sys.stderr,
         )
-        if out_dir is not None:
-            resolved_out = Path(out_dir).expanduser().resolve()
-            resolved_out.mkdir(parents=True, exist_ok=True)
+        return 2
+
+    if args.validate_only:
+        if args.output_dir is not None:
+            effective_output_dir.mkdir(parents=True, exist_ok=True)
             atomic_json(
-                resolved_out / "config.json",
+                effective_output_dir / "config.json",
                 {"schema": "flashmimic.run-config", "config": resolved.raw_config},
             )
-            atomic_json(resolved_out / "resolved_manifest.json", manifest)
+            atomic_json(effective_output_dir / "resolved_manifest.json", manifest)
         print(json.dumps({"ok": True, "validate_only": True, "manifest": manifest}, indent=2, sort_keys=True))
         return 0
 
@@ -287,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: Invalid configuration: {exc}", file=sys.stderr)
         return 2
 
-    assets = V2AssetSpec(
+    assets = AssetSpec(
         backend=args.backend,
         xml_path=args.xml_path,
         motion_store_dir=motion_store_dir,
@@ -296,12 +310,12 @@ def main(argv: list[str] | None = None) -> int:
         use_cuda_graph=not bool(args.no_cuda_graph),
     )
     try:
-        result = run_v2_training(
+        result = run_training(
             resolved,
             assets=assets,
             max_updates=args.max_updates,
             max_env_steps=args.max_env_steps,
-            output_dir=args.output_dir,
+            output_dir=effective_output_dir,
         )
     except (ValueError, FileNotFoundError) as exc:
         print(f"ERROR: Training launch rejected: {exc}", file=sys.stderr)

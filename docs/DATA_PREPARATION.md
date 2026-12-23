@@ -8,7 +8,9 @@ File-backed training via `flashmimic-train` requires a verified 50 Hz `manifest.
 
 ## 1. Canonical Motion Clip & Manifest Schema
 
-Every clip `.npz` validated by `flashmimic-prepare-data mmap` / `verify` (for Unitree G1 29-DoF) must contain the scalar `int32` field `fps = 50` plus all **14** `float32` arrays (`ROBOT_FIELD_SHAPES` + `SMPL_SHAPES` in `src/flashmimic/data/motion_store.py`), with `T >= 3` frames aligned to `G1.joints` (29-DoF SDK order) and `G1.bodies` (14 tracked bodies):
+Every clip `.npz` validated by `flashmimic-prepare-data mmap` / `verify` must contain the scalar `int32` field `fps = 50` plus all **14** `float32` arrays (`robot_field_shapes_for_spec(spec)` + `SMPL_SHAPES` in `src/flashmimic/data/motion_store.py`), with `T >= 3` frames aligned to any registered `RobotSpec`:
+- **Unitree G1 (29-DoF)**: `spec = G1` (`joint_order = list(G1.joints)`, `body_order = list(G1.bodies)`, `joint_pos/joint_vel` shape `(T, 29)`, 14 tracked bodies).
+- **EngineAI T800 (25-DoF)**: `spec = T800` (`joint_order = list(T800.joints)`, `body_order = list(T800.bodies)`, `joint_pos/joint_vel` shape `(T, 25)`, 14 tracked bodies).
 
 | Array Key | Shape | Dtype | Description |
 | :--- | :---: | :---: | :--- |
@@ -17,8 +19,8 @@ Every clip `.npz` validated by `flashmimic-prepare-data mmap` / `verify` (for Un
 | `root_quat` | `(T, 4)` | `float32` | Root world quaternion (`wxyz`, unit norm) |
 | `root_lin_vel_w` | `(T, 3)` | `float32` | Root world linear velocity (m/s) |
 | `root_ang_vel_w` | `(T, 3)` | `float32` | Root world angular velocity (rad/s) |
-| `joint_pos` | `(T, 29)` | `float32` | Reference joint angles (rad, canonical SDK order) |
-| `joint_vel` | `(T, 29)` | `float32` | Reference joint velocities (rad/s) |
+| `joint_pos` | `(T, D)` | `float32` | Reference joint angles (rad, canonical SDK order; `D=29` G1 / `D=25` T800) |
+| `joint_vel` | `(T, D)` | `float32` | Reference joint velocities (rad/s; `D=29` G1 / `D=25` T800) |
 | `body_pos_w` | `(T, 14, 3)` | `float32` | Tracked body world positions (m) |
 | `body_quat_w` | `(T, 14, 4)` | `float32` | Tracked body world quaternions (`wxyz`, unit norm) |
 | `body_lin_vel_w` | `(T, 14, 3)` | `float32` | Tracked body world linear velocities (m/s) |
@@ -30,23 +32,24 @@ Every clip `.npz` validated by `flashmimic-prepare-data mmap` / `verify` (for Un
 
 The companion `manifest.json` must declare:
 - `schema: "unilab.sonic.motion"`, `version: 1`, `fps: 50`
-- `joint_order`: `list(G1.joints)` and `body_order`: `list(G1.bodies)`
+- `joint_order`: `list(spec.joints)` and `body_order`: `list(spec.bodies)` (`spec = G1` or `T800`)
 - `fields`: list of all 14 `{"name": <key>, "dtype": "float32", "shape": ["num_frames", *tail]}` entries
 - `clips`: list of `{"id", "path", "num_frames", "fps", "has_smpl", "sha256"}` entries (plus recommended unique non-negative integer `source_clip_id` for deterministic prototype-index order binding).
 
-### Minimal Runnable Store Generator Example
+### Minimal Runnable Store Generator Example (G1 or T800)
 
 ```python
 import hashlib, json
 from pathlib import Path
 import numpy as np
 from flashmimic.data.motion_store import SMPL_SHAPES
-from flashmimic.data.robot_motions import ROBOT_FIELD_SHAPES
-from flashmimic.robots import G1
+from flashmimic.data.robot_motions import robot_field_shapes_for_spec
+from flashmimic.robots import G1  # or T800
 
+spec = G1  # swap to T800 for EngineAI T800 (25-DoF)
 store = Path("motion_store")
 (store / "clips").mkdir(parents=True, exist_ok=True)
-shapes = ROBOT_FIELD_SHAPES | SMPL_SHAPES
+shapes = robot_field_shapes_for_spec(spec) | SMPL_SHAPES
 T = 120
 arrays = {"fps": np.asarray(50, dtype=np.int32)}
 for name, tail in shapes.items():
@@ -54,7 +57,7 @@ for name, tail in shapes.items():
     if name in ("root_quat", "body_quat_w"):
         arr[..., 0] = 1.0
     elif name in ("root_pos", "body_pos_w"):
-        arr[..., 2] = 0.793
+        arr[..., 2] = 0.793 if spec is G1 else 1.02
     arrays[name] = arr
 clip_path = store / "clips/000000.npz"
 np.savez(clip_path, **arrays)
@@ -62,8 +65,8 @@ manifest = {
     "schema": "unilab.sonic.motion",
     "version": 1,
     "fps": 50,
-    "joint_order": list(G1.joints),
-    "body_order": list(G1.bodies),
+    "joint_order": list(spec.joints),
+    "body_order": list(spec.bodies),
     "fields": [{"name": k, "dtype": "float32", "shape": ["num_frames", *v]} for k, v in shapes.items()],
     "clips": [{
         "id": "stand_0",

@@ -409,12 +409,37 @@ def load_store_tensor(
     device="cpu",
     chunk_frames: int = 262144,
     receipt_path: Path | str | None = None,
+    exclude_clip_ids: Sequence[int] | None = None,
 ):
     """Stream a RobotSpec mmap store directly into a contiguous float32 tensor without writing an extra .npy copy."""
     import torch
 
     store, manifest = Path(store_dir), Path(manifest_path)
     ends, arrays = _validate_store_manifest_binding(store, manifest, spec, receipt_path=receipt_path)
+    if exclude_clip_ids:
+        lengths = np.diff(np.r_[0, ends]).astype(np.int64)
+        excl = sorted({int(c) for c in exclude_clip_ids})
+        if any(c < 0 or c >= len(lengths) for c in excl):
+            raise ValueError(f"exclude_clip_ids out of range [0, {len(lengths)}): {excl}")
+        keep = np.delete(np.arange(len(lengths), dtype=np.int64), excl)
+        if len(keep) == 0:
+            raise ValueError("exclude_clip_ids removed every clip from motion store")
+        ends = np.cumsum(lengths[keep], dtype=np.int64)
+        shifts = (lengths.cumsum()[keep] - ends).astype(np.int64)
+        total = int(ends[-1])
+        out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
+        start = 0
+        for i in np.r_[np.flatnonzero(np.diff(shifts)), len(ends) - 1]:
+            shift = int(shifts[i])
+            end_i = int(ends[i])
+            for a in range(start, end_i, int(chunk_frames)):
+                b = min(a + int(chunk_frames), end_i)
+                chunk = pack({k: v[a + shift : b + shift] for k, v in arrays.items()}, spec=spec).astype(
+                    np.float32, copy=False
+                )
+                out[a:b].copy_(torch.from_numpy(np.ascontiguousarray(chunk)), non_blocking=False)
+            start = end_i
+        return out, ends
     total = int(ends[-1])
     out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
     for a in range(0, total, int(chunk_frames)):
@@ -445,87 +470,18 @@ def pack_store(path, store_dir, manifest_path, *, spec: RobotSpec = G1, create=F
     return data, ends
 
 
-def sources(seed, native):
-    receipt = json.loads((seed / "receipt.json").read_text())
-    manifest = native / "data-official-store-v1/manifest.json"
-    if hashlib.sha256(manifest.read_bytes()).hexdigest() != receipt["source_manifest_sha256"]:
-        raise ValueError("manifest")
-    store = native / "data-official-mmap-v1"
-    meta = json.loads((store / "metadata.json").read_text())
-    if meta["effective_body_order"] != BODIES or meta["effective_joint_order"] != json.loads(
-        (seed / "joint_names.json").read_text()
-    ):
-        raise ValueError("order")
-    lengths = np.array([x["num_frames"] for x in json.loads(manifest.read_text())["clips"]])
-    ids = np.array(json.loads((seed / "source_clip_index.json").read_text()))
-    ends = np.load(seed / "motion_ends.npy")
-    np.testing.assert_array_equal(
-        np.delete(np.arange(len(lengths)), receipt["excluded_clips"]), ids
-    )
-    np.testing.assert_array_equal(ends, lengths[ids].cumsum())
-    if len(ends) != 129780 or receipt["fps"] != 50 or ends[-1] != 47521707:
-        raise ValueError("BONES identity")
-    shifts = (lengths.cumsum()[ids] - ends).astype(np.int64)
-    arrays = {
-        k: np.load(store / "arrays" / (k + ".npy"), mmap_mode="r")
-        for k in (
-            "body_pos_w",
-            "body_quat_w",
-            "body_lin_vel_w",
-            "body_ang_vel_w",
-            "joint_pos",
-            "joint_vel",
-        )
-    }
-    return arrays, ends, shifts
-
-
-def bones(path, seed, native, create=False):
-    arrays, ends, shifts = sources(Path(seed), Path(native))
-    path = Path(path)
-    if create:
-        tmp = path.with_suffix(".partial.npy")
-        if path.exists() or tmp.exists():
-            raise FileExistsError(path)
-        out = np.lib.format.open_memmap(tmp, "w+", np.float32, (int(ends[-1]), WIDTH))
-        start = 0
-        for i in np.r_[np.flatnonzero(np.diff(shifts)), len(ends) - 1]:
-            shift = shifts[i]
-            for a in range(start, int(ends[i]), 65536):
-                b = min(a + 65536, ends[i])
-                out[a:b] = pack({k: v[a + shift : b + shift] for k, v in arrays.items()})
-            start = int(ends[i])
-        out.flush()
-        del out
-        tmp.rename(path)
-    data = np.load(path, mmap_mode="r")
-    if data.shape != (ends[-1], WIDTH) or data.dtype != np.float32:
-        raise ValueError("packed layout")
-    idx = np.unique(
-        np.r_[
-            0,
-            ends[-1] - 1,
-            ends[np.flatnonzero(np.diff(shifts))],
-            np.random.default_rng(555).integers(ends[-1], size=128),
-        ]
-    )
-    raw = idx + shifts[np.searchsorted(ends, idx, side="right")]
-    expect = pack({k: v[raw] for k, v in arrays.items()})
-    np.testing.assert_array_equal(data[idx].view("u4"), expect.view("u4"))
-    for key, sl in zip(
-        ("root_pos_w", "root_quat_w", "root_lin_vel_w", "root_ang_vel_w", "joint_pos", "joint_vel"),
-        (slice(3), slice(3, 7), slice(7, 10), slice(10, 13), slice(182, 211), slice(211, 240)),
-        strict=True,
-    ):
-        source = np.load(Path(seed) / (key + ".npy"), mmap_mode="r")
-        np.testing.assert_array_equal(data[idx, sl].view("u4"), source[idx].view("u4"))
-    return data, ends
-
-
 class Sampling:
     """50-frame failure bins, mixed 1:1 with inverse sqrt coverage, 24-step refresh."""
 
-    def __init__(self, ref, ends, fail_mix=0.5, excluded_clips=None, clip_balance_weights=None):
+    def __init__(
+        self,
+        ref,
+        ends,
+        fail_mix=0.5,
+        excluded_clips=None,
+        clip_balance_weights=None,
+        device=None,
+    ):
         import torch
 
         self.fail_mix = float(fail_mix)
@@ -535,7 +491,7 @@ class Sampling:
         lengths = np.diff(np.r_[0, ends])
         count = (lengths + 49) // 50
         ids = np.repeat(np.arange(len(ends)), count)
-        self.device = ref.device
+        self.device = torch.device(ref.device if device is None else device)
 
         def tensor(x):
             return torch.as_tensor(x, device=self.device)
@@ -558,6 +514,8 @@ class Sampling:
             speed = self.fail.clone().zero_()
             for a in range(0, len(ref), 1 << 20):
                 piece = ref[a : a + (1 << 20)]
+                if piece.device != self.device:
+                    piece = piece.to(self.device)
                 f = torch.arange(a, a + len(piece), device=self.device)
                 idx = self.bin(f)
                 height.scatter_add_(0, idx, piece[:, 2].double())
@@ -650,14 +608,15 @@ class PrototypeCriticalSampling(Sampling):
         *,
         core_sha256=None,
         rewind=(15, 75),
-        schedule_mode="v1",
+        schedule_mode="standard",
         excluded_clips=None,
+        device=None,
     ):
         import torch
 
         self.num_envs = int(num_envs)
         self.schedule_mode = str(schedule_mode)
-        if self.schedule_mode not in ("v1", "v2", "v3"):
+        if self.schedule_mode not in ("standard", "fast_decay", "hard_tail"):
             raise ValueError(f"invalid schedule_mode: {schedule_mode!r}")
         self.rewind_min, self.rewind_max = int(rewind[0]), int(rewind[1])
         if not (1 <= self.rewind_min <= self.rewind_max):
@@ -680,7 +639,11 @@ class PrototypeCriticalSampling(Sampling):
             raise ValueError("all core clips excluded")
         self._lengths_arr = np.diff(np.r_[0, ends])
         super().__init__(
-            ref, ends, fail_mix=0.65 if self.schedule_mode == "v3" else 0.5, excluded_clips=excl_set
+            ref,
+            ends,
+            fail_mix=0.65 if self.schedule_mode == "hard_tail" else 0.5,
+            excluded_clips=excl_set,
+            device=device,
         )
         self.core_clips = torch.as_tensor(self._core_list, dtype=torch.long, device=self.device)
         self.clip_lengths = torch.as_tensor(self._lengths_arr, dtype=torch.long, device=self.device)
@@ -697,7 +660,7 @@ class PrototypeCriticalSampling(Sampling):
 
     def set_schedule(self, frac):
         f = min(1.0, max(0.0, float(frac)))
-        if self.schedule_mode == "v3":
+        if self.schedule_mode == "hard_tail":
             if f <= 0.06:
                 pc, pr = 1.0, 0.0
             elif f <= 0.22:
@@ -707,7 +670,7 @@ class PrototypeCriticalSampling(Sampling):
                 pc, pr = 0.0, 0.40 - 0.22 * (f - 0.22) / 0.50
             else:
                 pc, pr = 0.0, 0.18
-        elif self.schedule_mode == "v2":
+        elif self.schedule_mode == "fast_decay":
             if f <= 0.06:
                 pc, pr = 1.0, 0.0
             elif f <= 0.22:
@@ -778,6 +741,7 @@ class SourceBalancedCriticalSampling(Sampling):
         fail_mix=0.65,
         rewind=(15, 75),
         p_crit=0.25,
+        device=None,
     ):
         import torch
 
@@ -799,7 +763,7 @@ class SourceBalancedCriticalSampling(Sampling):
                     else 1.0 / len(unique_fams)
                 )
                 clip_bal[m] = target_mass / max(float(lengths[m].sum()), 1.0)
-        super().__init__(ref, ends, fail_mix=fail_mix, clip_balance_weights=clip_bal)
+        super().__init__(ref, ends, fail_mix=fail_mix, clip_balance_weights=clip_bal, device=device)
         self.critical = torch.full((self.num_envs,), -1, dtype=torch.int32, device=self.device)
         self.p_crit_val = float(p_crit)
         self.p_crit = torch.tensor(self.p_crit_val, dtype=torch.float32, device=self.device)
@@ -838,9 +802,9 @@ class SourceBalancedCriticalSampling(Sampling):
 
 
 class FlatTerrainMixedSampling:
-    """CUDA-graph-safe stratified mixer combining full BONES-129k flat + paired terrain samplers.
+    """CUDA-graph-safe stratified mixer combining full flat and paired terrain samplers.
 
-    Supports either the legacy single-ramp interface (``terrain_prob_start``,
+    Supports either a single-ramp interface (``terrain_prob_start``,
     ``terrain_prob_end``, ``terrain_ramp_frac``) or a general piecewise-linear
     knot schedule ``terrain_prob_knots`` of strictly increasing ``(frac, prob)``
     pairs (e.g., mid-training terrain plateau followed by tail flat-polishing

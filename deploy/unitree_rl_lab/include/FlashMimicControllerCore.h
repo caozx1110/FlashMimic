@@ -247,6 +247,31 @@ private:
 // has continuous peak speed pi * |dq| / (2 * T) and discrete peak speed
 // |dq| / dt * sin(pi / (2 * N)) <= pi * |dq| / (2 * N * dt).
 // Choosing N >= ceil(pi * max_dq / (2 * max_vel_rad_s * step_dt)) guarantees both <= max_vel_rad_s.
+// Fails closed (returns 0u) when any pose endpoint or timing/velocity parameter is non-finite or invalid.
+constexpr uint32_t kMaxLeadInSteps = 60000u;
+constexpr float kExpectedControlDtS = 0.02f;
+constexpr float kControlDtToleranceS = 1e-4f;
+constexpr int64_t kMaxStepDtNs = 1000000000LL;  // 1.0 s hard upper bound
+
+// Validate the 50 Hz control timestep and convert to a strictly positive integer
+// nanosecond count without float-to-int64 overflow UB. Returns 0 on invalid input.
+inline int64_t validate_step_dt_ns(float step_dt)
+{
+    if (!std::isfinite(step_dt) || step_dt <= 0.0f) {
+        return 0;
+    }
+    const double dt_s = static_cast<double>(step_dt);
+    if (std::fabs(dt_s - static_cast<double>(kExpectedControlDtS)) >
+        static_cast<double>(kControlDtToleranceS)) {
+        return 0;
+    }
+    const double ns_d = std::round(dt_s * 1e9);
+    if (!std::isfinite(ns_d) || ns_d < 1.0 || ns_d > static_cast<double>(kMaxStepDtNs)) {
+        return 0;
+    }
+    return static_cast<int64_t>(ns_d);
+}
+
 inline uint32_t compute_safe_lead_in_steps(
     const std::array<float, kNumJoints>& q_start_sdk,
     const std::array<float, kNumJoints>& q_target_sdk,
@@ -254,10 +279,15 @@ inline uint32_t compute_safe_lead_in_steps(
     float max_vel_rad_s = kDefaultMaxLeadInVelRadS,
     uint32_t min_steps = kMinLeadInSteps)
 {
+    if (!std::isfinite(step_dt) || step_dt <= 0.0f ||
+        !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f ||
+        min_steps > kMaxLeadInSteps) {
+        return 0u;
+    }
     double max_dq = 0.0;
     for (size_t j = 0; j < kNumJoints; ++j) {
         if (!std::isfinite(q_start_sdk[j]) || !std::isfinite(q_target_sdk[j])) {
-            return min_steps;
+            return 0u;
         }
         const double dq = std::fabs(
             static_cast<double>(q_target_sdk[j]) - static_cast<double>(q_start_sdk[j]));
@@ -265,11 +295,20 @@ inline uint32_t compute_safe_lead_in_steps(
             max_dq = dq;
         }
     }
-    if (!std::isfinite(step_dt) || step_dt <= 0.0f || !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f) {
-        return min_steps;
+    const double denom = 2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt);
+    if (!std::isfinite(denom) || denom <= 0.0) {
+        return 0u;
     }
-    const double needed = std::ceil(
-        (kPiDouble * max_dq) / (2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt)));
+    const double raw_needed = (kPiDouble * max_dq) / denom;
+    if (!std::isfinite(raw_needed) || raw_needed < 0.0 ||
+        raw_needed > static_cast<double>(kMaxLeadInSteps)) {
+        return 0u;
+    }
+    const double needed = std::ceil(raw_needed);
+    if (!std::isfinite(needed) || needed < 0.0 ||
+        needed > static_cast<double>(kMaxLeadInSteps)) {
+        return 0u;
+    }
     const uint32_t computed = (needed > 0.0) ? static_cast<uint32_t>(needed) : 0u;
     return std::max(min_steps, computed);
 }

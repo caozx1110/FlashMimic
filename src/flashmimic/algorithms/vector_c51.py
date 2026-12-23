@@ -44,7 +44,7 @@ from torch import optim
 from unilab.rl.algos.flash_sac.layers import EnsembleCategoricalValue, EnsembleUnitLinear
 from unilab.rl.algos.flash_sac.objectives import select_min_q_log_probs
 
-from ..robots.g1 import SONIC_JOINT_ORDER, SONIC_POLICY_JOINT_ORDER
+from ..robots.g1 import SONIC_POLICY_JOINT_ORDER
 
 SONIC_ACTION_DIM = len(SONIC_POLICY_JOINT_ORDER)
 
@@ -57,41 +57,9 @@ VECTOR_CHANNEL_NAMES: tuple[str, ...] = (
     "r_reg",
 )
 
-DEFAULT_CHANNEL_TERMS: dict[str, tuple[str, ...]] = {
-    "r_root": (
-        "motion_global_root_pos",
-        "motion_global_root_ori",
-        "motion_anchor_lin_vel_xy",
-        "motion_anchor_displacement_xy",
-    ),
-    "r_body": (
-        "motion_body_pos",
-        "motion_body_ori",
-        "motion_body_lin_vel",
-        "motion_body_ang_vel",
-        "limb_segment_direction_cosine",
-        "tracking_vr_5point",
-    ),
-    "r_foot": (
-        "upright_swing_foot_clearance_penalty",
-        "feet_acc",
-    ),
-    "r_reg": (
-        "action_rate_l2",
-        "joint_limit",
-    ),
-}
-
-# Exact G1 URDF upper-limb arm joint identification in canonical & policy action orders.
+# Exact G1 URDF upper-limb arm joint identification in policy action order.
 _ARM_JOINT_TOKENS = ("shoulder", "elbow", "wrist")
 _LOWER_WAIST_TOKENS = ("hip", "knee", "ankle", "waist")
-
-ARM_JOINT_NAMES: tuple[str, ...] = tuple(
-    name for name in SONIC_JOINT_ORDER if any(tok in name for tok in _ARM_JOINT_TOKENS)
-)
-LOWER_WAIST_JOINT_NAMES: tuple[str, ...] = tuple(
-    name for name in SONIC_JOINT_ORDER if any(tok in name for tok in _LOWER_WAIST_TOKENS)
-)
 
 # Action tensor indices in SONIC_POLICY_JOINT_ORDER (the actor's 29-D output space).
 POLICY_ARM_JOINT_INDICES: tuple[int, ...] = tuple(
@@ -106,9 +74,7 @@ POLICY_LOWER_WAIST_JOINT_INDICES: tuple[int, ...] = tuple(
 )
 
 if (
-    len(ARM_JOINT_NAMES) != 14
-    or len(LOWER_WAIST_JOINT_NAMES) != 15
-    or len(POLICY_ARM_JOINT_INDICES) != 14
+    len(POLICY_ARM_JOINT_INDICES) != 14
     or len(POLICY_LOWER_WAIST_JOINT_INDICES) != 15
     or set(POLICY_ARM_JOINT_INDICES) | set(POLICY_LOWER_WAIST_JOINT_INDICES) != set(range(SONIC_ACTION_DIM))
     or set(POLICY_ARM_JOINT_INDICES) & set(POLICY_LOWER_WAIST_JOINT_INDICES)
@@ -257,73 +223,7 @@ def parse_vector_c51_config(spec: Mapping[str, Any] | None) -> VectorC51Config |
 
 
 # ---------------------------------------------------------------------------
-# 1. Exhaustive 4-Channel Physical Reward Decomposition Matrix
-# ---------------------------------------------------------------------------
-
-
-def build_reward_channel_matrix(
-    term_names: Sequence[str],
-    *,
-    device: str | torch.device = "cpu",
-    channel_terms: Mapping[str, Sequence[str]] | None = None,
-) -> tuple[torch.Tensor, dict[str, list[str]]]:
-    """Build a binary ``(num_terms, 4)`` float32 partition matrix mapping every reward term
-    to exactly one physical channel (``r_root``, ``r_body``, ``r_foot``, ``r_reg``).
-
-    Any term not explicitly listed in ``r_root`` / ``r_body`` / ``r_foot`` / ``r_reg``
-    (including zero-weight terms such as ``anti_shake`` and ``undesired_contacts``) is
-    assigned to ``r_reg`` (channel 3) so every row sums to exactly 1.0 and
-    ``sum_k r^(k) == r^total`` holds algebraically for any active term set.
-    """
-    spec = DEFAULT_CHANNEL_TERMS if channel_terms is None else channel_terms
-    term_to_ch: dict[str, int] = {}
-    for ch_idx, ch_name in enumerate(VECTOR_CHANNEL_NAMES):
-        for tname in spec.get(ch_name, ()):
-            if tname in term_to_ch:
-                raise ValueError(f"Reward term {tname!r} assigned to multiple Vector-C51 channels")
-            term_to_ch[tname] = ch_idx
-
-    num_terms = len(term_names)
-    matrix = torch.zeros((num_terms, NUM_VECTOR_CHANNELS), dtype=torch.float32, device=device)
-    assignment: dict[str, list[str]] = {name: [] for name in VECTOR_CHANNEL_NAMES}
-    for term_idx, tname in enumerate(term_names):
-        ch_idx = term_to_ch.get(tname, 3)  # fallback to ch 3 (r_reg) for complete partition
-        matrix[term_idx, ch_idx] = 1.0
-        assignment[VECTOR_CHANNEL_NAMES[ch_idx]].append(tname)
-    return matrix, assignment
-
-
-@torch.no_grad()
-def compute_vector_rewards_from_manager(
-    reward_manager: Any,
-    step_dt: float,
-    channel_matrix: torch.Tensor,
-    *,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Compute ``(num_envs, 4)`` FP32 physical channel rewards from ``reward_manager.step_rewards``.
-
-    ``reward_manager.step_rewards`` holds ``(num_envs, num_terms)`` pre-dt weighted rewards
-    updated inside ``RewardGraph`` / ``RewardManager.compute()``. Multiplying by
-    ``scale = step_dt if reward_manager._scale_by_dt else 1.0`` and projecting through
-    the binary partition matrix ``channel_matrix`` yields exact 4-channel rewards satisfying
-    ``max|sum_k r^(k) - r^total| < 1e-6`` with zero ``RewardGraph`` modifications.
-    """
-    scale = float(step_dt) if bool(getattr(reward_manager, "_scale_by_dt", True)) else 1.0
-    step_rewards = reward_manager.step_rewards
-    if out is None:
-        vec = torch.matmul(step_rewards, channel_matrix)
-        if scale != 1.0:
-            vec.mul_(scale)
-        return vec
-    torch.matmul(step_rewards, channel_matrix, out=out)
-    if scale != 1.0:
-        out.mul_(scale)
-    return out
-
-
-# ---------------------------------------------------------------------------
-# 2. Pure PyTorch GPU n-step 4-Channel Replay Gather & Discount Accumulation
+# 1. Pure PyTorch GPU n-step 4-Channel Replay Gather & Discount Accumulation
 # ---------------------------------------------------------------------------
 
 
@@ -394,9 +294,9 @@ def accumulate_n_step_vec_returns(
 class EnsembleVectorCategoricalValue(EnsembleCategoricalValue):
     """4-channel C51 categorical value head sharing the FlashSACDoubleCritic trunk.
 
-    Keeps ``self.support`` (shape ``(num_bins,)``) compatible with ``tensor_checkpoint.py``
-    and also stores ``self.channel_supports`` (shape ``(num_channels, num_bins)``) so
-    per-channel support bounds can be configured cleanly if needed.
+    Keeps ``self.support`` (shape ``(num_bins,)``) compatible with standard
+    single-head C51 checkpoint serialization and also stores ``self.channel_supports``
+    (shape ``(num_channels, num_bins)``) for per-channel support bounds.
 
     Output shapes:
       - ``values``:   ``[E, B, K]``
@@ -708,7 +608,7 @@ def evaluate_vector_c51_actor_q(
 
 
 # ---------------------------------------------------------------------------
-# 5. Learner Installation Hook (Zero tensor_checkpoint.py Edits!)
+# 4. Learner Installation Hook
 # ---------------------------------------------------------------------------
 
 
@@ -733,10 +633,6 @@ def apply_vector_c51(learner: Any, spec: Mapping[str, Any] | None) -> VectorC51C
     cfg = parse_vector_c51_config(spec)
     if cfg is None:
         return None
-    if getattr(learner, "value_heads", None) is not None:
-        raise ValueError("vector_c51 and value_heads are mutually exclusive")
-    if getattr(learner, "critic_config", None) is not None:
-        raise ValueError("vector_c51 expects standard FlashSACDoubleCritic trunk")
 
     old_pred = learner.critic.predictor
     num_qs, num_bins, hidden_dim = (int(x) for x in old_pred.logit_w.weight.shape)
@@ -818,11 +714,8 @@ def refresh_vector_c51_causal_mask(learner: Any, *, log: bool = True) -> tuple[f
 
 
 __all__ = [
-    "ARM_JOINT_NAMES",
-    "DEFAULT_CHANNEL_TERMS",
     "DEFAULT_ENTROPY_CHANNEL_WEIGHTS",
     "EnsembleVectorCategoricalValue",
-    "LOWER_WAIST_JOINT_NAMES",
     "NUM_VECTOR_CHANNELS",
     "POLICY_ARM_JOINT_INDICES",
     "POLICY_LOWER_WAIST_JOINT_INDICES",
@@ -831,10 +724,8 @@ __all__ = [
     "accumulate_n_step_vec_returns",
     "apply_vector_c51",
     "build_policy_arm_mask",
-    "build_reward_channel_matrix",
     "causal_arm_weight",
     "compute_vector_categorical_td_target",
-    "compute_vector_rewards_from_manager",
     "evaluate_vector_c51_actor_q",
     "gather_n_step_vec_rewards",
     "parse_vector_c51_config",
