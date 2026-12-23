@@ -72,6 +72,9 @@ ALLOWED_V2_KEYS = frozenset({
     "acc_weight_initial", "acc_weight_target", "min_entropy_start_frac",
     "allow_early_entropy_anneal", "swa_clock", "swa_wall_clock_minutes",
     "swa_update_steps", "swa_include_final",
+    "disable_sensors", "prune_self_collision", "physics_lod",
+    "unified_learner_graph", "physics_curriculum", "physics_switch_frac",
+    "nn_curriculum", "nn_switch_frac",
 })
 
 ALLOWED_ALGO_KEYS = frozenset({
@@ -813,6 +816,14 @@ class V2ResolvedConfig:
     core_index_meta: dict[str, Any] | None
     checkpoint_selection: Literal["ema", "swa"] | None
     warnings: tuple[str, ...]
+    disable_sensors: bool = False
+    prune_self_collision: bool = False
+    physics_lod: str | None = None
+    unified_learner_graph: bool = False
+    physics_curriculum: str = "none"
+    physics_switch_frac: float = 0.55
+    nn_curriculum: str = "none"
+    nn_switch_frac: float = 0.40
 
     @property
     def updates_per_step(self) -> int:
@@ -852,6 +863,14 @@ class V2ResolvedConfig:
             "direct_mirror": self.direct_mirror,
             "fused_add_step": self.fused_add_step,
             "fast_pipeline": self.fast_pipeline,
+            "unified_learner_graph": self.unified_learner_graph,
+            "disable_sensors": self.disable_sensors,
+            "prune_self_collision": self.prune_self_collision,
+            "physics_lod": self.physics_lod,
+            "physics_curriculum": self.physics_curriculum,
+            "physics_switch_frac": self.physics_switch_frac,
+            "nn_curriculum": self.nn_curriculum,
+            "nn_switch_frac": self.nn_switch_frac,
             "overlap": self.overlap,
             "terrain_enabled": self.terrain_enabled,
             "terrain_box_slots": self.terrain_box_slots,
@@ -1088,6 +1107,27 @@ def validate_v2_config(
     direct_mirror = _req_strict_bool("flashmimic_v2.direct_mirror", v2.get("direct_mirror", True))
     fused_add_step = _req_strict_bool("flashmimic_v2.fused_add_step", v2.get("fused_add_step", True))
     fast_pipeline = _req_strict_bool("flashmimic_v2.fast_pipeline", v2.get("fast_pipeline", True))
+    disable_sensors = _req_strict_bool("flashmimic_v2.disable_sensors", v2.get("disable_sensors", False))
+    prune_self_collision = _req_strict_bool("flashmimic_v2.prune_self_collision", v2.get("prune_self_collision", False))
+    unified_learner_graph = _req_strict_bool("flashmimic_v2.unified_learner_graph", v2.get("unified_learner_graph", False))
+    raw_lod = v2.get("physics_lod")
+    physics_lod = None if raw_lod in (None, "", "none") else str(raw_lod).strip().lower()
+    if physics_lod is not None and physics_lod not in ("stage1_spheres",):
+        raise ValueError(f"flashmimic_v2.physics_lod must be null/'none'/'stage1_spheres', got {raw_lod!r}")
+    physics_curriculum = str(v2.get("physics_curriculum", "none") or "none").strip().lower()
+    if physics_curriculum not in ("none", "lod_2stage"):
+        raise ValueError(f"flashmimic_v2.physics_curriculum must be 'none' or 'lod_2stage', got {physics_curriculum!r}")
+    physics_switch_frac = float(v2.get("physics_switch_frac", 0.55))
+    if not (0.0 < physics_switch_frac < 1.0):
+        raise ValueError(f"flashmimic_v2.physics_switch_frac must be in (0, 1), got {physics_switch_frac!r}")
+    nn_curriculum = str(v2.get("nn_curriculum", "none") or "none").strip().lower()
+    if nn_curriculum not in ("none", "depth_2to3", "width_512to1024"):
+        raise ValueError(
+            f"flashmimic_v2.nn_curriculum must be 'none', 'depth_2to3', or 'width_512to1024', got {nn_curriculum!r}"
+        )
+    nn_switch_frac = float(v2.get("nn_switch_frac", 0.40))
+    if not (0.0 < nn_switch_frac < 1.0):
+        raise ValueError(f"flashmimic_v2.nn_switch_frac must be in (0, 1), got {nn_switch_frac!r}")
     training_cfg = doc.get("training") if isinstance(doc.get("training"), Mapping) else {}
     sp1g = training_cfg.get("single_process_1g") if isinstance(training_cfg.get("single_process_1g"), Mapping) else {}
     sp1g_ov = sp1g.get("overlap_streams")
@@ -1420,6 +1460,14 @@ def validate_v2_config(
         core_index_meta=core_meta,
         checkpoint_selection=checkpoint_selection,
         warnings=tuple(warn_list),
+        disable_sensors=disable_sensors,
+        prune_self_collision=prune_self_collision,
+        physics_lod=physics_lod,
+        unified_learner_graph=unified_learner_graph,
+        physics_curriculum=physics_curriculum,
+        physics_switch_frac=physics_switch_frac,
+        nn_curriculum=nn_curriculum,
+        nn_switch_frac=nn_switch_frac,
     )
 
 
@@ -1925,9 +1973,13 @@ def build_native_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfi
 
             xml = materialize_scene(robot=resolved.robot_spec.name, terrain_box_slots=0)
         act_cfg = resolved.raw_config["env"]["actions"]["joint_pos"]
+        eff_lod = "stage1_spheres" if resolved.physics_curriculum == "lod_2stage" else resolved.physics_lod
         m, drive = model(
             xml, act_cfg, trim=assets.trim, noslip=assets.noslip,
             terrain_box_slots=resolved.terrain_box_slots, spec=resolved.robot_spec,
+            disable_sensors=resolved.disable_sensors,
+            prune_self_collision=resolved.prune_self_collision,
+            physics_lod=eff_lod,
         )
         world = TrainingEngine(
             m, drive, ref, ends, resolved.raw_config,
@@ -2101,6 +2153,7 @@ class V2TrainingRunner:
             )
 
         self.resolved = resolved
+        self._assets = assets
         self.scheduler = scheduler if scheduler is not None else V2CurriculumScheduler(resolved.schedule_config)
         self._world = world
         self._graph = graph
@@ -2135,6 +2188,7 @@ class V2TrainingRunner:
             direct_mirror=self.resolved.direct_mirror,
             fused_add_step=self.resolved.fused_add_step,
             fast_pipeline=self.resolved.fast_pipeline,
+            unified_learner_graph=self.resolved.unified_learner_graph,
             env_steps_per_update=self.resolved.env_steps_per_update,
             updates_per_env_step=self.resolved.updates_per_env_step,
         )
@@ -2328,6 +2382,8 @@ class V2TrainingRunner:
 
         next_log_env_step = self.log_interval_env_steps
         zero_progress_streak = 0
+        nn_grown = False
+        physics_switched = False
 
         budget_u: int | None = max_updates
         if (
@@ -2356,6 +2412,41 @@ class V2TrainingRunner:
                 break
             if budget_u is not None and win_updates >= budget_u:
                 break
+
+            if (
+                self.resolved.physics_curriculum == "lod_2stage"
+                and not physics_switched
+                and progress >= self.resolved.physics_switch_frac
+                and self._assets is not None
+                and self._assets.backend == "native"
+            ):
+                self._sync()
+                stage2_resolved = replace(self.resolved, physics_curriculum="none", physics_lod=None)
+                old_sampler = getattr(world, "sampler", None)
+                w2, g2, c2 = build_native_world_factory(self._assets)(stage2_resolved)
+                if old_sampler is not None and hasattr(w2, "sampler"):
+                    w2.sampler = old_sampler
+                self._world, self._graph = w2, g2
+                if c2 is not None:
+                    self._closer = c2
+                world, graph = w2, g2
+                if isinstance(tracked_graph, _EpisodeAccumulatingGraphProxy):
+                    tracked_graph._graph = graph
+                    tracked_graph._world = world
+                else:
+                    tracked_graph = graph
+                if hasattr(agent, "_fast_explore"):
+                    agent._fast_explore = None
+                self._sync()
+                physics_switched = True
+
+            if self.resolved.nn_curriculum != "none" and not nn_grown and progress >= self.resolved.nn_switch_frac:
+                from flashmimic.algorithms.grow_nn import grow_flashsac_agent
+
+                self._sync()
+                grow_flashsac_agent(agent, mode=self.resolved.nn_curriculum)
+                self._sync()
+                nn_grown = True
 
             cur_state = self.scheduler.apply(progress, world=world)
             # Clamp final step updates_per_env_step AND env_steps_per_update on odd budgets (P0-4).

@@ -337,3 +337,140 @@ def gather_three_step_mirror_direct(
         rb._rew_col, rb._done_col, rb._trunc_col, rb._nobs_sl.start, rb._ncritic_sl.start,
         has_scalars, 512, num_warps=8,
     )
+
+
+@triton.jit
+def pack_three_mirror_direct_devptr(
+    storage, scalars, vec_rewards, indices, mirror_mask,
+    actor_perm, actor_sign, critic_perm, critic_sign, action_perm, action_sign,
+    out_obs, out_nobs, out_critic, out_ncritic, out_act,
+    out_rew, out_done, out_trunc,
+    out_nstep_rew, out_nstep_act, out_nstep_done, out_nstep_trunc,
+    out_nstep_nobs, out_nstep_ncritic, out_nstep_mid,
+    out_nstep_vec_rew,
+    ptr_dev,
+    CAP: tl.constexpr, ENVS: tl.constexpr, SW: tl.constexpr,
+    OBS: tl.constexpr, CRITIC: tl.constexpr, ACT: tl.constexpr,
+    OBS_OFF: tl.constexpr, CRITIC_OFF: tl.constexpr, ACT_OFF: tl.constexpr,
+    R: tl.constexpr, D: tl.constexpr, T: tl.constexpr,
+    NOBS_OFF: tl.constexpr, NCRITIC_OFF: tl.constexpr,
+    HAS_SCALARS: tl.constexpr, HAS_VEC_REW: tl.constexpr, VEC_DIM: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    """CUDA-Graph-capturable 1-pass n_step=3 gather + MirrorFuse + vec_rewards using device ptr."""
+    row = tl.program_id(0).to(tl.int64)
+    pointer = tl.load(ptr_dev).to(tl.int64)
+    initialized = pointer > 0
+    frontier = (pointer - 1) % CAP
+    start = tl.load(indices + row).to(tl.int64)
+    mirrored = tl.load(mirror_mask + row).to(tl.int1)
+    s1, s2 = (start + ENVS) % CAP, (start + 2 * ENVS) % CAP
+    row0, row1, row2 = storage + start * SW, storage + s1 * SW, storage + s2 * SW
+    distance = (frontier - start + CAP) % CAP
+    if HAS_SCALARS:
+        done0 = tl.load(scalars + start * 3 + 1)
+        active1 = initialized & (distance >= ENVS) & ~(done0 > 0.5)
+        done1 = tl.load(scalars + s1 * 3 + 1, active1, other=0.0)
+        active2 = active1 & (distance >= 2 * ENVS) & ~(done1 > 0.5)
+        tail_idx = tl.where(active2, s2, tl.where(active1, s1, start))
+        rew0_s, trunc0_s = tl.load(scalars + start * 3 + 0), tl.load(scalars + start * 3 + 2)
+        reward1 = tl.load(scalars + s1 * 3 + 0, active1, other=0.0)
+        reward2 = tl.load(scalars + s2 * 3 + 0, active2, other=0.0)
+        tail_done, tail_trunc = tl.load(scalars + tail_idx * 3 + 1), tl.load(scalars + tail_idx * 3 + 2)
+    else:
+        done0 = tl.load(row0 + D).to(tl.float32)
+        active1 = initialized & (distance >= ENVS) & ~(done0 > 0.5)
+        done1 = tl.load(row1 + D, active1, other=0.0).to(tl.float32)
+        active2 = active1 & (distance >= 2 * ENVS) & ~(done1 > 0.5)
+        tail_idx = tl.where(active2, s2, tl.where(active1, s1, start))
+        rew0_s, trunc0_s = tl.load(row0 + R).to(tl.float32), tl.load(row0 + T).to(tl.float32)
+        reward1 = tl.load(row1 + R, active1, other=0.0).to(tl.float32)
+        reward2 = tl.load(row2 + R, active2, other=0.0).to(tl.float32)
+        tail_done = tl.load(storage + tail_idx * SW + D).to(tl.float32)
+        tail_trunc = tl.load(storage + tail_idx * SW + T).to(tl.float32)
+    tail = storage + tail_idx * SW
+    tl.store(out_rew + row, rew0_s)
+    tl.store(out_done + row, done0)
+    tl.store(out_trunc + row, trunc0_s)
+    tl.store(out_nstep_rew + row * 3 + 0, rew0_s)
+    tl.store(out_nstep_rew + row * 3 + 1, reward1)
+    tl.store(out_nstep_rew + row * 3 + 2, reward2)
+    tl.store(out_nstep_act + row * 3 + 0, 1.0)
+    tl.store(out_nstep_act + row * 3 + 1, active1.to(tl.float32))
+    tl.store(out_nstep_act + row * 3 + 2, active2.to(tl.float32))
+    tl.store(out_nstep_done + row, tail_done)
+    tl.store(out_nstep_trunc + row, tail_trunc)
+    if HAS_VEC_REW:
+        for ch in tl.static_range(0, VEC_DIM):
+            vr0 = tl.load(vec_rewards + start * VEC_DIM + ch)
+            vr1 = tl.load(vec_rewards + s1 * VEC_DIM + ch, active1, other=0.0)
+            vr2 = tl.load(vec_rewards + s2 * VEC_DIM + ch, active2, other=0.0)
+            base_v = row * (3 * VEC_DIM)
+            tl.store(out_nstep_vec_rew + base_v + 0 * VEC_DIM + ch, vr0)
+            tl.store(out_nstep_vec_rew + base_v + 1 * VEC_DIM + ch, vr1)
+            tl.store(out_nstep_vec_rew + base_v + 2 * VEC_DIM + ch, vr2)
+    offs_a = tl.arange(0, 64)
+    am = offs_a < ACT
+    ap = tl.where(mirrored, tl.load(action_perm + offs_a, am & mirrored, other=0).to(tl.int64), offs_a.to(tl.int64))
+    asgn = tl.load(action_sign + offs_a, am & mirrored, other=1.0)
+    aval = tl.load(row0 + ACT_OFF + ap, am, other=0.0).to(tl.float32)
+    tl.store(out_act + row * ACT + offs_a, tl.where(mirrored, aval * asgn, aval), am)
+    offs = tl.arange(0, BLOCK)
+    for base in tl.static_range(0, OBS, BLOCK):
+        col = base + offs
+        m = col < OBS
+        src = tl.where(mirrored, tl.load(actor_perm + col, m & mirrored, other=0).to(tl.int64), col.to(tl.int64))
+        sgn = tl.load(actor_sign + col, m & mirrored, other=1.0)
+        v0 = tl.load(row0 + OBS_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_obs + row * OBS + col, tl.where(mirrored, v0 * sgn, v0), m)
+        vn = tl.load(row0 + NOBS_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_nobs + row * OBS + col, tl.where(mirrored, vn * sgn, vn), m)
+        vtn = tl.load(tail + NOBS_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_nstep_nobs + row * OBS + col, tl.where(mirrored, vtn * sgn, vtn), m)
+        vm1 = tl.load(row1 + OBS_OFF + src, m & active1, other=0.0).to(tl.float32)
+        tl.store(out_nstep_mid + row * (2 * OBS) + col, tl.where(mirrored, vm1 * sgn, vm1), m)
+        vm2 = tl.load(row2 + OBS_OFF + src, m & active2, other=0.0).to(tl.float32)
+        tl.store(out_nstep_mid + row * (2 * OBS) + OBS + col, tl.where(mirrored, vm2 * sgn, vm2), m)
+    for base in tl.static_range(0, CRITIC, BLOCK):
+        col = base + offs
+        m = col < CRITIC
+        src = tl.where(mirrored, tl.load(critic_perm + col, m & mirrored, other=0).to(tl.int64), col.to(tl.int64))
+        sgn = tl.load(critic_sign + col, m & mirrored, other=1.0)
+        vc = tl.load(row0 + CRITIC_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_critic + row * CRITIC + col, tl.where(mirrored, vc * sgn, vc), m)
+        vnc = tl.load(row0 + NCRITIC_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_ncritic + row * CRITIC + col, tl.where(mirrored, vnc * sgn, vnc), m)
+        vtnc = tl.load(tail + NCRITIC_OFF + src, m, other=0.0).to(tl.float32)
+        tl.store(out_nstep_ncritic + row * CRITIC + col, tl.where(mirrored, vtnc * sgn, vtnc), m)
+
+
+def gather_three_step_mirror_direct_devptr(
+    storage, indices, mirror_mask, tables, target, *, ptr_dev, envs, rb, scalars=None, vec_rewards=None,
+):
+    """CUDA-Graph-safe 1-pass gather + MirrorFuse + vec_rewards reading pointer from device tensor."""
+    cap, sw = storage.shape
+    if indices.numel() == 0:
+        return
+    has_scalars = scalars is not None
+    scalars_ptr = scalars if has_scalars else storage
+    has_vec = vec_rewards is not None and "nstep_vec_rewards" in target
+    vec_ptr = vec_rewards if has_vec else storage
+    out_vec = target["nstep_vec_rewards"] if has_vec else storage
+    vec_dim = int(vec_rewards.shape[-1]) if has_vec else 1
+    ap, asgn = tables["actor"]
+    cp, csgn = tables["critic"]
+    actp, actsgn = tables["action"]
+    pack_three_mirror_direct_devptr[(indices.numel(),)](
+        storage, scalars_ptr, vec_ptr, indices, mirror_mask,
+        ap, asgn, cp, csgn, actp, actsgn,
+        target["obs"], target["next_obs"], target["critic"], target["next_critic"], target["actions"],
+        target["rewards"], target["dones"], target["truncated"],
+        target["nstep_rewards"], target["nstep_active"], target["nstep_dones"], target["nstep_truncated"],
+        target["nstep_next_obs"], target["nstep_next_critic"], target["nstep_mid_obs"],
+        out_vec,
+        ptr_dev,
+        cap, envs, sw, rb._obs_dim, rb._critic_dim, rb._action_dim,
+        rb._obs_sl.start, rb._critic_sl.start, rb._act_sl.start,
+        rb._rew_col, rb._done_col, rb._trunc_col, rb._nobs_sl.start, rb._ncritic_sl.start,
+        has_scalars, has_vec, vec_dim, 512, num_warps=8,
+    )

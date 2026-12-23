@@ -87,6 +87,9 @@ _ALLOWED_ENGINE_KEYS = frozenset({
     "acc_weight_initial", "acc_weight_target", "min_entropy_start_frac",
     "allow_early_entropy_anneal", "swa_clock", "swa_wall_clock_minutes",
     "swa_update_steps", "swa_include_final",
+    "disable_sensors", "prune_self_collision", "physics_lod",
+    "unified_learner_graph", "physics_curriculum", "physics_switch_frac",
+    "nn_curriculum", "nn_switch_frac",
 })
 _ALLOWED_SCHEDULE_KEYS = frozenset({
     "progress_clock", "horizon_seconds", "total_updates", "actor_update_every",

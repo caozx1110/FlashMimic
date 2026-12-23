@@ -12,6 +12,10 @@ import torch
 import warp as wp
 
 from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, T800, from_cfg
+from flashmimic.robots.mjcf_lod import (  # noqa: F401
+    G1_UNREACHABLE_BODY_PAIRS, PHYSICS_LOD_MODES,
+    append_terrain_box_slots, apply_mjcf_simplifications, apply_mjmodel_options,
+)
 
 from . import mdp
 
@@ -93,8 +97,11 @@ def _inline_mjcf_includes(root: ET.Element, base_dir: Path) -> None:
             i += 1
 
 
-def prepare_mjcf_xml(xml, action, trim=False, terrain_box_slots=0, spec=None):
-    """Apply FlashMimic v2 sole contact priority and optional trim/terrain slots to an MJCF XML."""
+def prepare_mjcf_xml(
+    xml, action, trim=False, terrain_box_slots=0, spec=None,
+    *, disable_sensors=False, prune_self_collision=False, physics_lod=None,
+):
+    """Apply FlashMimic v2 sole contact priority and optional trim/terrain/LOD optimizations."""
     if (
         isinstance(terrain_box_slots, bool)
         or not isinstance(terrain_box_slots, int)
@@ -104,7 +111,8 @@ def prepare_mjcf_xml(xml, action, trim=False, terrain_box_slots=0, spec=None):
     spec = from_cfg(action if spec is None else spec)
     xml_path = Path(xml)
     tree = ET.parse(xml_path)
-    _inline_mjcf_includes(tree.getroot(), xml_path.parent)
+    root = tree.getroot()
+    _inline_mjcf_includes(root, xml_path.parent)
     if spec is G1:
         for side in ("left", "right"):
             body = tree.find(f".//body[@name='{side}_ankle_roll_link']")
@@ -127,28 +135,12 @@ def prepare_mjcf_xml(xml, action, trim=False, terrain_box_slots=0, spec=None):
                 raise ValueError(f"{body_name} sole layout")
             for geom in sole:
                 geom.set("priority", "1")
-    if terrain_box_slots > 0:
-        worldbody = tree.find(".//worldbody")
-        if worldbody is None:
-            raise ValueError("MJCF missing <worldbody>")
-        for idx in range(terrain_box_slots):
-            ET.SubElement(
-                worldbody,
-                "geom",
-                {
-                    "name": f"terrain_box_{idx:02d}",
-                    "type": "box",
-                    "pos": "0 0 -10",
-                    "quat": "1 0 0 0",
-                    "size": "0.01 0.01 0.01",
-                    "contype": "1",
-                    "conaffinity": "1",
-                    "condim": "3",
-                    "friction": "1.0 0.005 0.0001",
-                    "rgba": "0.76 0.45 0.24 1.0",
-                },
-            )
-    return ET.tostring(tree.getroot(), encoding="unicode"), spec
+    append_terrain_box_slots(root, terrain_box_slots)
+    apply_mjcf_simplifications(
+        root, spec, disable_sensors=disable_sensors,
+        prune_self_collision=prune_self_collision, physics_lod=physics_lod,
+    )
+    return ET.tostring(root, encoding="unicode"), spec
 
 
 def extract_drive(m, action, spec=None):
@@ -180,17 +172,22 @@ def extract_drive(m, action, spec=None):
     ))
 
 
-def model(xml, action, trim=False, noslip=False, terrain_box_slots=0, spec=None):
+def model(
+    xml, action, trim=False, noslip=False, terrain_box_slots=0, spec=None, *,
+    disable_sensors=False, prune_self_collision=False, physics_lod=None,
+    solver_iterations=None, solver_ls_iterations=None,
+):
     _require_mj_mjw_version()
     xml_str, spec = prepare_mjcf_xml(
-        xml, action, trim=trim, terrain_box_slots=terrain_box_slots, spec=spec
+        xml, action, trim=trim, terrain_box_slots=terrain_box_slots, spec=spec,
+        disable_sensors=disable_sensors, prune_self_collision=prune_self_collision,
+        physics_lod=physics_lod,
     )
     m = mj.MjModel.from_xml_string(xml_str)
-    if noslip:
-        primal_noslip = getattr(mj.mjtEnableBit, "mjENBL_PRIMALNOSLIP", None)
-        if primal_noslip is not None:
-            m.opt.enableflags |= int(primal_noslip)
-        m.opt.noslip_iterations = 2
+    apply_mjmodel_options(
+        m, disable_sensors=disable_sensors, solver_iterations=solver_iterations,
+        solver_ls_iterations=solver_ls_iterations, noslip=noslip,
+    )
     return m, extract_drive(m, action, spec=spec)
 
 
@@ -200,7 +197,7 @@ class Engine:
         friction_stratified=None, delay_prob=0.0, delay_prob_start=None, wrist_load_dr=None,
         nconmax=64, terrain_pack=None, height_noise_max=0.0, blind_mode="none",
         actor_blind_terrain=False, spec=None, vff=None,
-        device_model=None, device_data=None,
+        device_model=None, device_data=None, enable_kinematics_lanes=False,
     ):
         self.spec = from_cfg(spec)
         dof = self.spec.dof
@@ -236,7 +233,7 @@ class Engine:
         else:
             self.m = mw.put_model(m, batch_sizes={k: n for k in fields} if fields else None)
             self.d = mw.make_data(m, nworld=n, nconmax=self.nconmax, njmax=njmax)
-        if hasattr(self.m, "kinematics_lanes"):
+        if hasattr(self.m, "kinematics_lanes") and not enable_kinematics_lanes:
             self.m.kinematics_lanes = ()
 
         def tensor(data, dtype=torch.float32):
@@ -533,7 +530,7 @@ class TrainingEngine(Engine):
 
     def __init__(
         self, m, drive, ref, ends, cfg, fast_env=False, terrain_pack=None, sampler=None, spec=None,
-        device_model=None, device_data=None,
+        device_model=None, device_data=None, enable_kinematics_lanes=False,
     ):
         from .motion import PrototypeCriticalSampling, Sampling
 
@@ -559,6 +556,7 @@ class TrainingEngine(Engine):
             vff=action_cfg.get("reference_velocity_feedforward"),
             device_model=device_model,
             device_data=device_data,
+            enable_kinematics_lanes=enable_kinematics_lanes,
         )
         self.train = 2
         self.use_terrain_ground_z = bool(env_cfg.get("use_terrain_ground_z", terrain_pack is not None))

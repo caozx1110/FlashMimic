@@ -115,6 +115,7 @@ class FlashSAC:
         fast_pipeline=False,
         env_steps_per_update=1,
         updates_per_env_step=1,
+        unified_learner_graph=False,
     ):
         from flashmimic.algorithms.single_process_1g import (
             InProcessDeviceReplayBuffer,
@@ -141,9 +142,10 @@ class FlashSAC:
         self.fast_pipeline = bool(fast_pipeline)
         self.env_steps_per_update = int(env_steps_per_update)
         self.updates_per_env_step = int(updates_per_env_step)
+        self.unified_learner_graph = bool(unified_learner_graph)
         if self.updates_per_env_step < 1:
             raise ValueError("updates_per_env_step must be >= 1")
-        self._fast_explore = None
+        self._fast_explore = self._unified_sample_graph = self._unified_prio_graph = None
         self._ev_sample = torch.cuda.Event() if self.fast_pipeline else None
         self.learner = make_learner(cfg, critic_dim, obs_dim=self.obs_dim, spec=self.spec)
         self.ring = InProcessDeviceReplayBuffer(
@@ -177,6 +179,9 @@ class FlashSAC:
     def sync_ring_meta(self):
         self.ring.ptr[0], self.ring.size[0] = self.ring._ptr_int, self.ring._size_int
 
+    def reset_learner_graphs(self):
+        self._fast_explore = self._unified_sample_graph = self._unified_prio_graph = None
+
     def update(self, signal_event=None):
         step = self.updates + 1
         ring = self.ring
@@ -187,6 +192,11 @@ class FlashSAC:
             if hasattr(per, "update_alpha_for_iteration"):
                 per.update_alpha_for_iteration(step)
         self.learner.update_gamma_for_iteration(step)
+        if getattr(self, "unified_learner_graph", False):
+            from flashmimic.algorithms.unified_graph import run_unified_update
+
+            if run_unified_update(self, step, signal_event=signal_event):
+                return
         batch = None
         if getattr(self, "direct_mirror", False):
             static = getattr(self.learner, "_update_cycle_static_batch", None)
@@ -257,7 +267,7 @@ class FlashSAC:
                     main.wait_stream(self.worker)
                     if self.ring.c51_per is not None:
                         self.ring.c51_per.sync_env_max_priority()
-                    fused_ring_commit(self.ring, *span, sync_meta=False)
+                    fused_ring_commit(self.ring, *span, sync_meta=self.unified_learner_graph)
                     continue
                 main.wait_stream(self.worker)
             else:
