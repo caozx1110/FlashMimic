@@ -210,15 +210,10 @@ reward_overrides:
       action_clip_value: 20.0
 
 training:
-  async_checkpoint: true
+  log_dir: runs/g1_default
   log_interval: 20
   replay_storage_dtype: float16
   single_process_1g:
-    enabled: true
-    inference_cudagraph: true
-    pacing_mode: event_lag1
-    prefetch_stream: false
-    infer_amp: true
     overlap_streams: true
 
 seeds:

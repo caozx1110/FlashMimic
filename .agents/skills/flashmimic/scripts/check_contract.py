@@ -70,6 +70,23 @@ _ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({
     "reference_velocity_feedforward", "robot", "scale", "simulate_action_latency",
     "use_default_offset",
 })
+_ALLOWED_TRAINING_KEYS = frozenset({
+    "task_name", "sim_backend", "use_amp", "log_dir", "log_root",
+    "log_interval", "replay_storage_dtype", "single_process_1g",
+})
+_ALLOWED_SINGLE_PROCESS_KEYS = frozenset({"overlap_streams"})
+_ALLOWED_ENGINE_NAMES = frozenset({"flashmimic.engine"})
+_CANONICAL_ACTOR_BUILDERS = frozenset({
+    "flashmimic.algorithms.actors:build_resrms_actor",
+    "flashmimic.algorithms.actors:build_actor",
+})
+_CANONICAL_MIRROR_BUILDER = "flashmimic.algorithms.mirror:ReplayMirrorTransform"
+_CANONICAL_TASK_NAMES = frozenset({
+    "FlashMimicDirectG1Tracking",
+    "FlashMimicDirectT800Tracking",
+})
+_CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
+_VALID_TRITON_N_STEPS = frozenset({1, 3})
 _ALLOWED_ENGINE_KEYS = frozenset({
     "robot", "arm", "variant", "checkpoint_selection", "engine", "progress_clock",
     "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
@@ -317,6 +334,9 @@ def _runnable_missing_fields(
     for k in ("n_step", "reward_denominator_fixed", "gamma_ramp", "temp_target_entropy_anneal", "c51_per", "vector_c51", "actor_config"):
         if ap.get(k) is None:
             missing.append(f"algo.algo_params.{k}")
+    ns_v = ap.get("n_step")
+    if ns_v is not None and (isinstance(ns_v, bool) or not isinstance(ns_v, int) or ns_v not in _VALID_TRITON_N_STEPS):
+        missing.append(f"algo.algo_params.n_step (Triton replay requires n_step in {sorted(_VALID_TRITON_N_STEPS)})")
     gr = ap.get("gamma_ramp")
     if isinstance(gr, Mapping):
         fg = gr.get("final_gamma")
@@ -327,20 +347,20 @@ def _runnable_missing_fields(
     ac = ap.get("actor_config")
     if isinstance(ac, Mapping):
         b = ac.get("builder")
-        if not isinstance(b, str) or not b.strip():
-            missing.append("algo.algo_params.actor_config.builder")
+        if not isinstance(b, str) or b.strip() not in _CANONICAL_ACTOR_BUILDERS:
+            missing.append(f"algo.algo_params.actor_config.builder (must be one of {sorted(_CANONICAL_ACTOR_BUILDERS)})")
         kw = ac.get("kwargs")
         if not isinstance(kw, Mapping):
             missing.append("algo.algo_params.actor_config.kwargs")
-        elif isinstance(b, str) and ("resrms" in b.lower() or "actor" in b.lower()):
+        elif isinstance(b, str) and b.strip() in _CANONICAL_ACTOR_BUILDERS:
             if not _is_pos_int(kw.get("goal_dim")):
                 missing.append("algo.algo_params.actor_config.kwargs.goal_dim")
     elif ac is not None:
         missing.append("algo.algo_params.actor_config")
     rbt = ap.get("replay_batch_transform")
-    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or not rbt["builder"].strip():
-        missing.append("algo.algo_params.replay_batch_transform.builder")
-    elif "ReplayMirrorTransform" in rbt["builder"]:
+    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or rbt["builder"].strip() != _CANONICAL_MIRROR_BUILDER:
+        missing.append(f"algo.algo_params.replay_batch_transform.builder (must be {_CANONICAL_MIRROR_BUILDER!r})")
+    else:
         rkw_chk = rbt.get("kwargs")
         if not isinstance(rkw_chk, Mapping):
             missing.append("algo.algo_params.replay_batch_transform.kwargs")
@@ -410,19 +430,25 @@ def _runnable_missing_fields(
             missing.append("env.observations.actor.terms.terrain_height_scan (forbidden for actor_blind_terrain=true)")
     if isinstance(rbt, Mapping) and isinstance(rbt.get("kwargs"), Mapping):
         rkw = rbt["kwargs"]
-        def _short(seq: Any) -> list[tuple[str, int]]:
+        def _short(seq: Any, label: str = "terms") -> list[tuple[str, int]]:
             if not isinstance(seq, list):
                 return []
             out: list[tuple[str, int]] = []
             for it in seq:
                 if isinstance(it, (list, tuple)) and len(it) == 2 and isinstance(it[0], str) and _is_pos_int(it[1]):
-                    out.append((it[0].rsplit(".", 1)[-1], int(it[1])))
+                    if "." in it[0] or ":" in it[0]:
+                        missing.append(
+                            f"algo.algo_params.replay_batch_transform.kwargs.{label} "
+                            f"(canonical short term ID required, got {it[0]!r})"
+                        )
+                        continue
+                    out.append((it[0], int(it[1])))
             return out
         raw_hg = rkw.get("height_scan_grid", [11, 11])
         hg_ok = isinstance(raw_hg, (list, tuple)) and len(raw_hg) == 2 and all(_is_pos_int(x) for x in raw_hg)
         hgrid = (int(raw_hg[0]), int(raw_hg[1])) if hg_ok else (11, 11)
-        ct_m = _short(rkw.get("critic_terms"))
-        at_m = _short(rkw.get("actor_terms"))
+        ct_m = _short(rkw.get("critic_terms"), "critic_terms")
+        at_m = _short(rkw.get("actor_terms"), "actor_terms")
         if terr_on:
             if not hg_ok or hgrid != (11, 11):
                 missing.append(f"algo.algo_params.replay_batch_transform.kwargs.height_scan_grid (must be [11, 11], got {raw_hg!r})")
@@ -577,6 +603,23 @@ def check_config(
         for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
             if dk in ov_fm and ov_fm[dk] is not None and dk not in explicit_env_delay:
                 doc.setdefault("env", {})[dk] = deepcopy(ov_fm[dk])
+        if "motion_table_storage" in ov_fm and ov_fm["motion_table_storage"] is not None:
+            ov_mp = (
+                overlay.get("env", {}).get("commands", {}).get("motion", {}).get("params", {})
+                if isinstance(overlay.get("env"), Mapping)
+                and isinstance(overlay.get("env", {}).get("commands"), Mapping)
+                and isinstance(overlay.get("env", {}).get("commands", {}).get("motion"), Mapping)
+                else {}
+            )
+            ov_env_ov = overlay.get("env_overrides") if isinstance(overlay.get("env_overrides"), Mapping) else {}
+            explicit_mp_storage = (
+                "env.commands.motion.params.motion_table_storage" in ov_env_ov
+                or (isinstance(ov_mp, Mapping) and "motion_table_storage" in ov_mp)
+            )
+            if not explicit_mp_storage:
+                doc.setdefault("env", {}).setdefault("commands", {}).setdefault("motion", {}).setdefault("params", {})[
+                    "motion_table_storage"
+                ] = str(ov_fm["motion_table_storage"]).strip().lower()
         mirror_cfg = doc.get("algo", {}).get("algo_params", {}).get("replay_batch_transform")
         if isinstance(mirror_cfg, dict):
             mkw = mirror_cfg.setdefault("kwargs", {})
@@ -651,6 +694,52 @@ def check_config(
                     errors.append(f"algo.algo_params.{sub_key} must be a mapping")
                 else:
                     _check_unknown(f"algo.algo_params.{sub_key}", sub_val, allowed, errors)
+
+    # Training section, engine identifier, canonical builders/URIs, and Triton n_step runtime constraints
+    training_doc = doc.get("training")
+    if training_doc is not None:
+        if not isinstance(training_doc, Mapping):
+            errors.append(f"training must be a mapping, got {type(training_doc).__name__}")
+        else:
+            _check_unknown("training", training_doc, _ALLOWED_TRAINING_KEYS, errors)
+            sp1g_doc = training_doc.get("single_process_1g")
+            if sp1g_doc is not None:
+                if not isinstance(sp1g_doc, Mapping):
+                    errors.append(f"training.single_process_1g must be a mapping, got {type(sp1g_doc).__name__}")
+                else:
+                    _check_unknown("training.single_process_1g", sp1g_doc, _ALLOWED_SINGLE_PROCESS_KEYS, errors)
+            tname = training_doc.get("task_name")
+            if tname is not None and str(tname) not in _CANONICAL_TASK_NAMES:
+                errors.append(f"Unsupported training.task_name={tname!r}; expected one of {sorted(_CANONICAL_TASK_NAMES)}")
+
+    raw_engine = eng.get("engine")
+    if raw_engine is not None and (not isinstance(raw_engine, str) or raw_engine.strip() not in _ALLOWED_ENGINE_NAMES):
+        errors.append(f"Unsupported {engine_key}.engine={raw_engine!r}; expected one of {sorted(_ALLOWED_ENGINE_NAMES)}")
+
+    env_scene = doc.get("env", {}).get("scene") if isinstance(doc.get("env"), Mapping) else None
+    if isinstance(env_scene, Mapping):
+        mf = env_scene.get("model_file")
+        if isinstance(mf, str) and "://" in mf and mf != _CANONICAL_SCENE_URI:
+            errors.append(f"Unsupported env.scene.model_file URI {mf!r}; expected {_CANONICAL_SCENE_URI!r}")
+
+    if ap.get("n_step") is not None:
+        ns_val = ap["n_step"]
+        if isinstance(ns_val, bool) or not isinstance(ns_val, int) or ns_val not in _VALID_TRITON_N_STEPS:
+            errors.append(
+                f"Unsupported algo.algo_params.n_step={ns_val!r}: Triton replay requires n_step in {sorted(_VALID_TRITON_N_STEPS)}"
+            )
+    if isinstance(ap.get("actor_config"), Mapping) and ap["actor_config"].get("builder") is not None:
+        ac_b = ap["actor_config"]["builder"]
+        if not isinstance(ac_b, str) or ac_b.strip() not in _CANONICAL_ACTOR_BUILDERS:
+            errors.append(
+                f"Unsupported algo.algo_params.actor_config.builder={ac_b!r}; expected one of {sorted(_CANONICAL_ACTOR_BUILDERS)}"
+            )
+    if isinstance(ap.get("replay_batch_transform"), Mapping) and ap["replay_batch_transform"].get("builder") is not None:
+        rbt_b = ap["replay_batch_transform"]["builder"]
+        if not isinstance(rbt_b, str) or rbt_b.strip() != _CANONICAL_MIRROR_BUILDER:
+            errors.append(
+                f"Unsupported algo.algo_params.replay_batch_transform.builder={rbt_b!r}; expected {_CANONICAL_MIRROR_BUILDER!r}"
+            )
 
     # Robot check
     robot = eng.get("robot", "g1_29dof")

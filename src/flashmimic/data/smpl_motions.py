@@ -7,36 +7,11 @@ Takes the released 50 Hz ``pose_aa`` and ``smpl_joints`` directly; ``original_*`
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-
-def pair_official_smpl(
-    robot_records: Sequence[Mapping[str, Any]], smpl_root: str | Path
-) -> list[dict[str, Any]]:
-    """Pair robot clips with top-level SMPL PKLs by basename without dropping unpaired clips.
-
-    Requires unique ``id`` values and preserves input ordering.
-    """
-    root = Path(smpl_root)
-    if not root.is_dir():
-        raise FileNotFoundError(root)
-    result: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for record in robot_records:
-        motion_id = str(record["id"])
-        if not motion_id or Path(motion_id).name != motion_id or motion_id in seen:
-            raise ValueError(f"Invalid or duplicate motion id: {motion_id!r}")
-        seen.add(motion_id)
-        path = root / f"{motion_id}.pkl"
-        result.append(
-            dict(record)
-            | {"smpl_path": str(path) if path.is_file() else None, "has_smpl": path.is_file()}
-        )
-    return result
 
 
 def official_smpl_root_quat(pose_aa: np.ndarray) -> np.ndarray:

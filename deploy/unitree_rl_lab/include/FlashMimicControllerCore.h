@@ -248,6 +248,8 @@ private:
 // |dq| / dt * sin(pi / (2 * N)) <= pi * |dq| / (2 * N * dt).
 // Choosing N >= ceil(pi * max_dq / (2 * max_vel_rad_s * step_dt)) guarantees both <= max_vel_rad_s.
 // Fails closed (returns 0u) when any pose endpoint or timing/velocity parameter is non-finite or invalid.
+constexpr uint32_t kMaxLeadInSteps = 60000u;
+
 inline uint32_t compute_safe_lead_in_steps(
     const std::array<float, kNumJoints>& q_start_sdk,
     const std::array<float, kNumJoints>& q_target_sdk,
@@ -256,7 +258,8 @@ inline uint32_t compute_safe_lead_in_steps(
     uint32_t min_steps = kMinLeadInSteps)
 {
     if (!std::isfinite(step_dt) || step_dt <= 0.0f ||
-        !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f) {
+        !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f ||
+        min_steps > kMaxLeadInSteps) {
         return 0u;
     }
     double max_dq = 0.0;
@@ -270,8 +273,20 @@ inline uint32_t compute_safe_lead_in_steps(
             max_dq = dq;
         }
     }
-    const double needed = std::ceil(
-        (kPiDouble * max_dq) / (2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt)));
+    const double denom = 2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt);
+    if (!std::isfinite(denom) || denom <= 0.0) {
+        return 0u;
+    }
+    const double raw_needed = (kPiDouble * max_dq) / denom;
+    if (!std::isfinite(raw_needed) || raw_needed < 0.0 ||
+        raw_needed > static_cast<double>(kMaxLeadInSteps)) {
+        return 0u;
+    }
+    const double needed = std::ceil(raw_needed);
+    if (!std::isfinite(needed) || needed < 0.0 ||
+        needed > static_cast<double>(kMaxLeadInSteps)) {
+        return 0u;
+    }
     const uint32_t computed = (needed > 0.0) ? static_cast<uint32_t>(needed) : 0u;
     return std::max(min_steps, computed);
 }

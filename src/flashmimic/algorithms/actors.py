@@ -666,20 +666,17 @@ def build_resrms_actor(
 
 
 ACTOR_BUILDERS = {
-    "build_resrms_actor": build_resrms_actor,
-    "build_actor": build_actor,
+    "flashmimic.algorithms.actors:build_resrms_actor": build_resrms_actor,
+    "flashmimic.algorithms.actors:build_actor": build_actor,
 }
 
 
 def resolve_actor_builder(builder_spec: str):
-    """Resolve a FlashMimic actor builder by canonical or legacy builder specifier.
-
-    Matches known safe builder names (``build_resrms_actor``, ``build_actor``) by
-    trailing symbol name so checkpoints from previous releases load seamlessly without
-    requiring external package aliases or arbitrary module imports.
-    """
+    """Resolve a FlashMimic actor builder by exact canonical ``module:callable`` specifier."""
     spec = str(builder_spec).strip()
-    fn_name = spec.rsplit(":", 1)[-1] if ":" in spec else spec.rsplit(".", 1)[-1]
-    if fn_name in ACTOR_BUILDERS:
-        return ACTOR_BUILDERS[fn_name]
-    raise ValueError(f"Unsupported actor builder specifier: {builder_spec!r}")
+    if spec in ACTOR_BUILDERS:
+        return ACTOR_BUILDERS[spec]
+    raise ValueError(
+        f"Unsupported actor builder specifier: {builder_spec!r}; "
+        f"expected one of {sorted(ACTOR_BUILDERS)}"
+    )

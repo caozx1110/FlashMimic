@@ -85,13 +85,21 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
     const YAML::Node deploy_cfg = YAML::LoadFile((policy_dir / "params" / "deploy.yaml").string());
     load_decoder_params_from_yaml(deploy_cfg);
 
+    const double max_lead_in_s =
+        static_cast<double>(flashmimic::kMaxLeadInSteps) * static_cast<double>(step_dt_);
     if (cfg["lead_in_duration_s"]) {
         const float raw_lead_in = yaml_to_finite_float(cfg["lead_in_duration_s"], "lead_in_duration_s");
-        if (raw_lead_in < 0.0f) {
-            throw std::runtime_error("State_FlashMimic 'lead_in_duration_s' must be >= 0");
+        if (raw_lead_in < 0.0f || static_cast<double>(raw_lead_in) > max_lead_in_s) {
+            throw std::runtime_error(
+                "State_FlashMimic 'lead_in_duration_s' must be in [0, " +
+                std::to_string(max_lead_in_s) + "]");
         }
         lead_in_duration_s_ = raw_lead_in;
     } else {
+        if (motion_pack_.safe_lead_in_frames() > flashmimic::kMaxLeadInSteps) {
+            throw std::runtime_error(
+                "State_FlashMimic motion pack 'safe_lead_in_frames' exceeds kMaxLeadInSteps");
+        }
         lead_in_duration_s_ = static_cast<float>(motion_pack_.safe_lead_in_frames()) * step_dt_;
     }
 
@@ -366,8 +374,17 @@ void State_FlashMimic::enter()
         target_q_sdk_ = init_safe.joint_pos_target_sdk;
     }
 
-    const uint32_t configured_lead_in_steps =
-        static_cast<uint32_t>(std::round(lead_in_duration_s_ / step_dt_));
+    const double configured_steps_d =
+        std::round(static_cast<double>(lead_in_duration_s_) / static_cast<double>(step_dt_));
+    if (!std::isfinite(configured_steps_d) || configured_steps_d < 0.0 ||
+        configured_steps_d > static_cast<double>(flashmimic::kMaxLeadInSteps)) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Configured lead_in_duration_s={:.3f}s exceeds safe step bound; entering Passive.",
+            state_name_, lead_in_duration_s_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+    const uint32_t configured_lead_in_steps = static_cast<uint32_t>(configured_steps_d);
     telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + configured_lead_in_steps + 256);
 
     policy_thread_running_.store(true, std::memory_order_release);

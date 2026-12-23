@@ -87,9 +87,20 @@ _REMOVED_LEGACY_MODULES: tuple[str, ...] = (
     "flashmimic.algorithms." + "loop_trim",
     "flashmimic.algorithms." + "reward_ramp",
     "flashmimic.algorithms." + "single_process_1g",
+    "flashmimic.algorithms." + "resrms_critic",
+    "flashmimic.engine." + "eval_deploy",
 )
 _REMOVED_MODULE_RE = re.compile(
     r"\b(?:" + "|".join(re.escape(m) for m in _REMOVED_LEGACY_MODULES) + r")\b"
+)
+
+# Chronological review-round notes and reviewer names must not appear in tracked files.
+_REVIEW_NOTE_RE = re.compile(
+    r"\b" + "Round" + r"[- ]?[0-9]+\b"
+    + r"|\b" + "Ast" + "ra\b"
+    + r"|\b" + "r3" + r"_p[0-9]\b"
+    + r"|\b" + "P" + r"[012]-[0-9A-Z]\b",
+    re.IGNORECASE,
 )
 
 # Narrow technical-identifier allowlist for backward-compatible external C++/YAML/telemetry wire fields
@@ -226,3 +237,20 @@ def test_english_only_public_files_and_readme_no_88nm() -> None:
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert _README_88NM_RE.search(readme_text) is None, "README.md must not promote 88 Nm torque figures"
     assert "https://flashmimic.caozx.site" in readme_text
+
+
+def test_no_chronological_review_notes_in_repo() -> None:
+    violations: list[str] = []
+    for path in _repo_files():
+        rel = path.relative_to(REPO_ROOT)
+        if not (rel.parts[0] in _CODENAME_SCAN_ROOTS or rel.as_posix() in _CODENAME_SCAN_ROOTS):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for lineno, line in enumerate(text.splitlines(), 1):
+            m = _REVIEW_NOTE_RE.search(line)
+            if m:
+                violations.append(f"{rel}:{lineno} matched {m.group(0)!r}: {line.strip()[:120]}")
+    assert not violations, "Chronological review note(s) detected:\n" + "\n".join(violations)

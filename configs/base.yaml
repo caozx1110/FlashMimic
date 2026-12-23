@@ -149,28 +149,28 @@ algo:
         seed: 147009
         support_include_log_force: true
         actor_terms:
-          - [flashmimic.tasks.tensor_observations.sonic_base_ang_vel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_joint_pos_rel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_joint_vel_rel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_last_action, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_projected_gravity, 10]
-          - [flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation, 10]
-          - [flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos, 1]
-          - [flashmimic.tasks.tensor_observations.supermimic_goal, 1]
+          - [sonic_base_ang_vel, 10]
+          - [sonic_joint_pos_rel, 10]
+          - [sonic_joint_vel_rel, 10]
+          - [sonic_last_action, 10]
+          - [sonic_projected_gravity, 10]
+          - [supermimic_root_relative_rotation, 10]
+          - [supermimic_reference_joint_pos, 1]
+          - [supermimic_goal, 1]
         critic_terms:
-          - [flashmimic.tasks.tensor_observations.supermimic_goal, 1]
-          - [flashmimic.tasks.tensor_observations.motion_anchor_pos_b, 1]
-          - [flashmimic.tasks.tensor_observations.motion_anchor_ori_b, 1]
-          - [flashmimic.tasks.tensor_observations.robot_body_pos_b, 1]
-          - [flashmimic.tasks.tensor_observations.robot_body_ori_b, 1]
-          - [flashmimic.tasks.tensor_observations.sonic_base_lin_vel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_base_ang_vel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_joint_pos_rel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_joint_vel_rel, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_last_action, 10]
-          - [flashmimic.tasks.tensor_observations.sonic_projected_gravity, 10]
-          - [flashmimic.tasks.tensor_terms.motion_anchor_displacement_error, 1]
-          - [flashmimic.tasks.critic_support.robot_body_support, 4]
+          - [supermimic_goal, 1]
+          - [motion_anchor_pos_b, 1]
+          - [motion_anchor_ori_b, 1]
+          - [robot_body_pos_b, 1]
+          - [robot_body_ori_b, 1]
+          - [sonic_base_lin_vel, 10]
+          - [sonic_base_ang_vel, 10]
+          - [sonic_joint_pos_rel, 10]
+          - [sonic_joint_vel_rel, 10]
+          - [sonic_last_action, 10]
+          - [sonic_projected_gravity, 10]
+          - [motion_anchor_displacement_error, 1]
+          - [robot_body_support, 4]
         joint_names:
           - left_hip_pitch_joint
           - right_hip_pitch_joint
@@ -238,84 +238,17 @@ algo:
 
 training:
   task_name: FlashMimicDirectG1Tracking
-  dp_collector_cpu_ids: null
-  logger: tensorboard
-  log_interval: 20
-  wandb_project: flashmimic
-  wandb_entity: null
-  wandb_group: null
-  wandb_job_type: null
-  wandb_name: null
-  wandb_tags: []
-  wandb_notes: null
-  wandb_mode: null
   sim_backend: mjwarp
-  collector_tensor_device: auto
-  cuda_process_sharing: null
-  dp_gradient_wire_dtype: float32
-  nan_guard:
-    enabled: true
-    buffer_size: 100
-    max_envs_to_dump: 5
-    output_dir: null
-    check_interval: 32
-    capture_interval: 32
   use_amp: true
-  play_only: false
-  no_play: true
-  sim2sim_strict: true
-  play_render_mode: auto
-  export_onnx: false
-  play_env_num: 16
-  play_steps: 800
-  cam_distance: 6.0
-  cam_elevation: -20.0
-  cam_azimuth: 90.0
+  log_dir: runs/g1_default
   log_root: null
-  log_dir: null
-  env_steps_per_sync: 1
-  inference_slot_capacity: 1
-  collector_metrics_interval: 1
-  replay_ingress_depth: 2
-  replay_ingress_slot_rows: null
-  trace_enabled: false
-  trace_output_dir: null
-  trace_thread_time: false
-  trace_cuda_events: true
-  nvtx_profile_ranges: false
-  replay_prefetch_mode: one_tick
-  async_checkpoint: true
+  log_interval: 20
   replay_storage_dtype: float16
   single_process_1g:
-    enabled: true
-    inference_cudagraph: true
-    pacing_mode: event_lag1
-    prefetch_stream: false
-    infer_amp: true
     overlap_streams: true
-  lifecycle:
-    checkpoint_iterations: [182000, 184000, 186000, 188000, 190000]
-  torch_threads:
-    enabled: true
-    learner_num_threads: 2
-    collector_num_threads: 2
-    learner_num_interop_threads: 1
-    collector_num_interop_threads: 1
-    compile_threads: 2
-    set_env_vars: true
 
 runtime:
-  obs_graph: true
-  step_graph: true
-  skip_unused_tokenizer: true
-  loop_trim: true
-  skip_fixed_reward_stats: true
   fast_param_ops: true
-  single_process_1g: true
-  single_process_1g_overlap: true
-  single_process_1g_infer_amp: true
-  fuse_replay_mirror: true
-  mjwarp_overflow_audit: true
   fast_learner: true
 
 env:
@@ -455,16 +388,16 @@ env:
           - right_hand_collision
   terminations:
     time_out:
-      func: unilab.tasks.motion_tracking.common.manager_terms.motion_clip_end
+      func: motion_clip_end
       time_out: true
       params:
         command_name: motion
     supermimic_root_z:
-      func: flashmimic.evaluation.protocols.supermimic_root_z
+      func: supermimic_root_z
       params:
         command_name: motion
     supermimic_gravity_z:
-      func: flashmimic.evaluation.protocols.supermimic_gravity_z
+      func: supermimic_gravity_z
       params:
         command_name: motion
   observations:
@@ -577,11 +510,6 @@ env:
             ground_geom_names: [floor]
             include_log_force: true
             sensor_cfg: {name: contact_forces}
-    tokenizer:
-      terms:
-        tokenizer:
-          func: sonic_tokenizer_observation
-          params: {command_name: motion}
   actions:
     joint_pos:
       entity_name: robot
@@ -680,20 +608,6 @@ env:
         truncate_on_clip_end: true
         num_future_frames: 10
         dt_future_ref_frames: 0.1
-        smpl_num_future_frames: 10
-        smpl_dt_future_ref_frames: 0.02
-        encoder_sample_probs: [1.0, 1.0, 1.0]
-        teleop_sample_prob_when_smpl: 0.5
-        tokenizer_enable_corruption: true
-        use_numba_observation_assembly: false
-        use_lazy_motion_loader: true
-        motion_cache_size: auto
-        motion_cache_max_size: 128
-        motion_cache_max_bytes: 536870912
-        motion_rank: 0
-        motion_world_size: 1
-        motion_shard_clips: true
-        load_smpl_tables: false
         motion_table_storage: cuda
         pose_range:
           x: [-0.05, 0.05]
@@ -711,13 +625,8 @@ env:
           yaw: [-0.78, 0.78]
         joint_position_range: [-0.1, 0.1]
         joint_default_position_range: [0.0, 0.0]
-        tensor_table_max_bytes: 85899345920
-        tensor_upload_chunk_frames: 65536
         global_mmap_sidecar: null
         global_mmap_trusted_receipt: null
-        official_failure_sampling: true
-        official_physics_randomization: false
-        coverage_balanced_sampling: 0.5
   events: {}
 
 reward:

@@ -1,13 +1,13 @@
-"""Checkpoint and portable actor-pack I/O with full backward compatibility.
+"""Strict checkpoint and portable actor-pack loading for evaluation and ONNX export.
 
-Supports loading:
-  1. Compact portable actor packs (``flashmimic.actor-pack.v1`` as well as legacy
-     actor packs containing ``actor``, ``obs_normalizer``, ``actor_semantics``).
-  2. Full FlashSAC learner checkpoints (``model_*.pt`` with raw actor and optional
-     ``actor_ema`` snapshots).
+Supports:
+  1. Compact portable actor packs (``flashmimic.actor-pack.v1`` containing
+     ``actor``, ``obs_normalizer``, ``actor_semantics``, and ``config``).
+  2. Full FlashSAC learner checkpoints (``model_*.pt`` with raw actor, optional
+     ``actor_ema`` snapshots, and explicit/embedded/sibling run config).
 
-All legacy builder strings and config targets are normalized transparently to
-``flashmimic.*`` with zero numerical drift (<1e-6 parity).
+All builder specifiers, config references, dimensions, and weight shapes are
+validated strictly without silent fallbacks or legacy alias rewriting.
 """
 
 from __future__ import annotations
@@ -24,12 +24,19 @@ import torch.nn as nn
 
 from flashmimic.algorithms.actor_ema import actor_state_for_ema
 from flashmimic.algorithms.actors import resolve_actor_builder
-from flashmimic.config import load_config, normalize_config_targets, normalize_target_string
+from flashmimic.config import load_config, validate_canonical_identifiers
+from flashmimic.robots import from_cfg
 from flashmimic.utils import sha256_file
 
 ACTOR_PACK_SCHEMA = "flashmimic.actor-pack.v1"
-DEFAULT_OBS_DIM = 1749
-DEFAULT_ACTION_DIM = 29
+
+_STRUCTURAL_ACTOR_KEYS: tuple[str, ...] = (
+    "goal_dim",
+    "hidden_dim",
+    "num_blocks",
+    "hyperspherical_norm",
+    "height_scan_dim",
+)
 
 
 class FrozenObsNormalizer(nn.Module):
@@ -75,24 +82,46 @@ def _check_finite_state(state: Mapping[str, Any], label: str) -> None:
                 raise ValueError(f"Non-finite tensor in {label}.{key}")
 
 
+def _expected_actor_dims(cfg: Mapping[str, Any]) -> tuple[int, int]:
+    spec = from_cfg(cfg)
+    fm = cfg.get("flashmimic") if isinstance(cfg.get("flashmimic"), Mapping) else {}
+    env_cfg = cfg.get("env") if isinstance(cfg.get("env"), Mapping) else {}
+    terrain_enabled = bool(fm.get("terrain_enabled", False))
+    blind = bool(fm.get("actor_blind_terrain", env_cfg.get("actor_blind_terrain", False)))
+    obs_dim = spec.actor_dim + (121 if (terrain_enabled and not blind) else 0)
+    return int(obs_dim), int(spec.dof)
+
+
 def _build_actor_from_semantics(
     semantics: Mapping[str, Any],
     actor_state: Mapping[str, torch.Tensor],
     *,
     device: torch.device,
 ) -> nn.Module:
-    obs_dim = int(semantics.get("obs_dim", DEFAULT_OBS_DIM))
-    action_dim = int(semantics.get("action_dim", DEFAULT_ACTION_DIM))
+    if "obs_dim" not in semantics or "action_dim" not in semantics:
+        raise ValueError(
+            f"Checkpoint actor_semantics must explicitly declare 'obs_dim' and 'action_dim': {dict(semantics)}"
+        )
+    raw_obs_dim = semantics["obs_dim"]
+    raw_act_dim = semantics["action_dim"]
+    if isinstance(raw_obs_dim, bool) or not isinstance(raw_obs_dim, int) or raw_obs_dim <= 0:
+        raise ValueError(f"Invalid actor_semantics.obs_dim: {raw_obs_dim!r}")
+    if isinstance(raw_act_dim, bool) or not isinstance(raw_act_dim, int) or raw_act_dim <= 0:
+        raise ValueError(f"Invalid actor_semantics.action_dim: {raw_act_dim!r}")
+
     builder_spec = semantics.get("builder")
+    if not isinstance(builder_spec, str) or not builder_spec.strip():
+        raise ValueError(f"Checkpoint actor_semantics is missing canonical 'builder': {dict(semantics)}")
+
     kwargs = dict(semantics.get("kwargs") or {})
-
-    if not builder_spec:
-        raise ValueError(f"Checkpoint actor_semantics is missing 'builder': {dict(semantics)}")
-
-    builder = resolve_actor_builder(str(builder_spec))
+    builder = resolve_actor_builder(builder_spec)
     sig = inspect.signature(builder)
-    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-    actor = builder(obs_dim=obs_dim, action_dim=action_dim, device="cpu", **filtered)
+    unknown_kwargs = sorted(k for k in kwargs if k not in sig.parameters)
+    if unknown_kwargs:
+        raise ValueError(
+            f"Unsupported kwargs for actor builder {builder_spec!r}: {unknown_kwargs}"
+        )
+    actor = builder(obs_dim=raw_obs_dim, action_dim=raw_act_dim, device="cpu", **kwargs)
     actor.load_state_dict(dict(actor_state), strict=True)
     actor.to(device=device)
     actor.eval()
@@ -108,28 +137,34 @@ def _extract_config_from_checkpoint(
         return load_config(config_path)
 
     if isinstance(raw.get("config"), Mapping) and "env" in raw["config"]:
-        return normalize_config_targets(copy.deepcopy(dict(raw["config"])))
+        cfg = copy.deepcopy(dict(raw["config"]))
+        validate_canonical_identifiers(cfg)
+        return cfg
 
     portable = raw.get("portable_run_config")
     if isinstance(portable, Mapping):
         inner = portable.get("config", portable)
         if isinstance(inner, Mapping) and "env" in inner:
-            return normalize_config_targets(copy.deepcopy(dict(inner)))
+            cfg = copy.deepcopy(dict(inner))
+            validate_canonical_identifiers(cfg)
+            return cfg
 
-    # Look for sibling run_config.json / config.json beside a full training checkpoint.
+    # Look for sibling run_config.json / config.json / config.yaml beside a full training checkpoint.
     for candidate_name in ("run_config.json", "config.json", "config.yaml"):
         candidate = checkpoint_path.parent / candidate_name
         if candidate.is_file():
             return load_config(candidate)
 
-    # Fall back to canonical default G1 config (same MDP / action decoder contract).
-    return load_config(None)
+    raise ValueError(
+        f"Checkpoint {checkpoint_path} has no embedded or sibling config; pass config_path explicitly."
+    )
 
 
 def _build_obs_normalizer(
     raw: Mapping[str, Any],
     cfg: Mapping[str, Any],
     *,
+    obs_dim: int,
     device: torch.device,
 ) -> tuple[nn.Module, bool, int | None]:
     use_obs_norm = bool(cfg.get("algo", {}).get("obs_normalization", True))
@@ -142,18 +177,52 @@ def _build_obs_normalizer(
         )
 
     _check_finite_state(norm_sd, "obs_normalizer")
+    mean = norm_sd["_mean"]
+    if int(mean.numel()) != int(obs_dim):
+        raise ValueError(
+            f"obs_normalizer._mean dimension ({int(mean.numel())}) != actor obs_dim ({obs_dim})"
+        )
     std = norm_sd.get("_std")
     if std is None:
         var = norm_sd.get("_var")
         if var is None:
             raise ValueError("obs_normalizer state is missing both '_std' and '_var'")
         std = torch.sqrt(var.clamp_min(0.0))
+    if int(std.numel()) != int(obs_dim):
+        raise ValueError(
+            f"obs_normalizer._std dimension ({int(std.numel())}) != actor obs_dim ({obs_dim})"
+        )
     eps = float(cfg.get("algo", {}).get("obs_norm_eps", 1e-2))
-    obs_norm = FrozenObsNormalizer(mean=norm_sd["_mean"], std=std, eps=eps).to(device=device)
+    obs_norm = FrozenObsNormalizer(mean=mean, std=std, eps=eps).to(device=device)
     obs_norm.eval()
     count_val = norm_sd.get("count")
     obs_count = int(count_val.item()) if isinstance(count_val, torch.Tensor) else None
     return obs_norm, True, obs_count
+
+
+def _validate_semantics_against_config(
+    semantics: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+) -> None:
+    actor_cfg = cfg.get("algo", {}).get("algo_params", {}).get("actor_config")
+    if isinstance(actor_cfg, Mapping):
+        cfg_builder = actor_cfg.get("builder")
+        if cfg_builder is not None:
+            resolve_actor_builder(str(cfg_builder))
+            if str(cfg_builder).strip() != str(semantics["builder"]).strip():
+                raise ValueError(
+                    f"Checkpoint actor builder ({semantics['builder']!r}) disagrees with "
+                    f"config actor_config.builder ({cfg_builder!r})"
+                )
+        cfg_kw = actor_cfg.get("kwargs")
+        sem_kw = semantics.get("kwargs")
+        if isinstance(cfg_kw, Mapping) and isinstance(sem_kw, Mapping):
+            for key in _STRUCTURAL_ACTOR_KEYS:
+                if key in cfg_kw and key in sem_kw and cfg_kw[key] != sem_kw[key]:
+                    raise ValueError(
+                        f"Checkpoint actor_semantics.kwargs.{key}={sem_kw[key]!r} disagrees with "
+                        f"config actor_config.kwargs.{key}={cfg_kw[key]!r}"
+                    )
 
 
 def _infer_actor_semantics(
@@ -163,18 +232,24 @@ def _infer_actor_semantics(
     semantics = raw.get("actor_semantics")
     if isinstance(semantics, Mapping) and semantics.get("builder"):
         out = dict(semantics)
-        out["builder"] = normalize_target_string(str(out["builder"]))
+        builder_str = str(out["builder"]).strip()
+        resolve_actor_builder(builder_str)
+        out["builder"] = builder_str
+        _validate_semantics_against_config(out, cfg)
         return out
 
     actor_cfg = cfg.get("algo", {}).get("algo_params", {}).get("actor_config")
     if isinstance(actor_cfg, Mapping) and actor_cfg.get("builder"):
+        builder_str = str(actor_cfg["builder"]).strip()
+        resolve_actor_builder(builder_str)
+        obs_dim, action_dim = _expected_actor_dims(cfg)
         return {
             "schema_version": 1,
             "kind": "custom",
-            "builder": normalize_target_string(str(actor_cfg["builder"])),
+            "builder": builder_str,
             "kwargs": dict(actor_cfg.get("kwargs") or {}),
-            "obs_dim": DEFAULT_OBS_DIM,
-            "action_dim": DEFAULT_ACTION_DIM,
+            "obs_dim": obs_dim,
+            "action_dim": action_dim,
             "action_transform": "tanh",
         }
     raise ValueError("Unable to determine actor_semantics from checkpoint or config")
@@ -209,7 +284,9 @@ def load_actor_checkpoint(
 
     _check_finite_state(actor_state, "actor")
     actor = _build_actor_from_semantics(semantics, actor_state, device=dev)
-    obs_norm, use_obs_norm, obs_count = _build_obs_normalizer(raw, cfg, device=dev)
+    obs_norm, use_obs_norm, obs_count = _build_obs_normalizer(
+        raw, cfg, obs_dim=int(semantics["obs_dim"]), device=dev
+    )
 
     if ema_half_life is not None:
         resolved_method = f"ema_{ema_half_life:g}"
@@ -240,113 +317,9 @@ def load_actor_checkpoint(
     )
 
 
-def _sanitize_config_for_pack(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Strip machine-local paths before embedding config inside a portable release actor pack."""
-    clean = normalize_config_targets(copy.deepcopy(dict(cfg)))
-    algo = clean.get("algo")
-    if isinstance(algo, dict):
-        algo["load_run"] = None
-    training = clean.get("training")
-    if isinstance(training, dict):
-        training["log_dir"] = None
-        training["log_root"] = None
-        training["trace_output_dir"] = None
-        nan_guard = training.get("nan_guard")
-        if isinstance(nan_guard, dict):
-            nan_guard["output_dir"] = None
-    motion_params = (
-        clean.get("env", {}).get("commands", {}).get("motion", {}).get("params")
-    )
-    if isinstance(motion_params, dict):
-        motion_params["motion_file"] = None
-        motion_params["global_mmap_sidecar"] = None
-        motion_params["global_mmap_trusted_receipt"] = None
-    return clean
-
-
-def export_actor_pack(
-    checkpoint_path: Path | str,
-    output_path: Path | str,
-    *,
-    config_path: Path | str | None = None,
-    ema_half_life: float | None = None,
-    variant: str | None = None,
-    method: str | None = None,
-) -> dict[str, Any]:
-    """Convert any learner checkpoint or legacy pack into a clean sanitized FlashMimic actor pack."""
-    ckpt_path = Path(checkpoint_path).expanduser().resolve(strict=True)
-    out_path = Path(output_path).expanduser().resolve()
-    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    if not isinstance(raw, Mapping) or "actor" not in raw:
-        raise ValueError(f"Unsupported checkpoint format at {ckpt_path}")
-
-    cfg = _extract_config_from_checkpoint(raw, ckpt_path, config_path)
-    semantics = _infer_actor_semantics(raw, cfg)
-    actor_state = (
-        actor_state_for_ema(dict(raw), half_life=ema_half_life)
-        if ema_half_life is not None
-        else raw["actor"]
-    )
-    _check_finite_state(actor_state, "actor")
-
-    use_obs_norm = bool(cfg.get("algo", {}).get("obs_normalization", True))
-    obs_norm_sd: dict[str, torch.Tensor] | None = None
-    raw_norm = raw.get("obs_normalizer")
-    if isinstance(raw_norm, Mapping):
-        obs_norm_sd = {
-            k: v.detach().cpu().clone()
-            for k, v in raw_norm.items()
-            if isinstance(v, torch.Tensor)
-        }
-        _check_finite_state(obs_norm_sd, "obs_normalizer")
-    if use_obs_norm:
-        if (
-            obs_norm_sd is None
-            or "_mean" not in obs_norm_sd
-            or ("_std" not in obs_norm_sd and "_var" not in obs_norm_sd)
-        ):
-            raise ValueError(
-                "obs_normalization is enabled in config, but checkpoint is missing obs_normalizer statistics ('_mean' and '_std'/'_var')"
-            )
-
-    if method is not None:
-        resolved_method = method
-    elif ema_half_life is not None:
-        resolved_method = f"ema_{ema_half_life:g}"
-    elif raw.get("method") is not None:
-        resolved_method = raw["method"]
-    else:
-        resolved_method = "raw"
-
-    payload: dict[str, Any] = {
-        "schema": ACTOR_PACK_SCHEMA,
-        "variant": variant or raw.get("variant"),
-        "seed": raw.get("seed"),
-        "method": resolved_method,
-        "update_count": raw.get("update_count"),
-        "actor_semantics": semantics,
-        "actor": {k: v.detach().cpu().clone() for k, v in actor_state.items()},
-        "obs_normalizer": obs_norm_sd,
-        "config": _sanitize_config_for_pack(cfg),
-    }
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(payload, out_path)
-    return {
-        "output_path": str(out_path),
-        "sha256": sha256_file(out_path),
-        "size_bytes": out_path.stat().st_size,
-        "schema": ACTOR_PACK_SCHEMA,
-        "variant": payload["variant"],
-        "method": payload["method"],
-        "update_count": payload["update_count"],
-    }
-
-
 __all__ = [
     "ACTOR_PACK_SCHEMA",
     "FrozenObsNormalizer",
     "RestoredActor",
-    "export_actor_pack",
     "load_actor_checkpoint",
 ]

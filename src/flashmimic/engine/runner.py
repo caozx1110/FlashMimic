@@ -30,7 +30,6 @@ from pathlib import Path
 import random
 import re
 import time
-import types
 from typing import Any, Literal
 import warnings
 
@@ -147,6 +146,24 @@ ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({
     "reference_velocity_feedforward", "robot", "scale", "simulate_action_latency",
     "use_default_offset",
 })
+
+ALLOWED_TRAINING_KEYS = frozenset({
+    "task_name", "sim_backend", "use_amp", "log_dir", "log_root",
+    "log_interval", "replay_storage_dtype", "single_process_1g",
+})
+ALLOWED_SINGLE_PROCESS_KEYS = frozenset({"overlap_streams"})
+ALLOWED_ENGINE_NAMES = frozenset({"flashmimic.engine"})
+CANONICAL_ACTOR_BUILDERS = frozenset({
+    "flashmimic.algorithms.actors:build_resrms_actor",
+    "flashmimic.algorithms.actors:build_actor",
+})
+CANONICAL_MIRROR_BUILDER = "flashmimic.algorithms.mirror:ReplayMirrorTransform"
+CANONICAL_TASK_NAMES = frozenset({
+    "FlashMimicDirectG1Tracking",
+    "FlashMimicDirectT800Tracking",
+})
+CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
+VALID_TRITON_N_STEPS = frozenset({1, 3})
 
 _VALID_CHECKPOINT_SELECTIONS = frozenset({"ema", "swa"})
 _FINE_REWARD_MODES = frozenset({"off", "dual", "dual_ee"})
@@ -422,7 +439,7 @@ def merge_overlay(
                     continue
             _set_dotted(base, key, val)
 
-    # Propagate overlay.flashmimic delay keys over inherited base defaults; fail-closed on explicit overlay conflict.
+    # Propagate overlay.flashmimic delay & storage keys over inherited base defaults; fail-closed on explicit overlay conflict.
     ov_fm = overlay.get("flashmimic") if isinstance(overlay.get("flashmimic"), Mapping) else {}
     base_env = base.setdefault("env", {})
     for dk in _delay_keys:
@@ -438,6 +455,23 @@ def merge_overlay(
                     )
             else:
                 base_env[dk] = deepcopy(vv)
+    if "motion_table_storage" in ov_fm and ov_fm["motion_table_storage"] is not None:
+        ov_mp = (
+            overlay.get("env", {}).get("commands", {}).get("motion", {}).get("params", {})
+            if isinstance(overlay.get("env"), Mapping)
+            and isinstance(overlay.get("env", {}).get("commands"), Mapping)
+            and isinstance(overlay.get("env", {}).get("commands", {}).get("motion"), Mapping)
+            else {}
+        )
+        ov_env_ov = overlay.get("env_overrides") if isinstance(overlay.get("env_overrides"), Mapping) else {}
+        explicit_mp_storage = (
+            "env.commands.motion.params.motion_table_storage" in ov_env_ov
+            or (isinstance(ov_mp, Mapping) and "motion_table_storage" in ov_mp)
+        )
+        if not explicit_mp_storage:
+            base_env.setdefault("commands", {}).setdefault("motion", {}).setdefault("params", {})[
+                "motion_table_storage"
+            ] = str(ov_fm["motion_table_storage"]).strip().lower()
 
     # Derive critic body_support & mirror support metadata while preserving base func & params.
     critic_obs = overlay.get("critic_observations")
@@ -504,7 +538,14 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
         if k not in ap or ap[k] is None:
             missing.append(f"algo.algo_params.{k}")
 
-    # Deep checks matching real make_learner / SonicFlashSACLearner requirements.
+    # Deep checks matching real make_learner / SonicFlashSACLearner / InProcessDeviceReplayBuffer requirements.
+    n_step_val = ap.get("n_step")
+    if n_step_val is not None:
+        if isinstance(n_step_val, bool) or not isinstance(n_step_val, int) or n_step_val not in VALID_TRITON_N_STEPS:
+            missing.append(
+                f"algo.algo_params.n_step (Triton replay requires n_step in {sorted(VALID_TRITON_N_STEPS)}, got {n_step_val!r})"
+            )
+
     gr = ap.get("gamma_ramp")
     if isinstance(gr, Mapping):
         fg = gr.get("final_gamma")
@@ -516,12 +557,14 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
     ac = ap.get("actor_config")
     if isinstance(ac, Mapping):
         builder = ac.get("builder")
-        if not isinstance(builder, str) or not builder.strip():
-            missing.append("algo.algo_params.actor_config.builder (non-empty string)")
+        if not isinstance(builder, str) or builder.strip() not in CANONICAL_ACTOR_BUILDERS:
+            missing.append(
+                f"algo.algo_params.actor_config.builder (must be one of {sorted(CANONICAL_ACTOR_BUILDERS)}, got {builder!r})"
+            )
         ac_kw = ac.get("kwargs")
         if not isinstance(ac_kw, Mapping):
             missing.append("algo.algo_params.actor_config.kwargs (must be mapping)")
-        elif isinstance(builder, str) and ("resrms" in builder.lower() or "actor" in builder.lower()):
+        elif isinstance(builder, str) and builder.strip() in CANONICAL_ACTOR_BUILDERS:
             gd = ac_kw.get("goal_dim")
             if isinstance(gd, bool) or not isinstance(gd, int) or gd != spec.goal_dim:
                 missing.append(f"algo.algo_params.actor_config.kwargs.goal_dim (expected {spec.goal_dim})")
@@ -529,18 +572,19 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
         missing.append("algo.algo_params.actor_config (must be mapping)")
 
     rbt = ap.get("replay_batch_transform")
-    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or not rbt["builder"].strip():
-        missing.append("algo.algo_params.replay_batch_transform.builder")
+    if not isinstance(rbt, Mapping) or not isinstance(rbt.get("builder"), str) or rbt["builder"].strip() != CANONICAL_MIRROR_BUILDER:
+        missing.append(
+            f"algo.algo_params.replay_batch_transform.builder (must be {CANONICAL_MIRROR_BUILDER!r})"
+        )
     else:
         rkw_all = rbt.get("kwargs")
-        if "ReplayMirrorTransform" in rbt["builder"]:
-            if not isinstance(rkw_all, Mapping):
-                missing.append("algo.algo_params.replay_batch_transform.kwargs (must be mapping)")
-            else:
-                for rk in ("probability", "actor_terms", "critic_terms", "joint_names", "body_names", "future_frames"):
-                    rv = rkw_all.get(rk)
-                    if rv is None or (isinstance(rv, (list, tuple)) and len(rv) == 0):
-                        missing.append(f"algo.algo_params.replay_batch_transform.kwargs.{rk}")
+        if not isinstance(rkw_all, Mapping):
+            missing.append("algo.algo_params.replay_batch_transform.kwargs (must be mapping)")
+        else:
+            for rk in ("probability", "actor_terms", "critic_terms", "joint_names", "body_names", "future_frames"):
+                rv = rkw_all.get(rk)
+                if rv is None or (isinstance(rv, (list, tuple)) and len(rv) == 0):
+                    missing.append(f"algo.algo_params.replay_batch_transform.kwargs.{rk}")
 
     env = cfg.get("env") if isinstance(cfg.get("env"), Mapping) else {}
     if env.get("mjwarp_njmax") is None:
@@ -616,15 +660,26 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
 
     if isinstance(rbt, Mapping) and isinstance(rbt.get("kwargs"), Mapping):
         rkw = rbt["kwargs"]
-        def _short_terms(seq: Any) -> list[tuple[str, int]]:
+        def _short_terms(seq: Any, label: str = "terms") -> list[tuple[str, int]]:
             if not isinstance(seq, (list, tuple)):
                 return []
-            return [
-                (item[0].rsplit(".", 1)[-1], int(item[1]))
-                for item in seq
-                if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str)
-                and not isinstance(item[1], bool) and isinstance(item[1], int)
-            ]
+            out_terms: list[tuple[str, int]] = []
+            for item in seq:
+                if (
+                    isinstance(item, (list, tuple))
+                    and len(item) == 2
+                    and isinstance(item[0], str)
+                    and not isinstance(item[1], bool)
+                    and isinstance(item[1], int)
+                ):
+                    if "." in item[0] or ":" in item[0]:
+                        missing.append(
+                            f"algo.algo_params.replay_batch_transform.kwargs.{label} "
+                            f"(canonical short term ID required, got {item[0]!r})"
+                        )
+                        continue
+                    out_terms.append((item[0], int(item[1])))
+            return out_terms
 
         raw_hgrid = rkw.get("height_scan_grid", (11, 11))
         hgrid_valid = (
@@ -632,17 +687,17 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
             and all(not isinstance(v, bool) and isinstance(v, int) and v > 0 for v in raw_hgrid)
         )
         hgrid: tuple[int, int] = (int(raw_hgrid[0]), int(raw_hgrid[1])) if hgrid_valid else (11, 11)
+        at_all = _short_terms(rkw.get("actor_terms"), "actor_terms")
+        ct_all = _short_terms(rkw.get("critic_terms"), "critic_terms")
         if terr_on:
             if not hgrid_valid or hgrid != (11, 11):
                 missing.append(f"algo.algo_params.replay_batch_transform.kwargs.height_scan_grid (must be [11, 11] for 121-D terrain scan, got {raw_hgrid!r})")
-            ct_m = _short_terms(rkw.get("critic_terms"))
-            if len(ct_m) < 2 or ct_m[-2:] != [("terrain_height_scan", 1), ("terrain_boxes", 1)]:
+            if len(ct_all) < 2 or ct_all[-2:] != [("terrain_height_scan", 1), ("terrain_boxes", 1)]:
                 missing.append("algo.algo_params.replay_batch_transform.kwargs.critic_terms (must end with [('terrain_height_scan', 1), ('terrain_boxes', 1)])")
-            at_m = _short_terms(rkw.get("actor_terms"))
             if not actor_blind:
-                if not at_m or at_m[-1] != ("terrain_height_scan", 1):
+                if not at_all or at_all[-1] != ("terrain_height_scan", 1):
                     missing.append("algo.algo_params.replay_batch_transform.kwargs.actor_terms (must end with ('terrain_height_scan', 1))")
-            elif any(n == "terrain_height_scan" for n, _ in at_m):
+            elif any(n == "terrain_height_scan" for n, _ in at_all):
                 missing.append("algo.algo_params.replay_batch_transform.kwargs.actor_terms (terrain_height_scan forbidden when actor_blind_terrain=True)")
 
         if (
@@ -654,7 +709,6 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
             and isinstance(bs.get("body_names"), list)
             and bs["body_names"]
         ):
-            ct_all = _short_terms(rkw.get("critic_terms"))
             uses_body_support = any(n == "robot_body_support" for n, _ in ct_all)
             if uses_body_support and "ReplayMirrorTransform" in str(rbt.get("builder", "")):
                 sup_names = rkw.get("support_body_names")
@@ -814,6 +868,7 @@ class ResolvedConfig:
     source_core_sha256: str | None
     core_index_meta: dict[str, Any] | None
     checkpoint_selection: Literal["ema", "swa"] | None
+    output_dir: str | None
     warnings: tuple[str, ...]
 
     @property
@@ -868,6 +923,7 @@ class ResolvedConfig:
             "source_core_sha256": self.source_core_sha256,
             "core_index_meta": self.core_index_meta,
             "checkpoint_selection": self.checkpoint_selection,
+            "output_dir": self.output_dir,
             "schedule": self.schedule_config.to_dict(),
             "warnings": list(self.warnings),
         }
@@ -923,11 +979,33 @@ def validate_training_config(
 
     # Re-validate ALL top-level and nested sections AFTER override expansion.
     _check_unknown("resolved top-level", doc, ALLOWED_TOP_LEVEL_KEYS)
+    if isinstance(doc.get("training"), Mapping):
+        _check_unknown("training", doc["training"], ALLOWED_TRAINING_KEYS)
+        sp1g_check = doc["training"].get("single_process_1g")
+        if sp1g_check is not None:
+            if not isinstance(sp1g_check, Mapping):
+                raise ValueError(f"training.single_process_1g must be a mapping, got {type(sp1g_check).__name__}")
+            _check_unknown("training.single_process_1g", sp1g_check, ALLOWED_SINGLE_PROCESS_KEYS)
+        task_name = doc["training"].get("task_name")
+        if task_name is not None and str(task_name) not in CANONICAL_TASK_NAMES:
+            raise ValueError(
+                f"Unsupported training.task_name={task_name!r}; expected one of {sorted(CANONICAL_TASK_NAMES)}"
+            )
+    elif doc.get("training") is not None:
+        raise ValueError(f"training must be a mapping, got {type(doc['training']).__name__}")
+
     if isinstance(doc.get("env"), Mapping):
         _check_unknown("env", doc["env"], ALLOWED_ENV_KEYS)
         acts_blk = doc["env"].get("actions")
         if isinstance(acts_blk, Mapping) and isinstance(acts_blk.get("joint_pos"), Mapping):
             _check_unknown("env.actions.joint_pos", acts_blk["joint_pos"], ALLOWED_ACTION_JOINT_POS_KEYS)
+        scene_blk = doc["env"].get("scene")
+        if isinstance(scene_blk, Mapping):
+            mf = scene_blk.get("model_file")
+            if isinstance(mf, str) and "://" in mf and mf != CANONICAL_SCENE_URI:
+                raise ValueError(
+                    f"Unsupported env.scene.model_file URI {mf!r}; expected {CANONICAL_SCENE_URI!r}"
+                )
 
     fm_raw = doc.get("flashmimic")
     if fm_raw is None:
@@ -938,6 +1016,11 @@ def validate_training_config(
         fm = dict(fm_raw)
     doc["flashmimic"] = fm
     _check_unknown("flashmimic", fm, ALLOWED_FLASHMIMIC_KEYS)
+    raw_engine = fm.get("engine")
+    if raw_engine is not None and (not isinstance(raw_engine, str) or raw_engine.strip() not in ALLOWED_ENGINE_NAMES):
+        raise ValueError(
+            f"Unsupported flashmimic.engine={raw_engine!r}; expected one of {sorted(ALLOWED_ENGINE_NAMES)}"
+        )
 
     sched_raw = doc.get("schedule")
     if sched_raw is not None:
@@ -971,6 +1054,31 @@ def validate_training_config(
             if not isinstance(sub, Mapping):
                 raise ValueError(f"algo.algo_params.{sub_name} must be a mapping")
             _check_unknown(f"algo.algo_params.{sub_name}", sub, allowed_set)
+
+    # Validate canonical builders and Triton replay n_step runtime constraint.
+    if ap.get("n_step") is not None:
+        ns_val = ap["n_step"]
+        if isinstance(ns_val, bool) or not isinstance(ns_val, int) or ns_val not in VALID_TRITON_N_STEPS:
+            raise ValueError(
+                f"Unsupported algo.algo_params.n_step={ns_val!r}: "
+                f"Triton replay requires n_step in {sorted(VALID_TRITON_N_STEPS)}."
+            )
+    raw_ac = ap.get("actor_config")
+    if isinstance(raw_ac, Mapping) and raw_ac.get("builder") is not None:
+        ac_b = raw_ac["builder"]
+        if not isinstance(ac_b, str) or ac_b.strip() not in CANONICAL_ACTOR_BUILDERS:
+            raise ValueError(
+                f"Unsupported algo.algo_params.actor_config.builder={ac_b!r}; "
+                f"expected one of {sorted(CANONICAL_ACTOR_BUILDERS)}"
+            )
+    raw_rbt = ap.get("replay_batch_transform")
+    if isinstance(raw_rbt, Mapping) and raw_rbt.get("builder") is not None:
+        rbt_b = raw_rbt["builder"]
+        if not isinstance(rbt_b, str) or rbt_b.strip() != CANONICAL_MIRROR_BUILDER:
+            raise ValueError(
+                f"Unsupported algo.algo_params.replay_batch_transform.builder={rbt_b!r}; "
+                f"expected {CANONICAL_MIRROR_BUILDER!r}"
+            )
 
     # Validate temp_target_entropy_anneal exact schema matching SonicFlashSACLearner.
     ent_cfg = ap.get("temp_target_entropy_anneal")
@@ -1406,6 +1514,11 @@ def validate_training_config(
         "SourceBalancedCriticalSampling": "family_balanced_critical_rewind",
         "FlatTerrainMixedSampling": "flat_plus_terrain_piecewise_knots",
     }
+    raw_log_dir = training_cfg.get("log_dir") if isinstance(training_cfg, Mapping) else None
+    if raw_log_dir is not None and (not isinstance(raw_log_dir, str) or not raw_log_dir.strip()):
+        raise ValueError(f"training.log_dir must be a non-empty path string or null, got {raw_log_dir!r}")
+    resolved_output_dir = str(raw_log_dir).strip() if isinstance(raw_log_dir, str) else None
+
     return ResolvedConfig(
         raw_config=doc,
         robot_spec=spec,
@@ -1444,6 +1557,7 @@ def validate_training_config(
         source_core_sha256=core_sha,
         core_index_meta=core_meta,
         checkpoint_selection=checkpoint_selection,
+        output_dir=resolved_output_dir,
         warnings=tuple(warn_list),
     )
 
@@ -1685,11 +1799,17 @@ def _resolve_assets_motion(
 
     target_dev = torch.device(device)
     use_cpu_pinned = resolved.motion_table_storage == "cpu_pinned" and target_dev.type == "cuda"
-    load_device = "cpu" if use_cpu_pinned else device
+    load_device = torch.device("cpu") if use_cpu_pinned else target_dev
     if assets.motion_ref is not None and assets.motion_ends is not None:
-        ref = assets.motion_ref.to(device=load_device, dtype=torch.float32).contiguous()
+        raw_ref = assets.motion_ref
+        if raw_ref.device == load_device and raw_ref.dtype == torch.float32 and raw_ref.is_contiguous():
+            ref = raw_ref
+        else:
+            ref = raw_ref.to(device=load_device, dtype=torch.float32).contiguous()
         ends = np.asarray(assets.motion_ends, dtype=np.int64)
     elif assets.motion_store_dir is not None and assets.motion_manifest_path is not None:
+        # Leave host tables unpinned here; Engine owns in-place cudaHostRegister(Mapped)
+        # so a single 42.49 GiB host buffer is allocated and registered once.
         ref, ends = load_store_tensor(
             assets.motion_store_dir, assets.motion_manifest_path, spec=resolved.robot_spec, device=load_device
         )
@@ -1697,8 +1817,6 @@ def _resolve_assets_motion(
         raise ValueError(
             "World factory requires (motion_ref, motion_ends) or (motion_store_dir, motion_manifest_path)"
         )
-    if use_cpu_pinned and not ref.is_pinned():
-        ref = ref.pin_memory()
     # Extract & cross-check clip-ID order on BOTH tensor and store asset entry paths.
     manifest_ids = _extract_manifest_clip_ids(assets.motion_manifest_path) if assets.motion_manifest_path is not None else None
     explicit_ids = [int(x) for x in assets.corpus_clip_ids] if assets.corpus_clip_ids is not None else None
@@ -1999,8 +2117,7 @@ def build_direct_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
 
         scene_obj: Any = None
         if assets.xml_path is not None:
-            scene_cls = getattr(ud, "SceneCfg", None)
-            scene_obj = scene_cls(model_file=str(assets.xml_path)) if scene_cls is not None else types.SimpleNamespace(model_file=str(assets.xml_path))
+            scene_obj = ud.SceneCfg(model_file=str(assets.xml_path))
 
         def _pre_capture(world: Any) -> None:
             _verify_world_delay_before_capture(resolved, world)
@@ -2435,19 +2552,11 @@ class TrainingRunner:
             du, de = max(0, now_u - prev_u), max(0, now_e - prev_e)
             prev_u, prev_e = now_u, now_e
 
-            # Fallback device-side accumulation ONLY when a synthetic agent bypasses graph.replay().
             if isinstance(tracked_graph, _EpisodeAccumulatingGraphProxy) and tracked_graph.replay_calls == replays_before and de > 0:
-                if de > 1:
-                    raise RuntimeError(
-                        f"Agent advanced env_steps by {de} > 1 without invoking env_graph.replay(); "
-                        "cannot accurately track per-substep episode terminations."
-                    )
-                done_b = world.done.bool()
-                done_f = done_b.float()
-                ep_counter.add_(1.0)
-                ep_done_acc.add_(done_f.sum())
-                ep_len_acc.add_((ep_counter * done_f).sum())
-                ep_counter.masked_fill_(done_b, 0.0)
+                raise RuntimeError(
+                    f"Agent advanced env_steps by {de} without invoking env_graph.replay(); "
+                    "step execution must drive the bound environment graph."
+                )
 
             made_progress = (du > 0) if stall_on_updates else ((de > 0) if stall_on_env else (du > 0 or de > 0))
             if not made_progress:
@@ -2596,8 +2705,9 @@ class TrainingRunner:
 
         saved_artifacts: dict[str, str] = {}
         manifest = self.resolved.to_manifest()
-        if output_dir is not None:
-            out = Path(output_dir)
+        effective_output_dir = output_dir if output_dir is not None else self.resolved.output_dir
+        if effective_output_dir is not None:
+            out = Path(effective_output_dir)
             out.mkdir(parents=True, exist_ok=True)
             sanitized_cfg = _sanitize_run_config_for_artifacts(self.resolved.raw_config)
             portable_run_doc = {

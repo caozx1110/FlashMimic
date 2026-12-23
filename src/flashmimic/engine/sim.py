@@ -30,13 +30,19 @@ def _parse_version_tuple(raw: str) -> tuple[int, int, int]:
     return int(match.group(1)), int(match.group(2)), int(match.group(3))
 
 
-def _require_mj_mjw_version(min_ver: tuple[int, int, int] = MIN_MUJOCO_VERSION) -> None:
-    mj_ver = _parse_version_tuple(mj.__version__)
-    mjw_raw = version("mujoco-warp")
+def _require_mj_mjw_version(
+    min_ver: tuple[int, int, int] = MIN_MUJOCO_VERSION,
+    *,
+    mj_version: str | None = None,
+    mjw_version: str | None = None,
+) -> None:
+    mj_raw = mj.__version__ if mj_version is None else str(mj_version)
+    mjw_raw = version("mujoco-warp") if mjw_version is None else str(mjw_version)
+    mj_ver = _parse_version_tuple(mj_raw)
     mjw_ver = _parse_version_tuple(mjw_raw)
     if mj_ver < min_ver or mjw_ver < min_ver:
         req = ".".join(str(x) for x in min_ver)
-        raise RuntimeError(f"require MJ/MJW >= {req} (got mujoco={mj.__version__}, mujoco-warp={mjw_raw})")
+        raise RuntimeError(f"require MJ/MJW >= {req} (got mujoco={mj_raw}, mujoco-warp={mjw_raw})")
 
 
 def resolve_future_offsets(raw=None):
@@ -666,20 +672,29 @@ class Engine:
     def _capture(self, fn, *, capture_scope=None):
         with self._lock():
             self._ensure_open()
-            for _ in range(3):
-                fn()
-            self.check()
-            graph = torch.cuda.CUDAGraph()
-            stream = torch.cuda.current_stream()
-            ext_cap = None
-            if capture_scope is not None:
-                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                    with capture_scope(stream, capture_error_mode="thread_local") as ext_cap:
-                        fn()
-            else:
-                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                    with wp.ScopedCapture(stream=wp.get_stream(), external=True, force_module_load=False):
-                        fn()
+            cur = torch.cuda.current_stream(self.device)
+            created_stream = cur == torch.cuda.default_stream(self.device)
+            cap_stream = torch.cuda.Stream(device=self.device) if created_stream else cur
+            if created_stream:
+                cap_stream.wait_stream(cur)
+            wp_stream = wp.stream_from_torch(cap_stream)
+            with torch.cuda.stream(cap_stream), wp.ScopedStream(wp_stream):
+                for _ in range(3):
+                    fn()
+                self.check()
+                graph = torch.cuda.CUDAGraph()
+                ext_cap = None
+                if capture_scope is not None:
+                    with torch.cuda.graph(graph, stream=cap_stream, capture_error_mode="thread_local"):
+                        with capture_scope(cap_stream, capture_error_mode="thread_local") as ext_cap:
+                            fn()
+                else:
+                    with torch.cuda.graph(graph, stream=cap_stream, capture_error_mode="thread_local"):
+                        with wp.ScopedCapture(stream=wp_stream, external=True, force_module_load=False):
+                            fn()
+            if created_stream:
+                cur.wait_stream(cap_stream)
+                torch.cuda.synchronize(self.device)
             if ext_cap is not None:
                 # Keep Warp's external capture handle (and its deferred frees) alive alongside the graph.
                 self._ext_captures = getattr(self, "_ext_captures", [])
@@ -754,8 +769,18 @@ class TrainingGraphs:
             engine._ensure_open()
             self._engine = engine
             self.sampler = engine.sampler
-            self.normal = engine._capture(lambda: engine._training_step(False), capture_scope=capture_scope)
-            self.refresh = engine._capture(lambda: engine._training_step(True), capture_scope=capture_scope)
+            cur = torch.cuda.current_stream(engine.device)
+            if cur == torch.cuda.default_stream(engine.device):
+                cap_stream = torch.cuda.Stream(device=engine.device)
+                cap_stream.wait_stream(cur)
+                with torch.cuda.stream(cap_stream), wp.ScopedStream(wp.stream_from_torch(cap_stream)):
+                    self.normal = engine._capture(lambda: engine._training_step(False), capture_scope=capture_scope)
+                    self.refresh = engine._capture(lambda: engine._training_step(True), capture_scope=capture_scope)
+                cur.wait_stream(cap_stream)
+                torch.cuda.synchronize(engine.device)
+            else:
+                self.normal = engine._capture(lambda: engine._training_step(False), capture_scope=capture_scope)
+                self.refresh = engine._capture(lambda: engine._training_step(True), capture_scope=capture_scope)
 
     def replay(self):
         with self._engine._lock():

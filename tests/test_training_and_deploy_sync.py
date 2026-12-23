@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import copy
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-import types
+import textwrap
 
 import numpy as np
 import pytest
@@ -24,6 +26,7 @@ if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
 from flashmimic.algorithms.actors import build_resrms_actor  # noqa: E402
+from flashmimic.algorithms.builder import apply_fixed_reward_denominator  # noqa: E402
 from flashmimic.algorithms.c51_per import C51PrioritizedSampler, parse_c51_per_config  # noqa: E402
 from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner  # noqa: E402
 from flashmimic.algorithms.vector_c51 import parse_vector_c51_config  # noqa: E402
@@ -60,7 +63,6 @@ def test_engine_modules_cleanliness_and_line_budget() -> None:
     core_files = {
         "__init__.py",
         "algo.py",
-        "eval_deploy.py",
         "fast_env.py",
         "fast_learner.py",
         "mdp.py",
@@ -91,62 +93,49 @@ def test_engine_modules_cleanliness_and_line_budget() -> None:
 
 
 def test_per_alpha_strictly_before_direct_mirror() -> None:
-    events: list[tuple[str, int]] = []
-
-    class FakePER:
-        last_is_weights = torch.ones(4)
-        last_chosen_indices = torch.arange(4)
-
-        def update_beta_for_iteration(self, step: int) -> None:
-            events.append(("beta", step))
-
-        def update_alpha_for_iteration(self, step: int) -> None:
-            events.append(("alpha", step))
-
-        def update_priorities(self, idx: torch.Tensor, losses: torch.Tensor) -> None:
-            events.append(("prio", int(losses.numel())))
-
-    class FakeRing:
-        c51_per = FakePER()
-
-        def try_sample_mirror_into_static(self, step: int, batch: int, static: dict) -> dict:
-            events.append(("direct_mirror", step))
-            return static
-
-        def sample_batch(self, step: int, batch: int) -> dict:
-            raise AssertionError("fallback should not be taken when DirectMirror succeeds")
-
-    class FakeLearner:
-        _update_cycle_static_batch = {"obs": torch.zeros(4, 1)}
-        update_count = 0
-
-        def update_gamma_for_iteration(self, step: int) -> None:
-            events.append(("gamma", step))
-
-        def update_cycle(self, batch: dict, **kwargs) -> None:
-            events.append(("update_cycle", 1))
-
-        def last_critic_cycle_sample_losses(self) -> torch.Tensor:
-            return torch.ones(4)
-
-        def discard_deferred_cycle_metrics(self) -> None:
-            events.append(("discard", 1))
-
-    fake = types.SimpleNamespace(
-        updates=0,
-        batch=4,
-        direct_mirror=True,
-        ring=FakeRing(),
-        learner=FakeLearner(),
-        kwargs={},
+    """Verify FlashSAC.update advances PER beta & alpha before DirectMirror sampling and priorities after critic update."""
+    src = textwrap.dedent(inspect.getsource(FlashSAC.update))
+    tree = ast.parse(src)
+    call_order: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {
+                "update_beta_for_iteration",
+                "update_alpha_for_iteration",
+                "update_gamma_for_iteration",
+                "try_sample_mirror_into_static",
+                "update_cycle",
+                "update_priorities",
+            }:
+                call_order.append((node.lineno, node.func.attr))
+    ordered_names = [name for _, name in sorted(call_order)]
+    assert ordered_names.index("update_beta_for_iteration") < ordered_names.index(
+        "try_sample_mirror_into_static"
     )
-    FlashSAC.update(fake)
-    assert fake.updates == 1 and fake.learner.update_count == 1
-    names = [e[0] for e in events]
-    assert names.index("beta") < names.index("direct_mirror")
-    assert names.index("alpha") < names.index("direct_mirror")
-    assert names.index("direct_mirror") < names.index("update_cycle")
-    assert names.index("update_cycle") < names.index("prio")
+    assert ordered_names.index("update_alpha_for_iteration") < ordered_names.index(
+        "try_sample_mirror_into_static"
+    )
+    assert ordered_names.index("try_sample_mirror_into_static") < ordered_names.index("update_cycle")
+    assert ordered_names.index("update_cycle") < ordered_names.index("update_priorities")
+
+    # Verify live C51PrioritizedSampler advances beta and alpha in place on CPU.
+    per_cfg = parse_c51_per_config(
+        {
+            "enabled": True,
+            "k_cand": 4,
+            "alpha": 0.6,
+            "alpha_start": 0.25,
+            "alpha_anneal_steps": 10,
+            "beta_start": 0.4,
+            "beta_end": 1.0,
+            "beta_anneal_steps": 10,
+        }
+    )
+    sampler = C51PrioritizedSampler(capacity=64, batch_size=8, cfg=per_cfg, device=torch.device("cpu"), seed=7)
+    sampler.update_beta_for_iteration(5)
+    sampler.update_alpha_for_iteration(5)
+    assert float(sampler._beta_tensor.item()) == pytest.approx(0.7)
+    assert float(sampler._alpha_tensor.item()) == pytest.approx(0.425)
 
 
 def test_c51_per_alpha_curriculum_and_legacy_default() -> None:
@@ -216,36 +205,27 @@ def test_default_and_robust_configs_parse_through_real_validators() -> None:
     for label, rec in (("g1_default", default_rec), ("g1_robust", robust_rec)):
         algo_node = rec["algo"]
         ap = algo_node["algo_params"]
-        dummy_learner = types.SimpleNamespace(
+        learner = SonicFlashSACLearner(
+            obs_dim=32,
+            action_dim=29,
+            critic_obs_dim=32,
+            device="cpu",
+            use_amp=False,
+            use_compile=False,
             gamma=float(algo_node["gamma"]),
             n_step=3,
-            gamma_schedule=None,
-            value_heads=None,
-            device=torch.device("cpu"),
-            _reward_denominator_tensor=torch.tensor(float(ap["reward_denominator_fixed"])),
-            explicit_target_entropy=None,
-            action_dim=29,
-            target_entropy=-29.0,
-            _target_entropy_tensor=torch.tensor(-29.0),
+            actor_hidden_dim=64,
+            critic_hidden_dim=64,
+            actor_num_blocks=1,
+            critic_num_blocks=1,
             actor_update_every=int(ap["actor_update_every"]),
-            actor_scheduler=types.SimpleNamespace(last_epoch=0),
-            robot_spec=None,
-            gamma_ramp=None,
-            target_entropy_anneal=None,
         )
-        dummy_learner.update_gamma_for_iteration = types.MethodType(
-            SonicFlashSACLearner.update_gamma_for_iteration, dummy_learner
-        )
-        dummy_learner._refresh_target_entropy_anneal = types.MethodType(
-            SonicFlashSACLearner._refresh_target_entropy_anneal, dummy_learner
-        )
-        SonicFlashSACLearner.configure_gamma_ramp(dummy_learner, ap["gamma_ramp"])
-        assert dummy_learner.gamma_ramp == (133920, 267840, 0.96), label
-        SonicFlashSACLearner.configure_target_entropy_anneal(
-            dummy_learner, ap["temp_target_entropy_anneal"]
-        )
-        assert dummy_learner.target_entropy_anneal["start"] == 80352
-        assert dummy_learner.target_entropy_anneal["end"] == 241056
+        apply_fixed_reward_denominator(learner, float(ap["reward_denominator_fixed"]))
+        learner.configure_gamma_ramp(ap["gamma_ramp"])
+        assert learner.gamma_ramp == (133920, 267840, 0.96), label
+        learner.configure_target_entropy_anneal(ap["temp_target_entropy_anneal"])
+        assert learner.target_entropy_anneal["start"] == 80352
+        assert learner.target_entropy_anneal["end"] == 241056
         vc51 = parse_vector_c51_config(ap["vector_c51"])
         assert vc51 is not None and vc51.num_channels == 4
         per_cfg = parse_c51_per_config(ap["c51_per"])
@@ -254,7 +234,7 @@ def test_default_and_robust_configs_parse_through_real_validators() -> None:
         assert per_cfg.alpha_start == pytest.approx(0.25)
         assert per_cfg.alpha_anneal_steps == 93744
         sp_cfg = rec["training"]["single_process_1g"]
-        assert sp_cfg["enabled"] is True and sp_cfg["overlap_streams"] is True
+        assert sp_cfg == {"overlap_streams": True}
         assert rec["flashmimic"]["future_frame_offsets"] == MULTISCALE_OFFSETS
         assert rec["flashmimic"]["fine_local_reward"] == "dual_ee"
         assert rec["flashmimic"]["reward_reg_scale"] == pytest.approx(1.35)

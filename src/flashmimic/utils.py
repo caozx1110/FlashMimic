@@ -36,18 +36,3 @@ def sha256_file(path: Path | str) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def require_physics_step_contract() -> None:
-    """Verify ``unisim-core`` exposes physics-step tensor and geom-contact interfaces."""
-    from unisim.backend.base import SimBackend
-
-    required = ("bind_physics_step_tensor_data", "get_geom_contact_masks")
-    missing = [name for name in required if not callable(getattr(SimBackend, name, None))]
-    if missing:
-        raise RuntimeError(
-            "FlashMimic requires unisim SimBackend method(s): "
-            + ", ".join(missing)
-            + ". Install the pinned official PyPI unilab==1.7.0 and unisim-core==2.11.1 "
-            "dependencies documented in docs/INSTALLATION.md."
-        )

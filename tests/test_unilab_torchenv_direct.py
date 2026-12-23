@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import sys
 from pathlib import Path
-from unittest import mock
 
 import mujoco as mj
 import numpy as np
@@ -36,13 +35,11 @@ def test_version_guard_accepts_410_and_420_and_rejects_older() -> None:
         sim._parse_version_tuple("dev")
 
     for mj_v, mjw_v in (("4.1.0", "4.1.0"), ("4.2.0", "4.2.0"), ("4.2.0", "4.1.0"), ("4.3.1", "4.2.5")):
-        with mock.patch.object(sim.mj, "__version__", mj_v), mock.patch.object(sim, "version", return_value=mjw_v):
-            sim._require_mj_mjw_version()
+        sim._require_mj_mjw_version(mj_version=mj_v, mjw_version=mjw_v)
 
     for mj_v, mjw_v in (("4.0.1", "4.1.0"), ("4.1.0", "4.0.1"), ("3.11.0", "3.11.0")):
-        with mock.patch.object(sim.mj, "__version__", mj_v), mock.patch.object(sim, "version", return_value=mjw_v):
-            with pytest.raises(RuntimeError, match="require MJ/MJW >= 4.1.0"):
-                sim._require_mj_mjw_version()
+        with pytest.raises(RuntimeError, match="require MJ/MJW >= 4.1.0"):
+            sim._require_mj_mjw_version(mj_version=mj_v, mjw_version=mjw_v)
 
 
 def test_prepare_mjcf_xml_handles_includes_and_noslip_compat(tmp_path: Path) -> None:

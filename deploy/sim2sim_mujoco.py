@@ -388,11 +388,22 @@ def build_native_scene_xml(
 def _load_decoder_from_deploy_yaml(
     deploy_yaml: Path,
     *,
-    enable_safety_guards: bool = False,
+    enable_safety_guards: bool | None = None,
 ) -> tuple[ActionDecoderConfig, np.ndarray, np.ndarray, np.ndarray]:
+    """Load ``ActionDecoderConfig`` faithfully from ``deploy.yaml``.
+
+    When ``enable_safety_guards`` is ``None`` (default) or ``True``, safety flags
+    honor the explicit YAML settings and match ``FlashMimicControllerCore.h``
+    defaults when omitted (clamp=False, torque_guard=False, 88 Nm hip=True).
+    Passing ``enable_safety_guards=False`` disables clamp and torque guard for an
+    unguarded raw-policy baseline while preserving the YAML's torque-limit selector.
+    """
     doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
     dec = doc["flashmimic_decoder"]
     safe = dec.get("safety") or {}
+    yaml_clamp = bool(safe.get("enable_joint_limit_clamp", False))
+    yaml_torque = bool(safe.get("enable_torque_guard", False))
+    yaml_88nm = bool(safe.get("use_hw_88nm_hip_pitch_limit", True))
     cfg = ActionDecoderConfig(
         normalized_action_mode=str(dec["normalized_action_mode"]),
         normalized_action_gain=float(dec["normalized_action_gain"]),
@@ -407,15 +418,11 @@ def _load_decoder_from_deploy_yaml(
         normalized_action_gain_max_gate=dec.get("normalized_action_gain_max_gate"),
         reference_velocity_feedforward=float(dec.get("reference_velocity_feedforward", 0.0)),
         action_clip_value=float(dec.get("action_clip_value", 20.0)),
-        enable_joint_limit_clamp=(
-            bool(safe.get("enable_joint_limit_clamp", True)) if enable_safety_guards else False
-        ),
+        enable_joint_limit_clamp=False if enable_safety_guards is False else yaml_clamp,
         joint_limit_margin_rad=float(safe.get("joint_limit_margin_rad", 0.02)),
-        enable_torque_guard=(
-            bool(safe.get("enable_torque_guard", True)) if enable_safety_guards else False
-        ),
+        enable_torque_guard=False if enable_safety_guards is False else yaml_torque,
         torque_guard_ratio=float(safe.get("torque_guard_ratio", 0.90)),
-        use_hw_88nm_hip_pitch_limit=bool(safe.get("use_hw_88nm_hip_pitch_limit", True)),
+        use_hw_88nm_hip_pitch_limit=yaml_88nm,
         joint_pos_fault_tolerance_rad=float(
             safe.get("joint_pos_fault_tolerance_rad", DEFAULT_JOINT_POS_FAULT_TOLERANCE_RAD)
         ),
@@ -437,15 +444,32 @@ def make_guarded_decoder_config(
     raw_cfg: ActionDecoderConfig,
     *,
     deploy_yaml: Path | None = None,
+    force_regression_guards: bool = False,
 ) -> ActionDecoderConfig:
-    """Build hardware-safety-guarded ActionDecoderConfig (joint limits + 88 Nm torque guard)."""
+    """Resolve the safety-configured ActionDecoderConfig from ``deploy.yaml``.
+
+    By default (``force_regression_guards=False``), faithfully honors the loaded
+    YAML values (matching ``State_FlashMimic.cpp`` and ``FlashMimicControllerCore.h``
+    omitted-key defaults) without overriding explicit ``false`` entries. Set
+    ``force_regression_guards=True`` only for an explicit forced safety regression profile.
+    """
+    enable_clamp = raw_cfg.enable_joint_limit_clamp
+    enable_torque = raw_cfg.enable_torque_guard
+    use_88nm = raw_cfg.use_hw_88nm_hip_pitch_limit
     margin = raw_cfg.joint_limit_margin_rad
     ratio = raw_cfg.torque_guard_ratio
     if deploy_yaml is not None:
         doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
         safe = (doc.get("flashmimic_decoder") or {}).get("safety") or {}
+        enable_clamp = bool(safe.get("enable_joint_limit_clamp", False))
+        enable_torque = bool(safe.get("enable_torque_guard", False))
+        use_88nm = bool(safe.get("use_hw_88nm_hip_pitch_limit", True))
         margin = float(safe.get("joint_limit_margin_rad", margin))
         ratio = float(safe.get("torque_guard_ratio", ratio))
+    if force_regression_guards:
+        enable_clamp = True
+        enable_torque = True
+        use_88nm = True
     return ActionDecoderConfig(
         normalized_action_mode=raw_cfg.normalized_action_mode,
         normalized_action_gain=raw_cfg.normalized_action_gain,
@@ -454,11 +478,11 @@ def make_guarded_decoder_config(
         normalized_action_gain_max_gate=raw_cfg.normalized_action_gain_max_gate,
         reference_velocity_feedforward=raw_cfg.reference_velocity_feedforward,
         action_clip_value=raw_cfg.action_clip_value,
-        enable_joint_limit_clamp=True,
+        enable_joint_limit_clamp=enable_clamp,
         joint_limit_margin_rad=margin,
-        enable_torque_guard=True,
+        enable_torque_guard=enable_torque,
         torque_guard_ratio=ratio,
-        use_hw_88nm_hip_pitch_limit=True,
+        use_hw_88nm_hip_pitch_limit=use_88nm,
         joint_pos_fault_tolerance_rad=raw_cfg.joint_pos_fault_tolerance_rad,
         max_consecutive_empty_intersection_steps=raw_cfg.max_consecutive_empty_intersection_steps,
     )
@@ -839,9 +863,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--latency-iters", type=int, default=2000, help="Single-thread ONNX benchmark iterations")
     parser.add_argument(
         "--safety-guard-mode",
-        choices=("both", "guarded-only", "raw-only"),
+        choices=("both", "configured-only", "guarded-only", "raw-only"),
         default="both",
-        help="Verify raw policy, hardware safety-guarded chain (joint limit + 88 Nm torque guard), or both (default: both)",
+        help=(
+            "Verify raw policy + exact configured deploy.yaml chain ('both', default), "
+            "only the faithful deploy.yaml chain ('configured-only'), "
+            "forced all-on safety regression profile ('guarded-only'), or unguarded raw policy ('raw-only')"
+        ),
+    )
+    parser.add_argument(
+        "--force-safety-regression",
+        action="store_true",
+        help=(
+            "Force enable_joint_limit_clamp=True, enable_torque_guard=True, and "
+            "use_hw_88nm_hip_pitch_limit=True in the regression check pass (reported separately from deploy.yaml)"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -863,11 +899,22 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         manifest = json.loads((motion_dir / "manifest.json").read_text(encoding="utf-8"))
-        raw_decoder_cfg, def_sdk, kp_sdk, kd_sdk = _load_decoder_from_deploy_yaml(
+        configured_decoder_cfg, def_sdk, kp_sdk, kd_sdk = _load_decoder_from_deploy_yaml(deploy_yaml)
+        raw_decoder_cfg, _, _, _ = _load_decoder_from_deploy_yaml(
             deploy_yaml, enable_safety_guards=False
         )
-        guarded_decoder_cfg = make_guarded_decoder_config(raw_decoder_cfg, deploy_yaml=deploy_yaml)
-        decoder_cfg = guarded_decoder_cfg if args.safety_guard_mode == "guarded-only" else raw_decoder_cfg
+        force_regression = bool(args.force_safety_regression or args.safety_guard_mode == "guarded-only")
+        safety_check_cfg = make_guarded_decoder_config(
+            configured_decoder_cfg,
+            deploy_yaml=deploy_yaml,
+            force_regression_guards=force_regression,
+        )
+        if args.safety_guard_mode == "configured-only":
+            decoder_cfg = configured_decoder_cfg
+        elif args.safety_guard_mode == "guarded-only":
+            decoder_cfg = safety_check_cfg
+        else:
+            decoder_cfg = raw_decoder_cfg
 
         ort_session = _create_ort_session(policy_onnx)
         verified_future_offsets = verify_motion_pack_lookahead(
@@ -985,8 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
-    # Gate 3d: Hardware safety-guard-enabled deploy chain verification
-    # (enable_joint_limit_clamp=True, enable_torque_guard=True, use_hw_88nm_hip_pitch_limit=True)
+    # Gate 3d: Faithful deploy.yaml safety-chain verification (or opt-in forced regression profile)
     safety_guard_results: list[dict[str, Any]] = []
     if args.safety_guard_mode == "both":
         for entry in manifest["clips"]:
@@ -994,7 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
             sres = run_single_clip_sim2sim(
                 model,
                 ort_session,
-                guarded_decoder_cfg,
+                safety_check_cfg,
                 def_sdk,
                 kp_sdk,
                 kd_sdk,
@@ -1013,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"reason={sres['termination_reason']}",
                 flush=True,
             )
-    elif args.safety_guard_mode == "guarded-only":
+    elif args.safety_guard_mode in ("configured-only", "guarded-only"):
         safety_guard_results = list(clip_results)
 
     # Gate 4a: Single-thread CPU ONNX latency benchmark
@@ -1034,6 +1080,17 @@ def main(argv: list[str] | None = None) -> int:
         if args.safety_guard_mode != "raw-only"
         else True
     )
+    configured_safety_flags = {
+        "enable_joint_limit_clamp": configured_decoder_cfg.enable_joint_limit_clamp,
+        "enable_torque_guard": configured_decoder_cfg.enable_torque_guard,
+        "use_hw_88nm_hip_pitch_limit": configured_decoder_cfg.use_hw_88nm_hip_pitch_limit,
+    }
+    safety_check_flags = {
+        "enable_joint_limit_clamp": safety_check_cfg.enable_joint_limit_clamp,
+        "enable_torque_guard": safety_check_cfg.enable_torque_guard,
+        "use_hw_88nm_hip_pitch_limit": safety_check_cfg.use_hw_88nm_hip_pitch_limit,
+        "forced_regression_override": force_regression,
+    }
     summary = {
         "schema": "flashmimic.sim2sim_verify.v1",
         "zero_trust_verified_no_forbidden_imports": True,
@@ -1042,6 +1099,8 @@ def main(argv: list[str] | None = None) -> int:
         "future_frame_offsets": verified_future_offsets,
         "sliding_friction": args.sliding_friction,
         "safety_guard_mode": args.safety_guard_mode,
+        "configured_deploy_yaml_safety": configured_safety_flags,
+        "verified_safety_pass_profile": safety_check_flags,
         "policy_onnx_sha256": sha256_file(policy_onnx),
         "deploy_yaml_sha256": sha256_file(deploy_yaml),
         "motion_manifest_sha256": sha256_file(motion_dir / "manifest.json"),

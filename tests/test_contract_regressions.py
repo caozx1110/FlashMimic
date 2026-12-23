@@ -188,7 +188,7 @@ def _build_prepared_motion_store(
     return manifest_path, mmap_dir
 
 
-def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: Path) -> None:
+def test_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: Path) -> None:
     manifest_a, mmap_a = _build_prepared_motion_store(
         tmp_path / "corpus_a", num_frames_per_clip=[120], joint0_values=[0.25]
     )
@@ -263,7 +263,7 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
         load_store_tensor(mmap_b, manifest_b, spec=G1, device="cpu")
 
 
-def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
+def test_prepare_data_verify_to_train_contract_and_order_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. Prepared store with integer source_clip_id binds directly into PrototypeCriticalSampling.
@@ -547,7 +547,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
     assert meta_ba is not None and meta_ba["core_positions"] == [0]
 
 
-def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_real_batch(
+def test_missing_mirror_support_kwargs_rejected_across_all_validators_and_real_batch(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -636,7 +636,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
         assert len(tx_bad._maps["critic"][0]) != G1.critic_dim(18)
 
 
-def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) -> None:
+def test_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -707,6 +707,7 @@ def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) 
     )
 
     # Create a real portable EMA actor pack (small hidden_dim=64 for rapid CPU eval).
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(7)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -829,9 +830,13 @@ def test_p1_4_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) 
     assert chk_allow.returncode == 0, chk_allow.stdout + chk_allow.stderr
 
 
-def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path) -> None:
+def test_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
-    from flashmimic.algorithms.actors import build_resrms_actor
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+    from flashmimic.algorithms.inference import SingleProcessInferenceEngine
+    from flashmimic.algorithms.replay import InProcessDeviceReplayBuffer
+    from flashmimic.engine.algo import FlashSAC
+    from flashmimic.engine.motion import Sampling, WIDTH
 
     cfg = load_config("configs/g1_robust.yaml")
     cfg["algo"]["num_envs"] = 4
@@ -845,6 +850,8 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     cfg["flashmimic"]["swa_clock"] = "updates"
     cfg["flashmimic"]["swa_update_steps"] = [1, 2]
     cfg["flashmimic"]["swa_include_final"] = True
+    cfg["flashmimic"]["overlap_streams"] = False
+    cfg["training"]["single_process_1g"]["overlap_streams"] = False
 
     resolved = validate_training_config(
         cfg,
@@ -855,84 +862,84 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     )
 
     torch.manual_seed(17)
-    actor = build_resrms_actor(
+    actor_cfg = cfg["algo"]["algo_params"]["actor_config"]
+    learner = SonicFlashSACLearner(
         obs_dim=G1.actor_dim,
         action_dim=G1.dof,
+        critic_obs_dim=16,
         device="cpu",
-        goal_dim=G1.goal_dim,
-        hidden_dim=64,
-        num_blocks=1,
-        hyperspherical_norm=True,
+        use_amp=False,
+        use_compile=False,
+        obs_normalization=True,
+        actor_config=actor_cfg,
+        actor_ema_half_lives=[8000.0],
+        critic_hidden_dim=64,
+        critic_num_blocks=1,
     )
-    obs_norm_sd = {
-        "_mean": torch.zeros((1, G1.actor_dim), dtype=torch.float32),
-        "_std": torch.ones((1, G1.actor_dim), dtype=torch.float32),
-        "count": torch.tensor(64, dtype=torch.int64),
-    }
-    semantics = {
-        "schema_version": 1,
-        "kind": "custom",
-        "builder": "flashmimic.algorithms.actors:build_resrms_actor",
-        "kwargs": {
-            "goal_dim": G1.goal_dim,
-            "hidden_dim": 64,
-            "num_blocks": 1,
-            "hyperspherical_norm": True,
-        },
-        "obs_dim": G1.actor_dim,
-        "action_dim": G1.dof,
-        "action_transform": "tanh",
-    }
+    ring = InProcessDeviceReplayBuffer(
+        capacity=16,
+        num_envs=4,
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        critic_dim=16,
+        sample_count=4,
+        batch_size=4,
+        device="cpu",
+        storage_dtype="float32",
+        n_step=1,
+    )
+    infer = SingleProcessInferenceEngine(
+        learner=learner,
+        algo_type="flashsac",
+        num_envs=4,
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        obs_normalization=True,
+        use_cudagraph=False,
+        use_amp=False,
+    )
+    # Seed 4 initial transitions so learning_starts=1 is met on step 1.
+    ring.add_step(
+        torch.zeros((4, G1.actor_dim)),
+        torch.zeros((4, G1.dof)),
+        torch.zeros(4),
+        torch.zeros((4, G1.actor_dim)),
+        torch.zeros(4),
+        torch.zeros(4),
+        critic=torch.zeros((4, 16)),
+        next_critic=torch.zeros((4, 16)),
+    )
 
-    class _StubLearner:
-        def __init__(self) -> None:
-            self.actor = actor
-            self.update_count = 0
+    agent = object.__new__(FlashSAC)
+    agent.n = 4
+    agent.learning_starts = 1
+    agent.env_steps_per_update = 1
+    agent.updates_per_env_step = 2
+    agent.fused_add_step = False
+    agent.fast_pipeline = False
+    agent.learner = learner
+    agent.ring = ring
+    agent.infer = infer
+    agent.env_steps = 0
+    agent.updates = 0
 
-        def get_state_dict(self) -> dict[str, object]:
-            return {
-                "update_count": self.update_count,
-                "actor": {k: v.detach().cpu().clone() for k, v in self.actor.state_dict().items()},
-                "actor_ema": {
-                    "half_lives": [8000.0],
-                    "states": [
-                        {k: v.detach().cpu().clone() for k, v in self.actor.state_dict().items()}
-                    ],
-                },
-                "obs_normalizer": obs_norm_sd,
-                "actor_semantics": semantics,
-            }
+    def _cpu_step_update(signal_event=None) -> None:
+        del signal_event
+        agent.updates += 1
+        learner.update_count = agent.updates
 
-    class _StubRing:
-        _size_int = 4
-
-        def __init__(self) -> None:
-            self.c51_per = None
-
-    class _StubAgent:
-        def __init__(self) -> None:
-            self.learner = _StubLearner()
-            self.ring = _StubRing()
-            self.updates = 0
-            self.env_steps = 0
-            self.updates_per_env_step = 2
-            self.env_steps_per_update = 1
-            self.learning_starts = 1
-            self.n = 4
-
-        def advance(self, world, graph, overlap: bool) -> None:
-            del world, overlap
-            graph.replay()
-            self.env_steps += 1
-            self.updates += 2
-            self.learner.update_count = self.updates
-
-    class Sampling:
-        pass
+    agent.update = _cpu_step_update
 
     world = SimpleNamespace(
-        sampler=Sampling(),
+        sampler=Sampling(torch.zeros((80, WIDTH)), np.array([40, 80], dtype=np.int64)),
+        obs=torch.zeros((4, G1.actor_dim)),
+        critic=torch.zeros((4, 16)),
+        units=torch.zeros((4, G1.dof)),
+        channels=torch.zeros((4, 4)),
         done=torch.zeros(4, dtype=torch.bool),
+        timeout=torch.zeros(4, dtype=torch.bool),
+        terminal_obs=torch.zeros((4, G1.actor_dim)),
+        terminal_critic=torch.zeros((4, 16)),
         acc_weight=torch.tensor(0.0),
         delay_prob_t=torch.tensor(0.0),
         set_delay_prob=lambda p: None,
@@ -944,8 +951,9 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
         resolved,
         world=world,
         graph=graph,
-        agent=_StubAgent(),
+        agent=agent,
         prefill_to_learning_starts=False,
+        sync_fn=lambda: None,
     ).run(max_updates=2, output_dir=run_out)
 
     # Verify sanitized config.json & embedded configs on BOTH actor_ema.pt and actor_swa.pt.
@@ -983,7 +991,7 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
         assert (bundle_dir / "params/deploy.yaml").is_file()
 
 
-def test_p2_1_third_party_licenses_and_p2_2_cli_help_zero_codenames() -> None:
+def test_third_party_licenses_and_cli_help_zero_codenames() -> None:
     lic = (REPO_ROOT / "THIRD_PARTY_LICENSES.md").read_text(encoding="utf-8")
     assert "CC BY-NC-ND 4.0" in lic
     assert "Dedicated / Restricted Dataset License" in lic
@@ -1006,7 +1014,7 @@ def test_p2_1_third_party_licenses_and_p2_2_cli_help_zero_codenames() -> None:
         assert ("model" + "-12") not in proc.stdout.lower()
 
 
-def test_p2_6_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path: Path) -> None:
+def test_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path: Path) -> None:
     bad_yaml = tmp_path / "invalid.yaml"
     bad_yaml.write_text("algo: [\n", encoding="utf-8")
 
@@ -1021,7 +1029,7 @@ def test_p2_6_train_cli_malformed_yaml_returns_exit_2_without_traceback(tmp_path
     assert "Traceback" not in proc.stderr
 
 
-def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path) -> None:
+def test_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path) -> None:
     pytest.importorskip("mujoco_warp")
     pytest.importorskip("warp")
     pytest.importorskip("omegaconf")
@@ -1069,7 +1077,7 @@ def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path)
         env.close()
 
 
-def test_p1_4_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> None:
+def test_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> None:
     pytest.importorskip("omegaconf")
     from flashmimic.evaluation.evaluator import _CpuMujocoEvalEnv
     from flashmimic.engine.motion import pack
@@ -1114,7 +1122,7 @@ def test_p1_4_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> 
         assert quat_diff < 1e-6, f"Detected post-step FK quaternion lag: {quat_diff}"
 
 
-def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) -> None:
+def test_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -1171,6 +1179,7 @@ def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) 
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(11)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -1289,7 +1298,7 @@ def test_p1_4_unaligned_pd_xml_rejected_and_honest_cohort_scope(tmp_path: Path) 
     assert chk_good.returncode == 0, chk_good.stdout + chk_good.stderr
 
 
-def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs(
+def test_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -1364,6 +1373,7 @@ def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs
     )
 
     t800_cfg = load_config("configs/t800_default.yaml")
+    t800_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(23)
     actor = build_resrms_actor(
         obs_dim=T800.actor_dim,
@@ -1438,7 +1448,7 @@ def test_p1_4_t800_cpu_evaluate_policy_both_protocols_and_zero_dead_config_funcs
         assert chk.returncode == 0, chk.stdout + chk.stderr
 
 
-def test_p2_4_sim2sim_rejects_mismatched_lookahead_and_p2_5_default_scene_resolution(
+def test_sim2sim_rejects_mismatched_lookahead_and_default_scene_resolution(
     tmp_path: Path,
 ) -> None:
     # Run in a fresh zero-trust subprocess (no torch/unilab loaded) so sim2sim_mujoco's boundary holds.
@@ -1543,11 +1553,11 @@ def test_p2_4_sim2sim_rejects_mismatched_lookahead_and_p2_5_default_scene_resolu
 
 
 # ---------------------------------------------------------------------------
-# Round-3 L2 Review Regressions (4 P1 + 4 P2)
+# PD alignment, clip integrity, motion provenance, and Sim2Sim boundary checks
 # ---------------------------------------------------------------------------
 
 
-def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path) -> None:
+def test_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     pytest.importorskip("omegaconf")
     from flashmimic.algorithms.actors import build_resrms_actor
@@ -1620,6 +1630,7 @@ def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(31)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim,
@@ -1712,7 +1723,7 @@ def test_r3_p1_a_pd_alignment_rejects_gear_and_forcelimited_false(tmp_path: Path
         assert chk.returncode == 1
 
 
-def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverified(
+def test_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverified(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -1770,6 +1781,7 @@ def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverifi
     )
 
     g1_cfg = load_config("configs/g1_default.yaml")
+    g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(37)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
@@ -1891,7 +1903,7 @@ def test_r3_p1_b_npz_eval_rejects_truncated_and_swapped_clips_and_flags_unverifi
     assert "clip_integrity_verified" in chk_min.stdout
 
 
-def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
+def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest_a, mmap_a = _build_prepared_motion_store(
@@ -2021,7 +2033,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     _assert_zero_memmap_and_empty(replace_5th, "SHA-256 mismatch")
 
 
-def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
+def test_rejects_ordinary_row_index_and_multikey_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from flashmimic.engine.runner import _extract_manifest_clip_ids
@@ -2095,7 +2107,7 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
         _extract_manifest_clip_ids(m_base)
 
     # 3. Legal non-monotonic BA [2,1] with explicit source_clip_id=[2,1] and core=[1] maps to position [1],
-    #    AND P2-C env vars FLASHMIMIC_CORE_INDEX + FLASHMIMIC_SOURCE_CORE_SHA256 work end-to-end!
+    #    and env vars FLASHMIMIC_CORE_INDEX + FLASHMIMIC_SOURCE_CORE_SHA256 work end-to-end.
     m_ba, mm_ba = _build_prepared_motion_store(
         tmp_path / "legal_ba_p1d",
         num_frames_per_clip=[60, 60],
@@ -2132,7 +2144,7 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
     assert meta_ba is not None and meta_ba["core_positions"] == [1]
 
 
-def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
+def test_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
     tmp_path: Path,
 ) -> None:
     pytest.importorskip("unilab")
@@ -2143,6 +2155,7 @@ def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_step
     from flashmimic.algorithms.actors import build_resrms_actor
 
     cfg = load_config("configs/g1_default.yaml")
+    cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=1)
     torch.manual_seed(41)
     actor = build_resrms_actor(
         obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
@@ -2274,7 +2287,7 @@ def test_r3_p2_a_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_step
         assert any(tok in proc.stderr for tok in expect_err.split("|")), proc.stderr
 
 
-def test_r3_p2_b_check_eval_rejects_contradictory_scope_and_counts(tmp_path: Path) -> None:
+def test_check_eval_rejects_contradictory_scope_and_counts(tmp_path: Path) -> None:
     base_subset = {
         "schema": "flashmimic.eval-summary.v1",
         "same_frame_aligned": True,

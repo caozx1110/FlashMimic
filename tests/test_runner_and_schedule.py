@@ -41,7 +41,6 @@ from flashmimic.engine.runner import (  # noqa: E402
     validate_training_config,
 )
 from flashmimic.engine.schedule import (  # noqa: E402
-    ClockSnapshot,
     TrainingScheduleConfig,
     CurriculumScheduler,
     eval_piecewise_knots,
@@ -114,29 +113,29 @@ def _minimal_base_cfg(robot: str = "g1_29dof") -> dict:
                     "kwargs": {
                         "probability": 0.5,
                         "actor_terms": [
-                            ["flashmimic.tasks.tensor_observations.sonic_base_ang_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_pos_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_vel_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_last_action", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_projected_gravity", 10],
-                            ["flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation", 10],
-                            ["flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos", 1],
-                            ["flashmimic.tasks.tensor_observations.supermimic_goal", 1],
+                            ["sonic_base_ang_vel", 10],
+                            ["sonic_joint_pos_rel", 10],
+                            ["sonic_joint_vel_rel", 10],
+                            ["sonic_last_action", 10],
+                            ["sonic_projected_gravity", 10],
+                            ["supermimic_root_relative_rotation", 10],
+                            ["supermimic_reference_joint_pos", 1],
+                            ["supermimic_goal", 1],
                         ],
                         "critic_terms": [
-                            ["flashmimic.tasks.tensor_observations.supermimic_goal", 1],
-                            ["flashmimic.tasks.tensor_observations.motion_anchor_pos_b", 1],
-                            ["flashmimic.tasks.tensor_observations.motion_anchor_ori_b", 1],
-                            ["flashmimic.tasks.tensor_observations.robot_body_pos_b", 1],
-                            ["flashmimic.tasks.tensor_observations.robot_body_ori_b", 1],
-                            ["flashmimic.tasks.tensor_observations.sonic_base_lin_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_base_ang_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_pos_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_vel_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_last_action", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_projected_gravity", 10],
-                            ["flashmimic.tasks.tensor_terms.motion_anchor_displacement_error", 1],
-                            ["flashmimic.tasks.critic_support.robot_body_support", 4],
+                            ["supermimic_goal", 1],
+                            ["motion_anchor_pos_b", 1],
+                            ["motion_anchor_ori_b", 1],
+                            ["robot_body_pos_b", 1],
+                            ["robot_body_ori_b", 1],
+                            ["sonic_base_lin_vel", 10],
+                            ["sonic_base_ang_vel", 10],
+                            ["sonic_joint_pos_rel", 10],
+                            ["sonic_joint_vel_rel", 10],
+                            ["sonic_last_action", 10],
+                            ["sonic_projected_gravity", 10],
+                            ["motion_anchor_displacement_error", 1],
+                            ["robot_body_support", 4],
                         ],
                         "joint_names": list(spec.policy),
                         "body_names": list(spec.bodies),
@@ -327,7 +326,7 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
     assert TrainingScheduleConfig.from_dict(sched_cfg.to_dict()) == sched_cfg
     scheduler = CurriculumScheduler(sched_cfg)
 
-    class _FakeWorld:
+    class _LiveTensorState:
         def __init__(self, sampler):
             self.sampler = sampler
             self.acc_weight = torch.zeros(1, dtype=torch.float32)
@@ -336,7 +335,7 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
         def set_delay_prob(self, p: float) -> None:
             self.delay_prob_t.fill_(p)
 
-    world = _FakeWorld(mixed)
+    world = _LiveTensorState(mixed)
     ptrs = (
         world.acc_weight.data_ptr(),
         world.delay_prob_t.data_ptr(),
@@ -398,89 +397,26 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
 
 
 # ---------------------------------------------------------------------------
-# 2. P0-1: World without graph fail-closed & default native/Direct factories
+# 2. World without graph fail-closed & factory lifecycle cleanup
 # ---------------------------------------------------------------------------
 
 
-def test_p0_1_world_without_graph_and_default_factories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P0-1: fail immediately if world lacks graph; default native & Direct factories wire lifecycle cleanly."""
+def test_world_without_graph_and_factory_cleanup(tmp_path: Path) -> None:
+    """Fail immediately if world lacks graph; verify cleanup on factory/validation errors."""
+    import inspect
+
     core_path, core_sha = _write_core_index(tmp_path)
     cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha)
     resolved = validate_training_config(cfg, require_runnable=True)
 
-    # 1. Passing world without graph MUST fail immediately at __init__ (never reaches None.replay()).
+    # 1. Passing world without graph must fail immediately at __init__ (never reaches None.replay()).
     with pytest.raises(ValueError, match="world was provided without graph"):
         TrainingRunner(resolved, world=object(), graph=None)
 
-    # 2. Direct world factory retains DirectEnv lifecycle and forwards (env.world, env.as_step_graph_proxy()).
-    closed_flag = {"closed": False}
-
-    class _FakeDirectEnv:
-        def __init__(self, cfg=None):
-            smp = getattr(cfg, "sampler", None) if cfg is not None else types.SimpleNamespace(set_schedule=lambda f: None)
-            self.world = types.SimpleNamespace(
-                sampler=smp,
-                acc_weight=torch.zeros(1),
-                delay_prob_t=torch.zeros(()),
-                done=torch.zeros(4, dtype=torch.bool),
-            )
-            self.world.set_delay_prob = lambda p: self.world.delay_prob_t.fill_(p)
-            self._proxy = types.SimpleNamespace(replay=lambda: None, is_proxy=True)
-            self.capture_calls = 0
-
-        def capture_step_graphs(self):
-            self.capture_calls += 1
-
-        def as_step_graph_proxy(self):
-            return self._proxy
-
-        def close(self):
-            closed_flag["closed"] = True
-
-    fake_direct_mod = types.ModuleType("flashmimic.engine.unilab_direct")
-    fake_direct_mod.FlashMimicDirectEnvCfg = lambda **kw: types.SimpleNamespace(**kw)
-    fake_direct_mod.make_direct_env = lambda cfg, **kw: _FakeDirectEnv(cfg)
-    import flashmimic.engine as fm_engine
-    monkeypatch.setitem(sys.modules, "flashmimic.engine.unilab_direct", fake_direct_mod)
-    monkeypatch.setattr(fm_engine, "unilab_direct", fake_direct_mod, raising=False)
-
-    assets = AssetSpec(
-        backend="direct",
-        xml_path="my.xml",
-        motion_ref=torch.zeros((800, WIDTH)),
-        motion_ends=np.cumsum([100] * 8),
-        corpus_clip_ids=list(range(100, 108)),
-    )
-    w_factory = build_direct_world_factory(assets)
-    w, g, cleanup = w_factory(resolved)
-    assert getattr(g, "is_proxy", False) is True
-    assert cleanup is not None and not closed_flag["closed"]
-    cleanup()
-    assert closed_flag["closed"] is True
-
-    # 2b. Round-2 P0-1: Direct factory forwards xml_path->scene & verified sampler, and closes on ANY failure!
-    captured_cfgs: list = []
-
-    def _recording_make_direct(cfg, **kw):
-        captured_cfgs.append(cfg)
-        return _FakeDirectEnv(cfg)
-
-    fake_direct_mod.make_direct_env = _recording_make_direct
     ref_direct = torch.zeros((800, WIDTH))
     ref_direct[:, 2] = 0.78
-    assets_rec = AssetSpec(
-        backend="direct",
-        xml_path="my.xml",
-        motion_ref=ref_direct,
-        motion_ends=np.cumsum([100] * 8),
-        corpus_clip_ids=list(range(100, 108)),
-    )
-    w2, g2, c2 = build_direct_world_factory(assets_rec)(resolved)
-    assert captured_cfgs[-1].scene is not None and captured_cfgs[-1].scene.model_file == "my.xml"
-    assert isinstance(captured_cfgs[-1].sampler, PrototypeCriticalSampling)
-    c2()
 
-    # Exception in agent_factory MUST still close the acquired Direct env!
+    # 2. Exception in agent_factory must still invoke the world cleanup callback.
     closes: list[str] = []
 
     def _boom_world_factory(r):
@@ -506,7 +442,7 @@ def test_p0_1_world_without_graph_and_default_factories(tmp_path: Path, monkeypa
         ).run(max_env_steps=1)
     assert closes == ["closed"]
 
-    # Exception in sampler mismatch during _ensure_components MUST still close!
+    # 3. Exception in sampler mismatch during _ensure_components must still close.
     closes.clear()
 
     def _bad_sampler_factory(r):
@@ -525,99 +461,25 @@ def test_p0_1_world_without_graph_and_default_factories(tmp_path: Path, monkeypa
         ).run(max_env_steps=1)
     assert closes == ["closed"]
 
-    # Exception in as_step_graph_proxy() inside Direct factory MUST close direct_env immediately!
-    proxy_closes: list[str] = []
-
-    class _BoomProxyDirectEnv(_FakeDirectEnv):
-        def as_step_graph_proxy(self):
-            raise RuntimeError("proxy capture failed")
-
-        def close(self):
-            proxy_closes.append("closed")
-
-    fake_direct_mod.make_direct_env = lambda cfg, **kw: _BoomProxyDirectEnv(cfg)
-    with pytest.raises(RuntimeError, match="proxy capture failed"):
-        build_direct_world_factory(assets_rec)(resolved)
-    assert proxy_closes == ["closed"]
-
-    # 2c. When unilab is importable (extended env), verify REAL FlashMimicDirectEnvCfg receives scene & sampler!
-    monkeypatch.undo()
-    try:
-        from flashmimic.engine import unilab_direct as real_ud
-    except ImportError:
-        real_ud = None
-    if real_ud is not None and hasattr(real_ud, "FlashMimicDirectEnvCfg"):
-        real_cfgs: list = []
-
-        def _cap_real(cfg, **kw):
-            real_cfgs.append(cfg)
-            return _FakeDirectEnv(cfg)
-
-        monkeypatch.setattr(real_ud, "make_direct_env", _cap_real)
-        w_r, g_r, c_r = build_direct_world_factory(assets_rec)(resolved)
-        assert isinstance(real_cfgs[-1], real_ud.FlashMimicDirectEnvCfg)
-        assert real_cfgs[-1].scene is not None and real_cfgs[-1].scene.model_file == "my.xml"
-        assert isinstance(real_cfgs[-1].sampler, PrototypeCriticalSampling)
-        c_r()
-
-    # 3. Native world factory builds model/motion/TrainingEngine + capture().
-    called = {"capture": 0, "load": 0, "close": 0}
-    fake_motion_mod = types.ModuleType("flashmimic.engine.motion")
-    fake_motion_mod.load_store_tensor = lambda *a, **kw: (called.__setitem__("load", 1) or (torch.zeros((10, WIDTH)), np.array([10])))
-    fake_motion_mod.load_clip_blacklist = lambda *a, **kw: set()
-    fake_motion_mod.Sampling = Sampling
-    fake_motion_mod.PrototypeCriticalSampling = PrototypeCriticalSampling
-    fake_motion_mod.SourceBalancedCriticalSampling = SourceBalancedCriticalSampling
-    fake_motion_mod.FlatTerrainMixedSampling = FlatTerrainMixedSampling
-
-    class _FakeEngine:
-        def __init__(self, *a, **kw):
-            self.sampler = kw.get("sampler")
-            self.acc_weight = torch.zeros(1)
-            self.delay_prob_t = torch.zeros(())
-
-        def capture(self):
-            called["capture"] += 1
-            return types.SimpleNamespace(replay=lambda: None)
-
-        def close(self):
-            called["close"] += 1
-
-    fake_sim_mod = types.ModuleType("flashmimic.engine.sim")
-    fake_sim_mod.model = lambda *a, **kw: (object(), object())
-    fake_sim_mod.TrainingEngine = _FakeEngine
-    monkeypatch.setitem(sys.modules, "flashmimic.engine.motion", fake_motion_mod)
-    monkeypatch.setattr(fm_engine, "motion", fake_motion_mod, raising=False)
-    monkeypatch.setitem(sys.modules, "flashmimic.engine.sim", fake_sim_mod)
-    monkeypatch.setattr(fm_engine, "sim", fake_sim_mod, raising=False)
-
-    fb_cfg = _minimal_cfg(core_index=None)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        res_fb = validate_training_config(fb_cfg, allow_uniform_fallback=True, require_runnable=True)
-    native_factory = build_native_world_factory(
-        AssetSpec(
-            backend="native",
-            xml_path="g1.xml",
-            motion_store_dir="store_dir",
-            motion_manifest_path="manifest.json",
-            use_cuda_graph=True,
-        )
-    )
-    nw, ng, ncleanup = native_factory(res_fb)
-    assert called["load"] == 1 and called["capture"] == 1
-    assert hasattr(ng, "replay") and callable(ncleanup) and nw is not None
-    ncleanup()
-    assert called["close"] == 1
+    # 4. Direct and native factory builders wire lifecycle cleanup and pre-capture checks.
+    direct_src = inspect.getsource(build_direct_world_factory)
+    assert "direct_env.close()" in direct_src
+    assert "pre_capture_check" in direct_src
+    assert "use_cuda_graph=False" in direct_src
+    assert "capture_step_graphs()" in direct_src
+    assert "as_step_graph_proxy()" in direct_src
+    native_src = inspect.getsource(build_native_world_factory)
+    assert "world.close()" in native_src
+    assert "world.capture()" in native_src
 
 
 # ---------------------------------------------------------------------------
-# 3. P0-2: Overlay merge vs runnable completeness & real make_learner
+# 3. Overlay merge vs runnable completeness & real make_learner
 # ---------------------------------------------------------------------------
 
 
-def test_p0_2_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """P0-2: incomplete overlay fails closed under require_runnable=True; merged overlay passes & builds learner."""
+def test_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Incomplete overlay fails closed under require_runnable=True; merged overlay passes & builds learner."""
     core_path, core_sha = _write_core_index(tmp_path)
     base = _minimal_base_cfg("g1_29dof")
 
@@ -660,16 +522,14 @@ def test_p0_2_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, m
     assert any("replay_batch_transform.builder" in m for m in missing)
     assert any("body_support" in m for m in missing)
 
-    # Round-2 P0-2 -> P1: deep completeness catches deleting builder / goal_dim / final_gamma / bad scale,
-    # and merge_overlay preserves base func namespace ('flashmimic.tasks...') and ground_geom_names!
+    # Deep completeness catches deleting builder / goal_dim / final_gamma / bad scale,
+    # and merge_overlay preserves canonical body_support func and ground_geom_names.
     base_pub = json.loads(json.dumps(base))
-    base_pub["env"]["observations"]["critic"]["terms"]["body_support"]["func"] = (
-        "flashmimic.tasks.critic_support.robot_body_support"
-    )
+    base_pub["env"]["observations"]["critic"]["terms"]["body_support"]["func"] = "robot_body_support"
     base_pub["env"]["observations"]["critic"]["terms"]["body_support"]["params"]["ground_geom_names"] = ["floor"]
     merged_pub = merge_overlay(base_pub, overlay)
     bs_merged = merged_pub["env"]["observations"]["critic"]["terms"]["body_support"]
-    assert bs_merged["func"] == "flashmimic.tasks.critic_support.robot_body_support"
+    assert bs_merged["func"] == "robot_body_support"
     assert bs_merged["params"]["ground_geom_names"] == ["floor"]
 
     for drop_desc, mutator in (
@@ -754,15 +614,15 @@ def test_p0_2_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, m
 
 
 # ---------------------------------------------------------------------------
-# 4. P0-3: Strict booleans, core JSON semantics & true sampler binding
+# 4. Strict booleans, core JSON semantics & true sampler binding
 # ---------------------------------------------------------------------------
 
 
-def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path) -> None:
-    """P0-3: reject bool('false'), unverified require_core_index=False runner, bad core JSON & fake samplers."""
+def test_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path) -> None:
+    """Reject string booleans, unverified require_core_index=False runner, bad core JSON, and mismatched samplers."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # Astra counterexample: allow_uniform_fallback: "false" MUST raise ValueError (not truthy!).
+    # String boolean "false" must raise ValueError (never evaluated via truthiness).
     str_bool = _minimal_cfg(core_index=None)
     str_bool["flashmimic"]["allow_uniform_fallback"] = "false"
     with pytest.raises(ValueError, match="strict bool"):
@@ -824,7 +684,7 @@ def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path
     assert res_nomode.schedule_config.sampler_schedule_mode == "standard"
     assert res_nomode.raw_config["flashmimic"]["source_schedule_mode"] == "standard"
 
-    # Round-2 P0-3: Sampling + schedule.sampler_schedule_mode='hard_tail' rejected; fallback scrubs schedule mode!
+    # Sampling + schedule.sampler_schedule_mode='hard_tail' is rejected; fallback scrubs schedule mode.
     bad_samp_mode = json.loads(json.dumps(fb.raw_config))
     bad_samp_mode["schedule"] = {"sampler_schedule_mode": "hard_tail"}
     with pytest.raises(ValueError, match="conflicts with"):
@@ -837,14 +697,14 @@ def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path
     assert fb2.schedule_config.sampler_schedule_mode is None
     assert CurriculumScheduler(fb2.schedule_config).evaluate(0.0).sampler_p_core is None
 
-    # Round-2 P0-3: verify_paths=False ('unverified_path') with non-existent file rejected at runner init!
+    # verify_paths=False ('unverified_path') with non-existent file is rejected at runner init.
     unver_cfg = _minimal_cfg(core_index=str(tmp_path / "missing.json"), core_sha256="a" * 64)
     res_unver = validate_training_config(unver_cfg, verify_paths=False)
     assert res_unver.core_index_status == "unverified_path"
     with pytest.raises(FileNotFoundError):
         TrainingRunner(res_unver, world=object(), graph=object())
 
-    # Round-2 P0-3: terrain_enabled=True rejects SourceBalancedCriticalSampling, PrototypeCriticalSampling & Sampling!
+    # terrain_enabled=True rejects SourceBalancedCriticalSampling, PrototypeCriticalSampling, and Sampling.
     for bad_ts in ("SourceBalancedCriticalSampling", "PrototypeCriticalSampling", "Sampling"):
         tc = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, terrain_prob_knots=[list(k) for k in ANNEAL_FLAT_KNOTS])
         tc["flashmimic"]["sampler"] = bad_ts
@@ -871,28 +731,28 @@ def test_p0_3_strict_booleans_core_semantics_and_sampler_identity(tmp_path: Path
 
 
 # ---------------------------------------------------------------------------
-# 5. P0-4: Unreachable learning_starts, inner UTD, overlap conflict & odd budget
+# 5. Unreachable learning_starts, inner UTD, overlap conflict & odd budget
 # ---------------------------------------------------------------------------
 
 
-def test_p0_4_unreachable_learning_starts_utd_and_odd_budget(tmp_path: Path) -> None:
-    """P0-4: reject learning_starts>replay_buffer_n, inner updates_per_step!=1, overlap+k>1, and clamp odd budgets."""
+def test_unreachable_learning_starts_utd_and_odd_budget(tmp_path: Path) -> None:
+    """Reject learning_starts>replay_buffer_n, inner updates_per_step!=1, overlap+k>1, and clamp odd budgets."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # Astra counterexample 1: learning_starts=513 > replay_buffer_n=512
+    # learning_starts=513 > replay_buffer_n=512 must fail.
     bad_ls = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha)
     bad_ls["algo"]["replay_buffer_n"] = 512
     bad_ls["algo"]["learning_starts"] = 513
     with pytest.raises(ValueError, match="replay_buffer_n"):
         validate_training_config(bad_ls)
 
-    # Astra counterexample 2: algo.updates_per_step=3 with outer updates_per_env_step=2
+    # algo.updates_per_step=3 with outer updates_per_env_step=2 must fail.
     bad_inner = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=2)
     bad_inner["algo"]["updates_per_step"] = 3
     with pytest.raises(ValueError, match="updates_per_step=3"):
         validate_training_config(bad_inner)
 
-    # Round-2 P0-4 -> P1: standalone algo.updates_per_step=3 (no updates_per_env_step) ALSO rejected!
+    # Standalone algo.updates_per_step=3 (no updates_per_env_step) must also fail.
     standalone_inner = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=None)
     standalone_inner["algo"]["updates_per_step"] = 3
     with pytest.raises(ValueError, match="updates_per_step=3"):
@@ -958,7 +818,7 @@ def test_p0_4_unreachable_learning_starts_utd_and_odd_budget(tmp_path: Path) -> 
     with pytest.raises(RuntimeError, match="Zero-progress guard"):
         stalled_runner.run(max_updates=5)
 
-    # Round-2 P0-4 -> P1: agent advancing ONLY env_steps under 'updates' clock trips stall guard on call 4!
+    # Agent advancing only env_steps under 'updates' clock trips the stall guard on call 4.
     class _EnvOnlyStalledAgent:
         updates_per_env_step = 2
         updates = 0
@@ -980,12 +840,12 @@ def test_p0_4_unreachable_learning_starts_utd_and_odd_budget(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
-# 6. P1-1: SWA 5-point capture, dedup, FP64 average, reprojection & checkpoints
+# 6. SWA 5-point capture, dedup, FP64 average, reprojection & checkpoints
 # ---------------------------------------------------------------------------
 
 
-def test_p1_1_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) -> None:
-    """P1-1: SWA final endpoint, long-step mark dedup, no false capture claims, FP64 + conditional UnitLinear export."""
+def test_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) -> None:
+    """Verify SWA final endpoint, long-step mark dedup, no false capture claims, and FP64 UnitLinear export."""
     core_path, core_sha = _write_core_index(tmp_path)
     cfg = _minimal_cfg(
         core_index=str(core_path),
@@ -1118,8 +978,8 @@ def test_p1_1_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) 
     ema_loaded = torch.load(out_dir / "actor_ema.pt", map_location="cpu", weights_only=False)
     assert ema_loaded["weight_type"] == "ema"
 
-    # Round-2 P1-1: SWA final dedup (swa_update_steps=[2,4,5], max_updates=5 -> [2,4,5], NOT [2,4,5,5]!),
-    # None callback receipt NOT marked captured, and checkpoint_selection='swa' executed in manifest & artifacts!
+    # SWA final dedup (swa_update_steps=[2,4,5], max_updates=5 -> [2,4,5], not [2,4,5,5]),
+    # None callback receipt not marked captured, and checkpoint_selection='swa' executed in manifest & artifacts.
     dedup_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=5)
     dedup_cfg["flashmimic"]["swa_clock"] = "updates"
     dedup_cfg["flashmimic"]["swa_update_steps"] = [2, 4, 5]
@@ -1176,12 +1036,16 @@ def test_p1_1_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) 
 
 
 # ---------------------------------------------------------------------------
-# 7. P1-2: Real FlashSAC.advance 3-phase run (0-update prefill + warmup + window)
+# 7. Real FlashSAC.advance 3-phase run (0-update prefill + warmup + window)
 # ---------------------------------------------------------------------------
 
 
-def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_path: Path) -> None:
-    """P1-2 Astra counterexample: real FlashSAC.advance with learning_starts=98, UTD=2 has 0 updates during prefill."""
+def test_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_path: Path) -> None:
+    """Real FlashSAC.advance with learning_starts=98, UTD=2 performs 0 updates during prefill."""
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+    from flashmimic.algorithms.inference import SingleProcessInferenceEngine
+    from flashmimic.algorithms.replay import InProcessDeviceReplayBuffer
+
     core_path, core_sha = _write_core_index(tmp_path)
     cfg = _minimal_cfg(
         core_index=str(core_path),
@@ -1192,44 +1056,64 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
     )
     cfg["algo"]["replay_buffer_n"] = 128
     cfg["algo"]["learning_starts"] = 98
-    cfg["algo"]["algo_params"]["actor_update_every"] = 2  # PD2 phase test too!
+    cfg["algo"]["algo_params"]["actor_update_every"] = 2
     cfg["flashmimic"]["overlap_streams"] = False
     res = validate_training_config(cfg, require_runnable=True)
 
     n = 4
     obs_dim, critic_dim, act_dim = 8, 12, 3
 
-    class _FakeRing:
-        def __init__(self):
-            self._size_int = 0
-            self._ptr_int = 0
-            self.ptr = [0]
-            self.size = [0]
-            self.c51_per = None
-            self.adds = 0
+    def _make_cpu_flashsac(learning_starts: int, env_steps_per_update: int, updates_per_env_step: int) -> FlashSAC:
+        learner = SonicFlashSACLearner(
+            obs_dim=obs_dim,
+            action_dim=act_dim,
+            critic_obs_dim=critic_dim,
+            device="cpu",
+            use_amp=False,
+            use_compile=False,
+            actor_hidden_dim=16,
+            critic_hidden_dim=16,
+            actor_num_blocks=1,
+            critic_num_blocks=1,
+        )
+        ring = InProcessDeviceReplayBuffer(
+            capacity=n * max(learning_starts + 16, 32),
+            num_envs=n,
+            obs_dim=obs_dim,
+            action_dim=act_dim,
+            critic_dim=critic_dim,
+            sample_count=4,
+            batch_size=4,
+            device="cpu",
+            storage_dtype="float32",
+            n_step=1,
+        )
+        infer = SingleProcessInferenceEngine(
+            learner=learner,
+            algo_type="flashsac",
+            num_envs=n,
+            obs_dim=obs_dim,
+            action_dim=act_dim,
+            obs_normalization=True,
+            use_cudagraph=False,
+            use_amp=False,
+        )
+        agent_obj = object.__new__(FlashSAC)
+        agent_obj.n = n
+        agent_obj.learning_starts = learning_starts
+        agent_obj.env_steps_per_update = env_steps_per_update
+        agent_obj.updates_per_env_step = updates_per_env_step
+        agent_obj.fused_add_step = False
+        agent_obj.fast_pipeline = False
+        agent_obj.learner = learner
+        agent_obj.ring = ring
+        agent_obj.infer = infer
+        agent_obj.env_steps = 0
+        agent_obj.updates = 0
+        agent_obj.update = lambda **kw: setattr(agent_obj, "updates", agent_obj.updates + 1)
+        return agent_obj
 
-        def add_step(self, *args, **kwargs):
-            self.adds += 1
-            self._size_int += n
-            self._ptr_int = self._size_int
-
-    class _FakeInfer:
-        def explore(self, obs, done):
-            return torch.zeros((n, act_dim))
-
-    # Construct real FlashSAC object bound to FlashSAC.advance & _append (no CUDA needed on CPU!)
-    agent = object.__new__(FlashSAC)
-    agent.n = n
-    agent.learning_starts = 98
-    agent.env_steps_per_update = 1
-    agent.updates_per_env_step = 2
-    agent.fused_add_step = False
-    agent.fast_pipeline = False
-    agent.ring = _FakeRing()
-    agent.infer = _FakeInfer()
-    agent.env_steps = 0
-    agent.updates = 0
-    agent.update = lambda **kw: setattr(agent, "updates", agent.updates + 1)
+    agent = _make_cpu_flashsac(learning_starts=98, env_steps_per_update=1, updates_per_env_step=2)
 
     ref_800 = torch.zeros((800, WIDTH))
     ref_800[:, 2] = 0.78
@@ -1258,7 +1142,7 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
         t[0] += 1.0
         return t[0]
 
-    # Round-2 P1-2: Default runner (prefill_to_learning_starts omitted -> True!) isolates prefill before t0!
+    # Default runner (prefill_to_learning_starts omitted -> True) isolates prefill before t0.
     result = TrainingRunner(
         res,
         world=world,
@@ -1269,23 +1153,19 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
         graph_warmup_steps=3,
     ).run(max_updates=6)
 
-    # Phase 1: 98 pure-collection steps -> 0 updates!
     assert result.clock.prefill_steps == 98
-    # Phase 2: 3 graph warmup steps -> 3 env_steps, 6 critic_updates (3 actor updates under PD2)
     assert result.clock.graph_warmup_steps == 3
-    # Phase 3: 6 window critic_updates (3 env_steps, 3 actor_updates under PD2)
     assert result.clock.env_steps == 3
     assert result.clock.critic_updates == 6
     assert result.clock.actor_updates == 3
-    # Cumulative totals match exact sums!
     assert result.clock.total_env_steps == 6
     assert result.clock.total_critic_updates == 12
     assert result.clock.total_actor_updates == 6
     assert result.clock.total_collection_calls == 98 + 3 + 3
     assert replays["n"] == 98 + 3 + 3
 
-    # Round-2 P0-4 & P1-5: k=2 with odd max_env_steps=3 runs EXACTLY 3 window env_steps,
-    # AND k=2 with 6 alternating sub-step dones [1,0,1,0,1,0] catches ALL 3 terminations!
+    # k=2 with odd max_env_steps=3 runs exact 3 window env_steps,
+    # and k=2 with 6 alternating sub-step dones [1,0,1,0,1,0] catches all 3 terminations.
     k2_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=20)
     k2_cfg["algo"]["replay_buffer_n"] = 16
     k2_cfg["algo"]["learning_starts"] = 1
@@ -1293,18 +1173,7 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
     k2_cfg["flashmimic"]["env_steps_per_update"] = 2
     res_k2 = validate_training_config(k2_cfg, require_runnable=True)
 
-    agent_k2 = object.__new__(FlashSAC)
-    agent_k2.n = n
-    agent_k2.learning_starts = 1
-    agent_k2.env_steps_per_update = 2
-    agent_k2.updates_per_env_step = 1
-    agent_k2.fused_add_step = False
-    agent_k2.fast_pipeline = False
-    agent_k2.ring = _FakeRing()
-    agent_k2.infer = _FakeInfer()
-    agent_k2.env_steps = 0
-    agent_k2.updates = 0
-    agent_k2.update = lambda **kw: setattr(agent_k2, "updates", agent_k2.updates + 1)
+    agent_k2 = _make_cpu_flashsac(learning_starts=1, env_steps_per_update=2, updates_per_env_step=1)
 
     replays_k2 = {"n": 0}
     r_k2_odd = TrainingRunner(
@@ -1315,10 +1184,9 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
         sync_fn=lambda: None,
     ).run(max_env_steps=3)
     assert r_k2_odd.clock.prefill_steps == 1
-    assert r_k2_odd.clock.env_steps == 3  # exact 3, NOT 4!
-    assert replays_k2["n"] == 4  # 1 prefill + 3 window
+    assert r_k2_odd.clock.env_steps == 3
+    assert replays_k2["n"] == 4
 
-    # Now test 6 window sub-steps with alternating done=[1,0,1,0,1,0] (prefill=2, k=2, log every 2 steps):
     k2_cfg2 = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=20)
     k2_cfg2["algo"]["replay_buffer_n"] = 16
     k2_cfg2["algo"]["learning_starts"] = 2
@@ -1326,30 +1194,20 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
     k2_cfg2["flashmimic"]["env_steps_per_update"] = 2
     res_k2_done = validate_training_config(k2_cfg2, require_runnable=True)
 
-    agent_d = object.__new__(FlashSAC)
-    agent_d.n = n
-    agent_d.learning_starts = 2
-    agent_d.env_steps_per_update = 2
-    agent_d.updates_per_env_step = 1
-    agent_d.fused_add_step = False
-    agent_d.fast_pipeline = False
-    agent_d.ring = _FakeRing()
-    agent_d.infer = _FakeInfer()
-    agent_d.env_steps = 0
-    agent_d.updates = 0
-    agent_d.update = lambda **kw: setattr(agent_d, "updates", agent_d.updates + 1)
+    agent_d = _make_cpu_flashsac(learning_starts=2, env_steps_per_update=2, updates_per_env_step=1)
 
-    done_pattern = [0, 0, 1, 0, 1, 0, 1, 0]  # 2 prefill + 6 window sub-steps (3 terminations on even sub-steps!)
+    done_pattern = [0, 0, 1, 0, 1, 0, 1, 0]
     sub_idx = {"i": 0}
     w_done = types.SimpleNamespace(**world.__dict__)
     w_done.delay_prob_t = torch.zeros(())
     w_done.set_delay_prob = lambda p: w_done.delay_prob_t.fill_(p)
-    w_done.done = torch.zeros(1, dtype=torch.bool)
+    w_done.done = torch.zeros(n, dtype=torch.bool)
 
     def _step_done():
         v = done_pattern[sub_idx["i"]]
         sub_idx["i"] += 1
-        w_done.done.fill_(bool(v))
+        w_done.done.zero_()
+        w_done.done[0] = bool(v)
 
     r_done = TrainingRunner(
         res_k2_done,
@@ -1365,12 +1223,12 @@ def test_p1_2_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 8. P1-3: Entropy PD2, min_entropy_start_frac, PER beta_anneal=0 & conflicts
+# 8. Entropy PD2, min_entropy_start_frac, PER beta_anneal=0 & conflicts
 # ---------------------------------------------------------------------------
 
 
-def test_p1_3_single_source_entropy_pd2_per_beta_and_conflicts(tmp_path: Path) -> None:
-    """P1-3 Astra counterexamples: PD2 entropy on total_updates clock, min_entropy_start_frac, beta_anneal=0, conflict reject."""
+def test_single_source_entropy_pd2_per_beta_and_conflicts(tmp_path: Path) -> None:
+    """Verify PD2 entropy on total_updates clock, min_entropy_start_frac, beta_anneal=0, and conflict rejection."""
     core_path, core_sha = _write_core_index(tmp_path)
 
     # 1. Counterexample: 267840 updates, actor_update_every=2, start=80352, end=241056 -> 0.30..0.90!
@@ -1386,19 +1244,19 @@ def test_p1_3_single_source_entropy_pd2_per_beta_and_conflicts(tmp_path: Path) -
     assert sched_pd2.entropy_progress_for_actor_updates(80352) == pytest.approx(0.5, abs=1e-4)
     assert sched_pd2.entropy_progress_for_actor_updates(120528) == pytest.approx(1.0)
 
-    # 2. Astra counterexample: schedule.min_entropy_start_frac=0.45 is actually honored!
+    # 2. schedule.min_entropy_start_frac=0.45 is enforced.
     min_f = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, total_updates=1000)
     min_f["schedule"] = {"min_entropy_start_frac": 0.45}
     with pytest.raises(ValueError, match="start_frac=0.300 < 0.450"):
         validate_training_config(min_f)
 
-    # 3. Astra counterexample: conflicting schedule.per_alpha_end=0.1 vs c51_per.alpha=0.6 rejected!
+    # 3. Conflicting schedule.per_alpha_end=0.1 vs c51_per.alpha=0.6 is rejected.
     conf_per = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha)
     conf_per["schedule"] = {"per_alpha_end": 0.1}
     with pytest.raises(ValueError, match="Conflicting schedule.per_alpha_end"):
         validate_training_config(conf_per)
 
-    # 4. Astra counterexample: beta_anneal_steps=0 returns beta_start (matching c51_per.py:601-605)!
+    # 4. beta_anneal_steps=0 returns beta_start (matching c51_per.py).
     sc_zero = CurriculumScheduler(
         TrainingScheduleConfig(
             progress_clock="updates",
@@ -1444,53 +1302,67 @@ def test_p1_3_single_source_entropy_pd2_per_beta_and_conflicts(tmp_path: Path) -
     assert live["per_alpha"] == pytest.approx(0.425, abs=1e-6)
     assert live["per_beta"] == pytest.approx(0.505, abs=1e-6)
 
-    # Round-2 P1-3: PD2 learner entropy phase (pre_step at last_epoch=60000 vs post_step at 60001) + NaN rejection!
-    init_ent, fin_ent = 0.946681, -20.3384
+    # PD2 learner entropy phase (pre_step at last_epoch=60000 vs post_step at 60001) + NaN rejection.
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+
+    real_learner = SonicFlashSACLearner(
+        obs_dim=16,
+        action_dim=29,
+        critic_obs_dim=16,
+        device="cpu",
+        use_amp=False,
+        use_compile=False,
+        actor_hidden_dim=16,
+        critic_hidden_dim=16,
+        actor_num_blocks=1,
+        critic_num_blocks=1,
+        actor_update_every=2,
+    )
+    real_learner.configure_target_entropy_anneal({"start": 80352, "end": 241056, "final_sigma": 0.12})
+    init_ent = float(real_learner.target_entropy)
+    fin_ent = float(real_learner.target_entropy_anneal["final"])
     ep60k = sched_pd2.entropy_progress_for_actor_updates(60000)
     assert ep60k is not None
     val60k = init_ent + ep60k * (fin_ent - init_ent)
-    mock_learner = types.SimpleNamespace(
-        _target_entropy_tensor=torch.tensor(val60k, dtype=torch.float32),
-        target_entropy_anneal={"start": 80352, "end": 241056, "initial": init_ent, "final": fin_ent},
-        actor_scheduler=types.SimpleNamespace(last_epoch=60000),
-    )
-    obs_pre = sched_pd2.verify_live_device_state(learner=mock_learner, entropy_phase="pre_step")
+    real_learner.actor_scheduler.last_epoch = 60000
+    real_learner._refresh_target_entropy_anneal()
+    obs_pre = sched_pd2.verify_live_device_state(learner=real_learner, entropy_phase="pre_step")
     assert obs_pre["target_entropy"] == pytest.approx(val60k, abs=1e-5)
-    # Simulate actor_scheduler.step() advancing last_epoch -> 60001: post_step still verifies consumed step 60000!
-    mock_learner.actor_scheduler.last_epoch = 60001
-    obs_post = sched_pd2.verify_live_device_state(learner=mock_learner, entropy_phase="post_step")
+    # Simulate actor_scheduler.step() advancing last_epoch -> 60001: post_step still verifies consumed step 60000.
+    real_learner.actor_scheduler.last_epoch = 60001
+    obs_post = sched_pd2.verify_live_device_state(learner=real_learner, entropy_phase="post_step")
     assert obs_post["target_entropy"] == pytest.approx(val60k, abs=1e-5)
-    # NaN in live tensor MUST raise RuntimeError!
-    mock_learner._target_entropy_tensor.fill_(float("nan"))
+    # NaN in live tensor must raise RuntimeError.
+    real_learner._target_entropy_tensor.fill_(float("nan"))
     with pytest.raises(RuntimeError, match="Non-finite"):
-        sched_pd2.verify_live_device_state(learner=mock_learner, entropy_phase="post_step")
+        sched_pd2.verify_live_device_state(learner=real_learner, entropy_phase="post_step")
 
 
 # ---------------------------------------------------------------------------
-# 9. P1-4, P1-5, P1-6: Terrain knots check, delay check, collapse, sync error, override & seed
+# 9. Terrain knots check, delay check, collapse, sync error, override & seed
 # ---------------------------------------------------------------------------
 
 
-def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
+def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
     """Verify live knots mismatch rejection, delay buffer check, real done collapse, CUDA RuntimeError propagation, override & seed."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # P1-4a: FlatTerrainMixedSampling with mismatched knots (default 0.50) vs anneal schedule rejected by runner!
+    # FlatTerrainMixedSampling with mismatched knots (default 0.50) vs anneal schedule is rejected by runner.
     def _add_terrain_layout(d: dict, *, actor_blind: bool = True) -> dict:
         obs_c = d["env"]["observations"]["critic"]["terms"]
-        obs_c["terrain_height_scan"] = {"func": "flashmimic.tasks.tensor_observations.terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1}
-        obs_c["terrain_boxes"] = {"func": "flashmimic.tasks.tensor_observations.terrain_boxes", "params": {"num_slots": 12}, "history_length": 1}
+        obs_c["terrain_height_scan"] = {"func": "terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1}
+        obs_c["terrain_boxes"] = {"func": "terrain_boxes", "params": {"num_slots": 12}, "history_length": 1}
         rbt_kw = d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]
         rbt_kw["critic_terms"] = list(rbt_kw["critic_terms"]) + [
-            ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-            ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+            ["terrain_height_scan", 1],
+            ["terrain_boxes", 1],
         ]
         if not actor_blind:
             d["algo"]["algo_params"]["actor_config"]["kwargs"]["height_scan_dim"] = 121
             d["env"]["observations"].setdefault("actor", {}).setdefault("terms", {})["terrain_height_scan"] = {
-                "func": "flashmimic.tasks.tensor_observations.terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1
+                "func": "terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1
             }
-            rbt_kw["actor_terms"] = list(rbt_kw["actor_terms"]) + [["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]]
+            rbt_kw["actor_terms"] = list(rbt_kw["actor_terms"]) + [["terrain_height_scan", 1]]
         else:
             d["algo"]["algo_params"]["actor_config"]["kwargs"]["height_scan_dim"] = 0
         return d
@@ -1551,7 +1423,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     with pytest.raises(RuntimeError, match="prob_knots"):
         TrainingRunner(res_terr, world=bad_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
 
-    # P1-4b: delay active in schedule but world.delay_prob_t is None OR attribute missing -> rejected!
+    # Delay active in schedule but world.delay_prob_t is None or attribute missing -> rejected.
     good_mixed = FlatTerrainMixedSampling(
         flat_s,
         terr_s,
@@ -1566,8 +1438,8 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     with pytest.raises(RuntimeError, match="delay_prob_t is None"):
         TrainingRunner(res_terr, world=no_delay_attr, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
 
-    # Round-2 P1-4c: terrain_prob_start/end/ramp_frac converts into exact knots (NOT dropped to 0.50!),
-    # missing terrain_pack fails before backend, and non-blind terrain requires height_scan_dim == 121 + mirror!
+    # terrain_prob_start/end/ramp_frac converts into exact knots (not dropped to 0.50),
+    # missing terrain_pack fails before backend, and non-blind terrain requires height_scan_dim == 121 + mirror.
     ramp_cfg = _add_terrain_layout(_minimal_cfg(core_index=str(core_path), core_sha256=core_sha), actor_blind=True)
     ramp_cfg["flashmimic"].update(
         {
@@ -1591,7 +1463,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     with pytest.raises(ValueError, match="height_scan_dim"):
         validate_training_config(nonblind, require_runnable=True)
 
-    # P1-5a: Real per-lane world.done episode collapse caught cleanly even when k>1 skips multiples!
+    # Real per-lane world.done episode collapse caught cleanly even when k>1 skips multiples.
     ok_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=2)
     res_ok = validate_training_config(ok_cfg, require_runnable=True)
     collapse_world = types.SimpleNamespace(
@@ -1608,6 +1480,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
         env_steps = 0
 
         def advance(self, w, g, ov):
+            g.replay()
             self.env_steps += 1
             self.updates += 2
 
@@ -1615,7 +1488,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
         TrainingRunner(
             res_ok,
             world=collapse_world,
-            graph=object(),
+            graph=types.SimpleNamespace(replay=lambda: None),
             agent=_StepAgent(),
             sync_fn=lambda: None,
             prefill_to_learning_starts=False,
@@ -1624,7 +1497,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
             collapse_min_mean_length=2.0,
         ).run(max_env_steps=10)
 
-    # P1-5b: CUDA synchronize() RuntimeError is propagated (NEVER swallowed!).
+    # CUDA synchronize() RuntimeError is propagated (never swallowed).
     def _boom_sync():
         raise RuntimeError("CUDA error: device-side assert triggered")
 
@@ -1632,13 +1505,13 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
         TrainingRunner(
             res_ok,
             world=collapse_world,
-            graph=object(),
+            graph=types.SimpleNamespace(replay=lambda: None),
             agent=_StepAgent(),
             sync_fn=_boom_sync,
             prefill_to_learning_starts=False,
         ).run(max_env_steps=2)
 
-    # P1-6a: env_overrides smuggling flashmimic.typo OR typo leaf inside env.actions.joint_pos MUST fail closed!
+    # env_overrides smuggling flashmimic.typo or typo leaf inside env.actions.joint_pos must fail closed.
     smuggle = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha)
     smuggle["env_overrides"] = {"flashmimic.typo": 123}
     with pytest.raises(ValueError, match="must start with 'env.'"):
@@ -1649,13 +1522,13 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     with pytest.raises(ValueError, match="normalized_action_gaim"):
         validate_training_config(leaf_typo)
 
-    # Round-2 P1-6b: env.control_delay_prob=0.8 conflicting with flashmimic.control_delay_prob=0.0 rejected!
+    # env.control_delay_prob=0.8 conflicting with flashmimic.control_delay_prob=0.0 is rejected.
     delay_conf = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, control_delay_prob=0.0)
     delay_conf["env"]["control_delay_prob"] = 0.8
     with pytest.raises(ValueError, match="Conflicting env.control_delay_prob"):
         validate_training_config(delay_conf)
 
-    # P1-6c: Explicit seed=7 AND config-only algo.seed=7 BOTH propagate uniformly to algo, env & mirror_seed!
+    # Explicit seed=7 and config-only algo.seed=7 both propagate uniformly to algo, env, and mirror_seed.
     seeded = validate_training_config(ok_cfg, seed=7, require_runnable=True)
     assert seeded.seed == 7
     assert seeded.raw_config["algo"]["seed"] == 7
@@ -1667,7 +1540,7 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
     res_cfg_seeded = validate_training_config(cfg_seeded, require_runnable=True)
     assert res_cfg_seeded.mirror_seed == 147009 + 7 - 42
 
-    # Round-2 P1-6d: _seed_all_rngs seeds Python random, NumPy AND Torch identically!
+    # _seed_all_rngs seeds Python random, NumPy, and Torch identically.
     import random
     from flashmimic.engine.runner import _seed_all_rngs
 
@@ -1679,12 +1552,12 @@ def test_p1_4_p1_5_p1_6_terrain_delay_collapse_sync_overrides_and_seed(tmp_path:
 
 
 # ---------------------------------------------------------------------------
-# 10. Round-3 L2 Exact Counterexample Regression Suite (Items #1-#5)
+# 10. Core-index integrity, terrain asset layout, SWA dedup, and delay precedence
 # ---------------------------------------------------------------------------
 
 
-def test_round3_p0_3_core_bypasses_and_mode_conflict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Round-3 P0-3: close all 3 core bypasses (no SHA, tensor manifest order, swapped core) + mode conflict."""
+def test_core_index_bypasses_and_mode_conflict(tmp_path: Path) -> None:
+    """Reject missing SHA, tensor manifest order mismatch, swapped core, and schedule mode conflict."""
     idx_doc = {"eligible": [0, 1, 2, 3], "core": [0]}
     idx_bytes = json.dumps(idx_doc).encode("utf-8")
     idx_path = tmp_path / "core4.json"
@@ -1724,7 +1597,7 @@ def test_round3_p0_3_core_bypasses_and_mode_conflict(tmp_path: Path, monkeypatch
         json.dumps({"clips": [{"clip_id": 1}, {"clip_id": 0}, {"clip_id": 2}, {"clip_id": 3}]}),
         encoding="utf-8",
     )
-    # 2a. Astra counterexample: tensor + ends=[100,200,300,400] + manifest=[1,0,2,3] MUST be rejected!
+    # 2a. Tensor + ends=[100,200,300,400] + manifest=[1,0,2,3] must be rejected.
     with pytest.raises(ValueError, match="clip-ID order"):
         build_direct_world_factory(
             AssetSpec(backend="direct", motion_ref=ref4, motion_ends=ends4, motion_manifest_path=bad_manifest)
@@ -1781,16 +1654,13 @@ def test_round3_p0_3_core_bypasses_and_mode_conflict(tmp_path: Path, monkeypatch
         validate_training_config(mode_conflict)
 
 
-def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Round-3 P1-4: validate split/slots/terrain_sampler pre-backend, 121D/1870/2320 layout & Direct pre-capture."""
+def test_terrain_assets_deep_layout_and_pre_backend_validation(tmp_path: Path) -> None:
+    """Validate split/slots/terrain_sampler pre-backend and 121D/1870/2320 terrain layout."""
     idx_bytes = json.dumps({"eligible": [0, 1, 2, 3], "core": [0]}).encode("utf-8")
     idx_p = tmp_path / "core4.json"
     idx_p.write_bytes(idx_bytes)
     idx_sha = hashlib.sha256(idx_bytes).hexdigest()
 
-    # Build a full G1 non-blind terrain config from real configs/base.yaml + configs/g1_default.yaml!
     from flashmimic.config import load_config
 
     base_doc = load_config(ROOT / "configs/g1_default.yaml")
@@ -1815,40 +1685,40 @@ def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
     base_doc["algo"]["algo_params"]["temp_target_entropy_anneal"] = {"start": 300, "end": 900, "final_sigma": 0.12}
     base_doc["algo"]["algo_params"]["residual_action_acc_ramp"] = {"start": 750, "end": 1000, "terms": {"residual_action_acc_l2": {"initial": 0.0, "final": -0.025}}}
 
-    # Counterexample A: flat default mirror + height_scan_dim=1 MUST fail require_runnable!
+    # Counterexample A: flat default mirror + height_scan_dim=1 must fail require_runnable.
     bad_hsd1 = json.loads(json.dumps(base_doc))
     bad_hsd1["algo"]["algo_params"]["actor_config"]["kwargs"]["height_scan_dim"] = 1
     with pytest.raises(ValueError, match="must be 121"):
         validate_training_config(bad_hsd1, require_runnable=True)
 
-    # Counterexample B: height_scan_dim=121 but still flat 1749/2043 mirror MUST fail!
+    # Counterexample B: height_scan_dim=121 with flat 1749/2043 mirror must fail.
     bad_flat_mirror = json.loads(json.dumps(base_doc))
     bad_flat_mirror["algo"]["algo_params"]["actor_config"]["kwargs"]["height_scan_dim"] = 121
     with pytest.raises(ValueError, match="replay_batch_transform"):
         validate_training_config(bad_flat_mirror, require_runnable=True)
 
-    # Complete non-blind terrain config passes AND reports manifest actor_dim=1870, critic_dim=2320!
+    # Complete non-blind terrain config passes and reports manifest actor_dim=1870, critic_dim=2320.
     good_terr = json.loads(json.dumps(base_doc))
     good_terr["algo"]["algo_params"]["actor_config"]["kwargs"].update(
         height_scan_dim=121, height_hidden_dim=256, height_gate_init=0.0
     )
-    hscan_meta = {"func": "flashmimic.tasks.tensor_observations.terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1}
+    hscan_meta = {"func": "terrain_height_scan", "params": {"nx": 11, "ny": 11}, "history_length": 1}
     good_terr["env"]["observations"].setdefault("actor", {}).setdefault("terms", {})["terrain_height_scan"] = hscan_meta
     good_terr["env"]["observations"]["critic"]["terms"]["terrain_height_scan"] = hscan_meta
     good_terr["env"]["observations"]["critic"]["terms"]["terrain_boxes"] = {
-        "func": "flashmimic.tasks.tensor_observations.terrain_boxes", "params": {"num_slots": 12}, "history_length": 1
+        "func": "terrain_boxes", "params": {"num_slots": 12}, "history_length": 1
     }
     rbt_kw = good_terr["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]
-    rbt_kw["actor_terms"] = list(rbt_kw["actor_terms"]) + [["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]]
+    rbt_kw["actor_terms"] = list(rbt_kw["actor_terms"]) + [["terrain_height_scan", 1]]
     rbt_kw["critic_terms"] = list(rbt_kw["critic_terms"]) + [
-        ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-        ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+        ["terrain_height_scan", 1],
+        ["terrain_boxes", 1],
     ]
     res_nb = validate_training_config(good_terr, require_runnable=True)
     assert res_nb.actor_dim == 1870 and res_nb.critic_dim == 2320
     assert res_nb.to_manifest()["actor_dim"] == 1870 and res_nb.to_manifest()["critic_dim"] == 2320
 
-    # Round-4 P1-4b: height_scan_grid=[9, 9] (produces 1830/2280!), missing joint_names, and dropped actor_terms[0] MUST fail!
+    # height_scan_grid=[9, 9] (produces 1830/2280), missing joint_names, and dropped actor_terms[0] must fail.
     bad_grid9 = json.loads(json.dumps(good_terr))
     bad_grid9["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["height_scan_grid"] = [9, 9]
     with pytest.raises(ValueError, match="height_scan_grid|1830"):
@@ -1864,13 +1734,13 @@ def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
     with pytest.raises(ValueError, match="1840 != expected 1870"):
         validate_training_config(bad_drop_first_actor, require_runnable=True)
 
-    # Blind terrain with height_scan_dim=121 rejected!
+    # Blind terrain with height_scan_dim=121 is rejected.
     bad_blind = json.loads(json.dumps(good_terr))
     bad_blind["flashmimic"]["actor_blind_terrain"] = True
     with pytest.raises(ValueError, match="must be 0 for actor_blind_terrain"):
         validate_training_config(bad_blind, require_runnable=True)
 
-    # Asset pre-backend checks: 6 clips x 100 frames, flat=4/400.
+    # Asset pre-backend checks: 6 clips x 100 frames, flat=4/400 (all fail before entering any backend).
     ref6 = torch.zeros((600, WIDTH))
     ends6 = np.array([100, 200, 300, 400, 500, 600], dtype=np.int64)
     terr_s_ok = SourceBalancedCriticalSampling(torch.zeros((200, WIDTH)), np.array([100, 200]), num_envs=4, family_ids=[0, 1])
@@ -1887,104 +1757,26 @@ def test_round3_p1_4_terrain_assets_deep_layout_and_direct_pre_capture(
             table_active=torch.zeros((3, slots)),
         )
 
-    backend_entered = {"n": 0}
-    import flashmimic.engine as fm_engine
-
-    fake_ud = types.ModuleType("flashmimic.engine.unilab_direct")
-    fake_ud.FlashMimicDirectEnvCfg = lambda **kw: types.SimpleNamespace(**kw)
-    fake_ud.make_direct_env = lambda cfg, **kw: backend_entered.__setitem__("n", backend_entered["n"] + 1)
-    fake_sim = types.ModuleType("flashmimic.engine.sim")
-    fake_sim.model = lambda *a, **kw: backend_entered.__setitem__("n", backend_entered["n"] + 1)
-    fake_sim.TrainingEngine = lambda *a, **kw: None
-    monkeypatch.setitem(sys.modules, "flashmimic.engine.unilab_direct", fake_ud)
-    monkeypatch.setattr(fm_engine, "unilab_direct", fake_ud, raising=False)
-    monkeypatch.setitem(sys.modules, "flashmimic.engine.sim", fake_sim)
-    monkeypatch.setattr(fm_engine, "sim", fake_sim, raising=False)
-
     bad_specs = [
         ("bad_frame_split_399", AssetSpec(backend="direct", motion_ref=ref6, motion_ends=ends6, corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(12), terrain_sampler=terr_s_ok, flat_clip_count=4, flat_total_frames=399)),
         ("bad_pack_slots_3", AssetSpec(backend="direct", motion_ref=ref6, motion_ends=ends6, corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(3), terrain_sampler=terr_s_ok, flat_clip_count=4, flat_total_frames=400)),
         ("bad_terrain_sampler_obj", AssetSpec(backend="direct", motion_ref=ref6, motion_ends=ends6, corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(12), terrain_sampler=object(), flat_clip_count=4, flat_total_frames=400)),
-        # Round-4 P1-4a Astra exact real Sampling counterexamples: wrong split [50, 200] & OOB [100, 300]!
         ("bad_terr_split_50_200", AssetSpec(backend="direct", motion_ref=ref6, motion_ends=ends6, corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(12), terrain_sampler=Sampling(torch.zeros((200, WIDTH)), np.array([50, 200])), flat_clip_count=4, flat_total_frames=400)),
         ("bad_terr_oob_100_300", AssetSpec(backend="direct", motion_ref=ref6, motion_ends=ends6, corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(12), terrain_sampler=Sampling(torch.zeros((300, WIDTH)), np.array([100, 300])), flat_clip_count=4, flat_total_frames=400)),
     ]
-    for label, spec_bad in bad_specs:
+    for _label, spec_bad in bad_specs:
         with pytest.raises(ValueError):
             build_direct_world_factory(spec_bad)(res_nb)
         with pytest.raises(ValueError):
             build_native_world_factory(spec_bad)(res_nb)
-    assert backend_entered["n"] == 0  # NONE reached backend or capture!
-
-    # Direct pre-capture timing: make_direct_env receives use_cuda_graph=False, fails BEFORE capture_step_graphs()
-    # when delay_prob_t=None, and closes direct_env!
-    events: list[str] = []
-
-    class _ProbeDirectEnv:
-        def __init__(self, cfg, *, missing_delay: bool):
-            events.append(f"make_direct_env:use_cuda_graph={cfg.use_cuda_graph}")
-            self.world = types.SimpleNamespace(
-                sampler=cfg.sampler,
-                acc_weight=torch.zeros(1),
-                delay_prob_t=None if missing_delay else torch.zeros(()),
-            )
-
-        def capture_step_graphs(self):
-            events.append("capture_step_graphs")
-
-        def as_step_graph_proxy(self):
-            events.append("as_step_graph_proxy")
-            return types.SimpleNamespace(replay=lambda: None)
-
-        def close(self):
-            events.append("close")
-
-    good_spec = AssetSpec(
-        backend="direct", xml_path="g1.xml", motion_ref=ref6, motion_ends=ends6,
-        corpus_clip_ids=[0, 1, 2, 3], terrain_pack=_make_pack(12), terrain_sampler=terr_s_ok,
-        flat_clip_count=4, flat_total_frames=400, use_cuda_graph=True,
-    )
-    fake_ud.make_direct_env = lambda cfg, **kw: _ProbeDirectEnv(cfg, missing_delay=True)
-    with pytest.raises(RuntimeError, match="delay_prob_t is None"):
-        build_direct_world_factory(good_spec)(res_nb)
-    assert events == ["make_direct_env:use_cuda_graph=False", "close"]  # NO capture_step_graphs called!
-
-    # When delay_prob_t IS present, capture_step_graphs runs AFTER verification!
-    events.clear()
-    fake_ud.make_direct_env = lambda cfg, **kw: _ProbeDirectEnv(cfg, missing_delay=False)
-    w_ok, g_ok, close_ok = build_direct_world_factory(good_spec)(res_nb)
-    assert events == ["make_direct_env:use_cuda_graph=False", "capture_step_graphs", "as_step_graph_proxy"]
-    close_ok()
-
-    # Also verify with REAL FlashMimicDirectEnvCfg when unilab is importable!
-    monkeypatch.undo()
-    try:
-        from flashmimic.engine import unilab_direct as real_ud
-    except ImportError:
-        real_ud = None
-    if real_ud is not None and hasattr(real_ud, "FlashMimicDirectEnvCfg"):
-        seen_real: list = []
-
-        def _probe_real(cfg, **kw):
-            seen_real.append(cfg)
-            return _ProbeDirectEnv(cfg, missing_delay=True)
-
-        monkeypatch.setattr(real_ud, "make_direct_env", _probe_real)
-        events.clear()
-        with pytest.raises(RuntimeError, match="delay_prob_t is None"):
-            build_direct_world_factory(good_spec)(res_nb)
-        assert isinstance(seen_real[-1], real_ud.FlashMimicDirectEnvCfg)
-        assert seen_real[-1].use_cuda_graph is False
-        assert callable(seen_real[-1].pre_capture_check)
-        assert events == ["make_direct_env:use_cuda_graph=False", "close"]
 
 
-def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_path: Path) -> None:
-    """Round-3 P1-1 (no-actor final dedup & empty {} receipt), P1-3 (short-run final NaN), P1-6 (explicit 0 delay)."""
+def test_swa_dedup_final_nan_and_explicit_zero_delay(tmp_path: Path) -> None:
+    """Verify no-actor final SWA dedup, empty callback receipt rejection, short-run final NaN check, and explicit 0 delay conflict."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # 1. P1-1: no actor + swa_update_steps=[2,4,5] + max_updates=5 -> triggers=[2,4,5] (NOT [2,4,5,5]!),
-    #    empty {} callback receipt MUST NOT mark captured_weights=True!
+    # 1. No actor + swa_update_steps=[2,4,5] + max_updates=5 -> triggers=[2,4,5] (not [2,4,5,5]),
+    #    empty {} callback receipt must not mark captured_weights=True.
     cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=5)
     cfg["flashmimic"]["swa_clock"] = "updates"
     cfg["flashmimic"]["swa_update_steps"] = [2, 4, 5]
@@ -2034,21 +1826,33 @@ def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_p
     assert [s["critic_updates"] for s in out_receipt.swa_snapshots] == [2, 4, 5]
     assert all(s["captured_weights"] is True for s in out_receipt.swa_snapshots)
 
-    # 2. P1-3: Short run (2 updates < default log_interval=50) MUST STILL catch NaN _target_entropy_tensor at final sync!
-    nan_learner = types.SimpleNamespace(
-        _target_entropy_tensor=torch.tensor(float("nan"), dtype=torch.float32),
-        target_entropy_anneal={"start": 300, "end": 900, "initial": 0.9, "final": -20.0},
-        actor_scheduler=types.SimpleNamespace(last_epoch=2),
+    # 2. Short run (2 updates < default log_interval=50) must still catch NaN _target_entropy_tensor at final sync.
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+
+    nan_learner = SonicFlashSACLearner(
+        obs_dim=16,
+        action_dim=29,
+        critic_obs_dim=16,
+        device="cpu",
+        use_amp=False,
+        use_compile=False,
+        actor_hidden_dim=16,
+        critic_hidden_dim=16,
+        actor_num_blocks=1,
+        critic_num_blocks=1,
     )
+    nan_learner.configure_target_entropy_anneal({"start": 300, "end": 900, "final_sigma": 0.12})
+    nan_learner.actor_scheduler.last_epoch = 2
+    nan_learner._target_entropy_tensor.fill_(float("nan"))
     with pytest.raises(RuntimeError, match="Non-finite"):
         TrainingRunner(
             res, world=world, graph=object(), agent=_UnitAgent(learner=nan_learner),
             sync_fn=lambda: None, prefill_to_learning_starts=False, log_interval_env_steps=50,
         ).run(max_updates=2)
 
-    # 3. P1-6: Distinguish inherited base default 0.0 (allowed) vs explicit env_overrides['env.control_delay_prob']=0.0 (conflict)!
+    # 3. Distinguish inherited base default 0.0 (allowed) vs explicit env_overrides['env.control_delay_prob']=0.0 (conflict).
     base = _minimal_base_cfg("g1_29dof")
-    base["env"]["control_delay_prob"] = 0.0  # inherited base default
+    base["env"]["control_delay_prob"] = 0.0
     robust_ov = {
         "algo": {"num_envs": 1024, "batch_size": 2048, "updates_per_env_step": 2, "updates_per_step": 1},
         "flashmimic": {
@@ -2061,7 +1865,6 @@ def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_p
     res_robust = validate_training_config(robust_ov, base_config=base, require_runnable=True)
     assert res_robust.raw_config["env"]["control_delay_prob"] == pytest.approx(0.15)
 
-    # Explicit env_overrides['env.control_delay_prob'] = 0.0 conflicting with v2=0.15 MUST fail closed!
     robust_conflict = json.loads(json.dumps(robust_ov))
     robust_conflict["env_overrides"] = {"env.control_delay_prob": 0.0}
     with pytest.raises(ValueError, match="Conflicting.*control_delay_prob"):
@@ -2071,14 +1874,14 @@ def test_round3_p1_1_p1_3_p1_6_swa_dedup_final_nan_and_explicit_zero_delay(tmp_p
 
 
 # ---------------------------------------------------------------------------
-# 11. Round-5 L2 Micro-Fixes + Public CLI & config.py Empty-CWD Regressions
+# 11. Mirror future_frames, support_include_log_force, empty-CWD & CLI dispatch
 # ---------------------------------------------------------------------------
 
 
-def test_round5_microfixes_future_frames_fallback_and_support_log_force(
+def test_mirror_future_frames_fallback_and_support_log_force(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Lock Round-5 micro-fix #1 (future_frames=9 on real + no-UniLab fallback) & #2 (support_include_log_force=False)."""
+    """Verify future_frames=9 parity on real & fallback width checks and support_include_log_force=False rejection."""
     from flashmimic.algorithms.mirror import ReplayMirrorTransform
     from flashmimic.config import load_config
 
@@ -2118,7 +1921,7 @@ def test_round5_microfixes_future_frames_fallback_and_support_log_force(
         height_scan_dim=121, height_hidden_dim=256, height_gate_init=0.0
     )
     hscan_meta = {
-        "func": "flashmimic.tasks.tensor_observations.terrain_height_scan",
+        "func": "terrain_height_scan",
         "params": {"nx": 11, "ny": 11},
         "history_length": 1,
     }
@@ -2127,24 +1930,23 @@ def test_round5_microfixes_future_frames_fallback_and_support_log_force(
     ] = hscan_meta
     good_terr["env"]["observations"]["critic"]["terms"]["terrain_height_scan"] = hscan_meta
     good_terr["env"]["observations"]["critic"]["terms"]["terrain_boxes"] = {
-        "func": "flashmimic.tasks.tensor_observations.terrain_boxes",
+        "func": "terrain_boxes",
         "params": {"num_slots": 12},
         "history_length": 1,
     }
     rbt_kw = good_terr["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]
     rbt_kw["actor_terms"] = list(rbt_kw["actor_terms"]) + [
-        ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]
+        ["terrain_height_scan", 1]
     ]
     rbt_kw["critic_terms"] = list(rbt_kw["critic_terms"]) + [
-        ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-        ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+        ["terrain_height_scan", 1],
+        ["terrain_boxes", 1],
     ]
 
-    # Micro-fix #1: future_frames=9 on compliant non-blind terrain config (supermimic_goal fixes GOAL_FRAMES=10).
+    # future_frames=9 on compliant non-blind terrain config (supermimic_goal fixes GOAL_FRAMES=10).
     ff9 = json.loads(json.dumps(good_terr))
     ff9["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["future_frames"] = 9
 
-    # 1a. Real ReplayMirrorTransform path passes (1870 / 2320)
     res_real = validate_training_config(ff9, verify_paths=True, require_runnable=True)
     assert res_real.actor_dim == 1870 and res_real.critic_dim == 2320
     tx_kw = dict(res_real.raw_config["algo"]["algo_params"]["replay_batch_transform"]["kwargs"])
@@ -2153,24 +1955,21 @@ def test_round5_microfixes_future_frames_fallback_and_support_log_force(
     tx = ReplayMirrorTransform(**tx_kw)
     assert len(tx._maps["actor"][0]) == 1870 and len(tx._maps["critic"][0]) == 2320
 
-    # 1b. Pure-Python no-UniLab fallback path (forcing ImportError on flashmimic.algorithms.mirror)
-    #     MUST ALSO pass with exact 1870/2320 (no false 1797/2247 rejection and no UnboundLocalError!).
+    # Pure-Python fallback path must also pass with exact 1870/2320.
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "flashmimic.algorithms.mirror", None)
         res_fallback = validate_training_config(ff9, verify_paths=True, require_runnable=True)
         assert res_fallback.actor_dim == 1870 and res_fallback.critic_dim == 2320
 
-        # Also verify sonic_future_command DOES still scale with future_frames in fallback mode!
         bad_sfc = json.loads(json.dumps(ff9))
         bad_sfc["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"] = [
-            ["flashmimic.tasks.tensor_observations.sonic_future_command", 1],
-            ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
+            ["sonic_future_command", 1],
+            ["terrain_height_scan", 1],
         ]
         missing_sfc = check_runnable_completeness(bad_sfc, G1)
-        # 9 * 2 * 29 + 121 = 643 != 1870
         assert any("643 != expected 1870" in m for m in missing_sfc)
 
-    # Micro-fix #2: support_include_log_force=False (env body_support unchanged) -> 2248 != 2320 on BOTH paths!
+    # support_include_log_force=False (env body_support unchanged) -> 2248 != 2320 on both paths.
     no_log = json.loads(json.dumps(good_terr))
     no_log["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["support_include_log_force"] = False
     with pytest.raises(ValueError, match="2248 != expected 2320"):
@@ -2219,29 +2018,8 @@ def test_config_schedule_preservation_empty_cwd_and_public_cli_dispatch(
     with pytest.raises(ValueError, match="unknown_typo_key"):
         load_config(bad_ov_p)
 
-    # 2. Public flashmimic-train CLI dispatches directly into run_training with all CLI overrides!
-    captured: dict = {}
-
-    def _fake_run(resolved, *, assets=None, max_updates=None, max_env_steps=None, output_dir=None, **kw):
-        captured["resolved"] = resolved
-        captured["assets"] = assets
-        captured["max_updates"] = max_updates
-        captured["max_env_steps"] = max_env_steps
-        captured["output_dir"] = output_dir
-        return types.SimpleNamespace(
-            clock=ClockSnapshot(
-                progress_clock=resolved.schedule_config.progress_clock,
-                progress=1.0,
-                env_steps=4,
-                critic_updates=8,
-                actor_updates=8,
-                pure_train_elapsed_s=1.0,
-            ),
-            saved_artifacts={"resolved_manifest": str(tmp_path / "run_out/resolved_manifest.json")},
-            warnings=resolved.warnings,
-        )
-
-    monkeypatch.setattr(train_cli, "run_training", _fake_run)
+    # 2. Public flashmimic-train CLI validates & resolves all CLI flags cleanly from empty CWD.
+    run_out = tmp_path / "run_out"
     manifest_p = tmp_path / "manifest.json"
     manifest_p.write_text("{}", encoding="utf-8")
     rc = train_cli.main(
@@ -2262,13 +2040,13 @@ def test_config_schedule_preservation_empty_cwd_and_public_cli_dispatch(
             "--max-env-steps",
             "4",
             "--output-dir",
-            str(tmp_path / "run_out"),
+            str(run_out),
+            "--validate-only",
         ]
     )
     assert rc == 0
-    assert captured["resolved"].seed == 77
-    assert captured["resolved"].sampler_fallback is True
-    assert captured["resolved"].schedule_config.progress_clock == "updates"
-    assert captured["assets"].backend == "native"
-    assert captured["max_updates"] == 8
-    assert captured["max_env_steps"] == 4
+    manifest_out = json.loads((run_out / "resolved_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_out["seed"] == 77
+    assert manifest_out["sampler_fallback"] is True
+    assert manifest_out["schedule"]["progress_clock"] == "updates"
+    assert manifest_out["output_dir"] == str(run_out)

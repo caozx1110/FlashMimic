@@ -134,39 +134,40 @@ def _unregister_host_ptr(
                 state["error"] = f"synchronize_failed: {exc}"
                 _retain_failed_state(state)
                 _LOGGER.warning(
-                    "CUDA synchronize failed before cudaHostUnregister(%#x) on %s: %s",
+                    "CUDA synchronize failed before releasing host mapping (%#x) on %s: %s",
                     host_ptr,
                     dev,
                     exc,
                 )
                 if raise_on_error:
                     raise RuntimeError(
-                        f"Failed to synchronize CUDA device {dev} before cudaHostUnregister({host_ptr:#x}): {exc}"
+                        f"Failed to synchronize CUDA device {dev} before releasing host mapping ({host_ptr:#x}): {exc}"
                     ) from exc
                 return
-        try:
-            lib = _get_libcudart()
-            rc = int(lib.cudaHostUnregister(ctypes.c_void_p(host_ptr)))
-        except Exception as exc:
-            state["error"] = str(exc)
-            _retain_failed_state(state)
-            _LOGGER.warning("cudaHostUnregister(%#x) raised: %s", host_ptr, exc)
-            if raise_on_error:
-                raise RuntimeError(f"cudaHostUnregister({host_ptr:#x}) failed: {exc}") from exc
-            return
-        if rc != 0:
-            state["error"] = rc
-            _retain_failed_state(state)
-            _LOGGER.warning(
-                "cudaHostUnregister(%#x) failed with CUDA error %d; registration state and storage retained",
-                host_ptr,
-                rc,
-            )
-            if raise_on_error:
-                raise RuntimeError(
-                    f"cudaHostUnregister failed with CUDA error {rc} for host pointer {host_ptr:#x}"
+        if state.get("owns_registration", True):
+            try:
+                lib = _get_libcudart()
+                rc = int(lib.cudaHostUnregister(ctypes.c_void_p(host_ptr)))
+            except Exception as exc:
+                state["error"] = str(exc)
+                _retain_failed_state(state)
+                _LOGGER.warning("cudaHostUnregister(%#x) raised: %s", host_ptr, exc)
+                if raise_on_error:
+                    raise RuntimeError(f"cudaHostUnregister({host_ptr:#x}) failed: {exc}") from exc
+                return
+            if rc != 0:
+                state["error"] = rc
+                _retain_failed_state(state)
+                _LOGGER.warning(
+                    "cudaHostUnregister(%#x) failed with CUDA error %d; registration state and storage retained",
+                    host_ptr,
+                    rc,
                 )
-            return
+                if raise_on_error:
+                    raise RuntimeError(
+                        f"cudaHostUnregister failed with CUDA error {rc} for host pointer {host_ptr:#x}"
+                    )
+                return
         state["registered"] = False
         state["error"] = None
         state["tensor_ref"] = None
@@ -204,6 +205,7 @@ class HostPinnedMotionHandle:
         nbytes: int,
         registered: bool,
         device: torch.device | None = None,
+        owns_registration: bool = True,
         owner_token: object | None = None,
         _state: dict[str, Any] | None = None,
     ) -> None:
@@ -220,6 +222,7 @@ class HostPinnedMotionHandle:
             self._owner_token = object() if owner_token is None else owner_token
             self._state = {
                 "registered": bool(registered),
+                "owns_registration": bool(owns_registration),
                 "error": None,
                 "device": device,
                 "host_ptr": self.host_ptr,
@@ -238,6 +241,10 @@ class HostPinnedMotionHandle:
         return bool(self._state["registered"])
 
     @property
+    def owns_registration(self) -> bool:
+        return bool(self._state["owns_registration"])
+
+    @property
     def unregister_error(self) -> int | str | None:
         return self._state["error"]
 
@@ -248,7 +255,7 @@ class HostPinnedMotionHandle:
             return self._device_ptr
 
     def unregister(self) -> None:
-        """Synchronize the mapped device and release CUDA host pinning."""
+        """Synchronize the mapped device and release CUDA host pinning if owned."""
         _unregister_host_ptr(self.host_ptr, self._state, raise_on_error=True)
         if self._finalizer is not None and self._finalizer.alive:
             self._finalizer.detach()
@@ -258,7 +265,15 @@ class HostPinnedMotionHandle:
 def register_cuda_mapped(tensor: torch.Tensor, *, device: torch.device) -> HostPinnedMotionHandle:
     """Pin and UVA-map a contiguous CPU float32 tensor for direct GPU reads.
 
-    Enforces exclusive registration per host address range: attempting to
+    Uses single ownership to avoid duplicate host copies and double CUDA registration:
+      - Unpinned CPU tensors are registered in place via ``cudaHostRegister(Mapped)``
+        and unregistered on ``unregister()`` (``owns_registration=True``).
+      - Tensors already pinned by PyTorch (``tensor.is_pinned() == True``) reuse
+        their existing CUDA host mapping directly via ``cudaHostGetDevicePointer``
+        without calling ``cudaHostRegister`` or ``cudaHostUnregister``
+        (``owns_registration=False``).
+
+    Enforces exclusive handle ownership per host address range: attempting to
     register an overlapping range before unregistering the active handle raises
     ``RuntimeError`` without disturbing the existing mapping.
     """
@@ -278,11 +293,14 @@ def register_cuda_mapped(tensor: torch.Tensor, *, device: torch.device) -> HostP
             device_ptr=host_ptr,
             nbytes=0,
             registered=False,
+            owns_registration=False,
             device=target_device,
         )
+    already_pinned = bool(tensor.is_pinned())
     owner_token = object()
     reg_state: dict[str, Any] = {
         "registered": False,
+        "owns_registration": not already_pinned,
         "error": None,
         "device": target_device,
         "host_ptr": host_ptr,
@@ -291,19 +309,21 @@ def register_cuda_mapped(tensor: torch.Tensor, *, device: torch.device) -> HostP
         "tensor_ref": tensor,
     }
     _reserve_host_range(host_ptr, nbytes, owner_token)
-    raw_rc: Any = None
+    did_host_register = False
     try:
         with torch.cuda.device(target_device):
             torch.cuda.init()
             lib = _get_libcudart()
-            raw_rc = lib.cudaHostRegister(
-                ctypes.c_void_p(host_ptr), nbytes, _CUDA_HOST_REGISTER_MAPPED
-            )
-            if int(raw_rc) != 0:
-                raise RuntimeError(
-                    f"cudaHostRegister(Mapped) failed with CUDA error {int(raw_rc)} for {nbytes} bytes "
-                    f"({nbytes / 2**30:.2f} GiB). Check host RAM and ulimit -l."
+            if not already_pinned:
+                raw_rc = lib.cudaHostRegister(
+                    ctypes.c_void_p(host_ptr), nbytes, _CUDA_HOST_REGISTER_MAPPED
                 )
+                if int(raw_rc) != 0:
+                    raise RuntimeError(
+                        f"cudaHostRegister(Mapped) failed with CUDA error {int(raw_rc)} for {nbytes} bytes "
+                        f"({nbytes / 2**30:.2f} GiB). Check host RAM and ulimit -l."
+                    )
+                did_host_register = True
             reg_state["registered"] = True
             dev_ptr = ctypes.c_void_p()
             rc_dp = int(
@@ -317,12 +337,13 @@ def register_cuda_mapped(tensor: torch.Tensor, *, device: torch.device) -> HostP
             device_ptr=int(dev_ptr.value),
             nbytes=nbytes,
             registered=True,
+            owns_registration=not already_pinned,
             device=target_device,
             owner_token=owner_token,
             _state=reg_state,
         )
     except BaseException:
-        if raw_rc == 0:
+        if did_host_register:
             reg_state["registered"] = True
             _unregister_host_ptr(host_ptr, reg_state, raise_on_error=False)
             if reg_state["registered"]:
@@ -332,6 +353,7 @@ def register_cuda_mapped(tensor: torch.Tensor, *, device: torch.device) -> HostP
                     reg_state["error"],
                 )
         else:
+            reg_state["registered"] = False
             reg_state["tensor_ref"] = None
             _release_host_range(host_ptr, owner_token)
         raise

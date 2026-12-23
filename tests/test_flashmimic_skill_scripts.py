@@ -382,29 +382,29 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
                     "kwargs": {
                         "probability": 0.5,
                         "actor_terms": [
-                            ["flashmimic.tasks.tensor_observations.sonic_base_ang_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_pos_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_vel_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_last_action", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_projected_gravity", 10],
-                            ["flashmimic.tasks.tensor_observations.supermimic_root_relative_rotation", 10],
-                            ["flashmimic.tasks.tensor_observations.supermimic_reference_joint_pos", 1],
-                            ["flashmimic.tasks.tensor_observations.supermimic_goal", 1],
+                            ["sonic_base_ang_vel", 10],
+                            ["sonic_joint_pos_rel", 10],
+                            ["sonic_joint_vel_rel", 10],
+                            ["sonic_last_action", 10],
+                            ["sonic_projected_gravity", 10],
+                            ["supermimic_root_relative_rotation", 10],
+                            ["supermimic_reference_joint_pos", 1],
+                            ["supermimic_goal", 1],
                         ],
                         "critic_terms": [
-                            ["flashmimic.tasks.tensor_observations.supermimic_goal", 1],
-                            ["flashmimic.tasks.tensor_observations.motion_anchor_pos_b", 1],
-                            ["flashmimic.tasks.tensor_observations.motion_anchor_ori_b", 1],
-                            ["flashmimic.tasks.tensor_observations.robot_body_pos_b", 1],
-                            ["flashmimic.tasks.tensor_observations.robot_body_ori_b", 1],
-                            ["flashmimic.tasks.tensor_observations.sonic_base_lin_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_base_ang_vel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_pos_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_joint_vel_rel", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_last_action", 10],
-                            ["flashmimic.tasks.tensor_observations.sonic_projected_gravity", 10],
-                            ["flashmimic.tasks.tensor_terms.motion_anchor_displacement_error", 1],
-                            ["flashmimic.tasks.critic_support.robot_body_support", 4],
+                            ["supermimic_goal", 1],
+                            ["motion_anchor_pos_b", 1],
+                            ["motion_anchor_ori_b", 1],
+                            ["robot_body_pos_b", 1],
+                            ["robot_body_ori_b", 1],
+                            ["sonic_base_lin_vel", 10],
+                            ["sonic_base_ang_vel", 10],
+                            ["sonic_joint_pos_rel", 10],
+                            ["sonic_joint_vel_rel", 10],
+                            ["sonic_last_action", 10],
+                            ["sonic_projected_gravity", 10],
+                            ["motion_anchor_displacement_error", 1],
+                            ["robot_body_support", 4],
                         ],
                         "joint_names": list(G1.policy),
                         "body_names": list(G1.bodies),
@@ -508,10 +508,10 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
                 d["env"]["observations"].setdefault("actor", {}).setdefault("terms", {}).__setitem__("terrain_height_scan", {"params": {}}),
                 d["env"]["observations"]["critic"]["terms"].update({"terrain_height_scan": {"params": {}}, "terrain_boxes": {"params": {"num_slots": 12}}}),
                 d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"].update({"height_scan_grid": [9, 9]}),
-                d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].append(["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]),
+                d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].append(["terrain_height_scan", 1]),
                 d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["critic_terms"].extend([
-                    ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-                    ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+                    ["terrain_height_scan", 1],
+                    ["terrain_boxes", 1],
                 ]),
             ),
         ),
@@ -523,10 +523,10 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
                 d["env"]["observations"].setdefault("actor", {}).setdefault("terms", {}).__setitem__("terrain_height_scan", {"params": {}}),
                 d["env"]["observations"]["critic"]["terms"].update({"terrain_height_scan": {"params": {}}, "terrain_boxes": {"params": {"num_slots": 12}}}),
                 d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].pop(0),
-                d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].append(["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]),
+                d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].append(["terrain_height_scan", 1]),
                 d["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["critic_terms"].extend([
-                    ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-                    ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+                    ["terrain_height_scan", 1],
+                    ["terrain_boxes", 1],
                 ]),
             ),
         ),
@@ -569,12 +569,12 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
         {"terrain_height_scan": {"params": {}}, "terrain_boxes": {"params": {"num_slots": 12}}}
     )
     terr_ok["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["actor_terms"].append(
-        ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1]
+        ["terrain_height_scan", 1]
     )
     terr_ok["algo"]["algo_params"]["replay_batch_transform"]["kwargs"]["critic_terms"].extend(
         [
-            ["flashmimic.tasks.tensor_observations.terrain_height_scan", 1],
-            ["flashmimic.tasks.tensor_observations.terrain_boxes", 1],
+            ["terrain_height_scan", 1],
+            ["terrain_boxes", 1],
         ]
     )
 
@@ -605,7 +605,7 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
 
 def test_check_contract_mjcf_bitmasks_includes_and_real_assets(tmp_path: Path) -> None:
     """Verify MJCF contype/conaffinity bitmask check, nested/cyclic includes, exclude, missing floor & real G1/T800."""
-    # Astra P1-9 counterexample: floor 1/1 vs foot 2/2 (ncon=0!) MUST fail!
+    # Incompatible bitmask: floor 1/1 vs foot 2/2 (ncon=0) must fail.
     bad_mask = tmp_path / "mask_ncon0.xml"
     bad_mask.write_text(
         "<mujoco><worldbody>"
@@ -644,7 +644,7 @@ def test_check_contract_mjcf_bitmasks_includes_and_real_assets(tmp_path: Path) -
     rc, out = _run_script(CHECK_CONTRACT, "mjcf", str(excl_xml), "--foot-bodies", "foot")
     assert rc == 1 and any("cannot collide" in e.lower() for e in out["errors"])
 
-    # Round-2 P1-9: contype=0 conaffinity=0 geom paired explicitly via <contact><pair> DOES collide in MuJoCo -> PASS!
+    # contype=0 conaffinity=0 geom paired explicitly via <contact><pair> collides in MuJoCo.
     zero_pair = tmp_path / "zero_pair.xml"
     zero_pair.write_text(
         "<mujoco><worldbody>"
@@ -739,13 +739,13 @@ def test_check_contract_motion_and_mirror_counterexamples(tmp_path: Path) -> Non
     assert out["details"]["velocity_stats"]["floating_base_stats"]["base_lin_vel_max_abs_mps"] == 150.0
     assert out["details"]["velocity_stats"]["max_abs"] == 5.0
 
-    # Motion P2-4: checks ALL velocity keys (clean dof_vels + spiked joint_vel -> caught!)
+    # All velocity keys are checked (clean dof_vels + spiked joint_vel -> caught).
     multi_vel = tmp_path / "multi_vel.npz"
     np.savez(multi_vel, dof_vels=np.ones((4, 4), np.float32), joint_vel=np.full((4, 4), 250.0, np.float32))
     rc, out = _run_script(CHECK_CONTRACT, "motion", str(multi_vel))
     assert rc == 1 and "joint_vel" in out["details"]["all_velocity_stats"]
 
-    # Round-2 P1-9: symmetric joint limits (empty expected asym set) MUST STILL reject invalid/duplicate/NaN bounds!
+    # Symmetric joint limits (empty expected asym set) must still reject invalid/duplicate/NaN bounds.
     sym_dup = tmp_path / "sym_dup.json"
     sym_dup.write_text(
         json.dumps(
@@ -770,7 +770,7 @@ def test_check_contract_motion_and_mirror_counterexamples(tmp_path: Path) -> Non
     rc, out = _run_script(CHECK_CONTRACT, "mirror", str(sym_nan))
     assert rc == 1 and out["details"]["asymmetric_bounds_verified"] is False
 
-    # Mirror Astra P1-9 counterexample: duplicate index 0 / missing joint 1 MUST fail!
+    # Duplicate index 0 / missing joint 1 must fail.
     dup_mirror = {
         "mirror_joint_perm": [0, 1],
         "mirror_joint_sign": [-1, -1],
@@ -782,7 +782,7 @@ def test_check_contract_motion_and_mirror_counterexamples(tmp_path: Path) -> Non
     rc, out = _run_script(CHECK_CONTRACT, "mirror", str(dup_m_p))
     assert rc == 1 and any("duplicate" in e.lower() or "missing" in e.lower() for e in out["errors"])
 
-    # Mirror Astra P1-9 counterexample: NaN joint limit MUST fail!
+    # NaN joint limit must fail.
     nan_m_p = tmp_path / "nan_mirror.json"
     nan_m_p.write_text(
         '{"mirror_joint_perm":[0,1],"mirror_joint_sign":[-1,-1],"joint_limits":[[-3,1],[NaN,1]]}',
@@ -810,10 +810,10 @@ def test_check_contract_motion_and_mirror_counterexamples(tmp_path: Path) -> Non
     assert rc == 0 and out["details"]["asymmetric_bounds_verified"] is True
 
 
-def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> None:
-    """Verify check_eval blocks Astra's mixed-unit/EMA-as-SWA JSON, missing counts, empty alignment & splicing."""
-    # Astra P1-8 EXACT counterexample: mixed 0.9/90 units AND EMA-only rows claiming SWA headline 100%!
-    astra_bad = {
+def test_check_eval_anti_splicing_and_integrity_counterexamples(tmp_path: Path) -> None:
+    """Verify check_eval blocks mixed-unit/EMA-as-SWA JSON, missing counts, empty alignment, and splicing."""
+    # Mixed 0.9/90 units and EMA-only rows claiming SWA headline 100% must fail.
+    mixed_bad = {
         "same_frame_aligned": True,
         "pd_aligned": True,
         "rows": [
@@ -822,14 +822,14 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
         ],
         "headline": {"weight_type": "swa", "pass_rate": 100},
     }
-    astra_p = tmp_path / "astra_bad.json"
-    astra_p.write_text(json.dumps(astra_bad), encoding="utf-8")
-    rc, out = _run_script(CHECK_EVAL, str(astra_p), "--require-pd-aligned")
+    mixed_p = tmp_path / "mixed_bad.json"
+    mixed_p.write_text(json.dumps(mixed_bad), encoding="utf-8")
+    rc, out = _run_script(CHECK_EVAL, str(mixed_p), "--require-pd-aligned")
     assert rc == 1 and out["ok"] is False
     assert any("unit" in e.lower() or "inconsistent" in e.lower() for e in out["errors"])
     assert any("no matching source rows" in e.lower() or "swa" in e.lower() for e in out["errors"])
 
-    # Astra P1-8 counterexample 2: --allow-unresolved with missing total_clips/passed/failed MUST fail!
+    # --allow-unresolved with missing total_clips/passed/failed must fail.
     missing_cnt = {
         "same_frame_aligned": True,
         "pd_aligned": True,
@@ -840,7 +840,7 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     rc, out = _run_script(CHECK_EVAL, str(mc_p), "--allow-unresolved")
     assert rc == 1 and any("total_clips" in e for e in out["errors"])
 
-    # Astra P1-8 counterexample 3: empty actuator_alignment={} and nested false under top-level true MUST fail!
+    # Empty actuator_alignment={} and nested false under top-level true must fail.
     empty_align = {
         "same_frame_aligned": True,
         "actuator_alignment": {},
@@ -929,7 +929,7 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     rc, out = _run_script(CHECK_EVAL, str(spliced_p))
     assert rc == 1 and any("cherry-picking" in e for e in out["errors"])
 
-    # Round-2 P1-8 Astra EXACT counterexample: omitted pass_rate on 0/10 seed MUST recompute mean=45 and reject headline=90!
+    # Omitted pass_rate on 0/10 seed must recompute mean=45 and reject headline=90.
     omit_low = {
         "same_frame_aligned": True,
         "pd_aligned": True,
@@ -945,7 +945,7 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     assert rc == 1 and out["groups"][0]["metrics"]["pass_rate"]["mean"] == 45.0
     assert any("disagrees with recomputed" in e for e in out["errors"])
 
-    # Round-2 P1-8: top actuator_alignment.pd_aligned=false masked by row string + top pd_aligned=true MUST fail!
+    # Top actuator_alignment.pd_aligned=false masked by row string + top pd_aligned=true must fail.
     top_masked = {
         "same_frame_aligned": True,
         "pd_aligned": True,
@@ -959,7 +959,7 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     rc, out = _run_script(CHECK_EVAL, str(tm_p), "--require-pd-aligned")
     assert rc == 1 and any("conflicting pd_aligned" in e for e in out["errors"])
 
-    # Round-2 P1-8: headline.metrics.pass_rate=100 nested forgery MUST fail!
+    # Nested headline.metrics.pass_rate=100 forgery must fail.
     nested_forge = {
         "same_frame_aligned": True,
         "pd_aligned": True,
@@ -973,7 +973,7 @@ def test_check_eval_anti_splicing_and_astra_counterexamples(tmp_path: Path) -> N
     rc, out = _run_script(CHECK_EVAL, str(nf_p), "--require-pd-aligned")
     assert rc == 1 and any("disagrees with recomputed" in e for e in out["errors"])
 
-    # Round-3 P1-8: 3 Astra counterexamples on [9/10, 0/10] rows (min=0, max=90, std=63.63961, n_seeds=2, seeds=[1,2]):
+    # Nested summary stat checks on [9/10, 0/10] rows (min=0, max=90, std=63.63961, n_seeds=2, seeds=[1,2]):
     r3_rows = [
         {"seed": 1, "weight_type": "ema", "passed": 9, "failed": 1, "unresolved": 0, "total_clips": 10, "pass_rate": 90},
         {"seed": 2, "weight_type": "ema", "passed": 0, "failed": 10, "unresolved": 0, "total_clips": 10},

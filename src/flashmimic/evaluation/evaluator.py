@@ -27,7 +27,7 @@ import torch
 from omegaconf import OmegaConf, open_dict
 
 from flashmimic.algorithms.checkpoint import load_actor_checkpoint
-from flashmimic.assets.scene import SCENE_URI_ALIASES, materialize_scene
+from flashmimic.assets.scene import SCENE_URI, materialize_scene
 from flashmimic.evaluation.cohorts import prepare_evaluation_cohorts
 from flashmimic.evaluation.gmt_metrics import (
     BODY_NAMES,
@@ -1542,8 +1542,6 @@ def evaluate_policy(
         cfg.env.commands.motion.params.global_mmap_sidecar = None
         cfg.env.commands.motion.params.global_mmap_trusted_receipt = None
         cfg.env.commands.motion.params.evaluation_clip_indices = motion_clip_indices
-        cfg.env.commands.motion.params.tokenizer_enable_corruption = False
-        cfg.env.commands.motion.params.load_smpl_tables = False
         if protocol == "supermimic":
             protocol_record = configure_supermimic(cfg)
         else:
@@ -1556,13 +1554,17 @@ def evaluate_policy(
         scene_file = str(Path(xml_path).expanduser().resolve(strict=True))
     else:
         raw_model_file = str(cfg_resolved.get("env", {}).get("scene", {}).get("model_file") or "")
-        if raw_model_file in SCENE_URI_ALIASES or not raw_model_file:
+        if raw_model_file == SCENE_URI or not raw_model_file:
             scene_file = str(
                 materialize_scene(
                     robot=spec.name,
                     cache_root=out / "scene-cache",
                     mesh_dir=mesh_dir,
                 )
+            )
+        elif "://" in raw_model_file:
+            raise ValueError(
+                f"Unsupported scene URI {raw_model_file!r}; expected {SCENE_URI!r} or a filesystem XML path."
             )
         else:
             scene_file = str(Path(raw_model_file).expanduser().resolve(strict=True))

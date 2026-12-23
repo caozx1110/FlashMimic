@@ -285,9 +285,15 @@ def _resolve_motion_tensors(
     use_cpu_pinned = storage_mode == MOTION_TABLE_STORAGE_CPU_PINNED and device.type == "cuda"
     ref_device = torch.device("cpu") if use_cpu_pinned else device
     if cfg.motion_ref is not None and cfg.motion_ends is not None:
-        ref = cfg.motion_ref.to(device=ref_device, dtype=torch.float32).contiguous()
+        raw_ref = cfg.motion_ref
+        if raw_ref.device == ref_device and raw_ref.dtype == torch.float32 and raw_ref.is_contiguous():
+            ref = raw_ref
+        else:
+            ref = raw_ref.to(device=ref_device, dtype=torch.float32).contiguous()
         ends = np.asarray(cfg.motion_ends, dtype=np.int64)
     elif cfg.motion_store_dir is not None and cfg.motion_manifest_path is not None:
+        # Leave host tables unpinned here; Engine owns in-place cudaHostRegister(Mapped)
+        # so no duplicate host allocation or double CUDA registration occurs.
         ref, ends = load_store_tensor(
             cfg.motion_store_dir, cfg.motion_manifest_path, spec=spec, device=ref_device
         )
@@ -296,8 +302,6 @@ def _resolve_motion_tensors(
             "FlashMimicDirectEnvCfg requires either (motion_ref, motion_ends) "
             "or (motion_store_dir, motion_manifest_path)"
         )
-    if use_cpu_pinned and not ref.is_pinned():
-        ref = ref.pin_memory()
     return ref, ends
 
 
@@ -341,9 +345,12 @@ class FlashMimicDirectEnv(TorchEnv):
         )
 
         drive = extract_drive(handles.cpu_model, self._run_cfg["env"]["actions"]["joint_pos"], spec=spec)
-        target_ref = ref.to(dtype=torch.float32).contiguous()
-        if target_ref.device.type != "cpu" and target_ref.device != self.device:
-            target_ref = target_ref.to(device=self.device)
+        if ref.dtype == torch.float32 and ref.is_contiguous() and (ref.device.type == "cpu" or ref.device == self.device):
+            target_ref = ref
+        else:
+            target_ref = ref.to(dtype=torch.float32).contiguous()
+            if target_ref.device.type != "cpu" and target_ref.device != self.device:
+                target_ref = target_ref.to(device=self.device)
         self.world = TrainingEngine(
             handles.cpu_model,
             drive,

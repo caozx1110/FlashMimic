@@ -1,4 +1,4 @@
-"""Configuration loading, deep merging, and backward-compatible target normalization."""
+"""Configuration loading, overlay merging, and canonical identifier validation."""
 
 from __future__ import annotations
 
@@ -12,17 +12,25 @@ from typing import Any
 
 import yaml
 
-from flashmimic.tasks.constants import GROUND_GEOM_NAMES, GROUND_SUPPORT_BODY_NAMES
 from flashmimic.engine.runner import (
     ALLOWED_ACTION_JOINT_POS_KEYS,
     ALLOWED_ALGO_KEYS,
     ALLOWED_ALGO_PARAMS_KEYS,
+    ALLOWED_ENGINE_NAMES,
     ALLOWED_ENV_KEYS,
     ALLOWED_FLASHMIMIC_KEYS,
+    ALLOWED_SINGLE_PROCESS_KEYS,
     ALLOWED_SUB_KEYS,
     ALLOWED_TOP_LEVEL_KEYS,
+    ALLOWED_TRAINING_KEYS,
+    CANONICAL_ACTOR_BUILDERS,
+    CANONICAL_MIRROR_BUILDER,
+    CANONICAL_SCENE_URI,
+    CANONICAL_TASK_NAMES,
+    VALID_TRITON_N_STEPS,
 )
 from flashmimic.engine.schedule import TrainingScheduleConfig
+from flashmimic.tasks.constants import GROUND_GEOM_NAMES, GROUND_SUPPORT_BODY_NAMES
 
 DEFAULT_RECIPE_NAME = "g1_default.yaml"
 
@@ -32,31 +40,6 @@ _OVERRIDE_PREFIXES: dict[str, str] = {
     "action_overrides": "env.actions.",
     "env_overrides": "env.",
     "reward_overrides": "reward.",
-}
-
-# Canonical module remapping for backward-compatible loading of legacy configs/checkpoints
-# by trailing module/symbol suffix (no hardcoded private package names required).
-_MODULE_REMAP: dict[str, str] = {
-    "tasks.tensor_observations": "flashmimic.tasks.tensor_observations",
-    "tasks.tensor_terms": "flashmimic.tasks.tensor_terms",
-    "tasks.tensor_actions": "flashmimic.tasks.tensor_actions",
-    "tasks.critic_support": "flashmimic.tasks.critic_support",
-    "tasks.official_events": "flashmimic.tasks.domain_randomization",
-    "tasks.official_physics": "flashmimic.tasks.domain_randomization",
-    "tasks.parity_friction": "flashmimic.tasks.domain_randomization",
-    "tasks.domain_randomization": "flashmimic.tasks.domain_randomization",
-    "supermimic_evaluation": "flashmimic.evaluation.protocols",
-    "evaluation.protocols": "flashmimic.evaluation.protocols",
-}
-
-_SYMBOL_ALIASES: dict[str, str] = {
-    "SonicTensorJointPositionActionCfg": "FlashMimicJointPositionActionCfg",
-}
-
-_BUILDER_REMAP: dict[str, str] = {
-    "build_resrms_actor": "flashmimic.algorithms.actors:build_resrms_actor",
-    "build_actor": "flashmimic.algorithms.actors:build_actor",
-    "ReplayMirrorTransform": "flashmimic.algorithms.mirror:ReplayMirrorTransform",
 }
 
 
@@ -112,70 +95,75 @@ def _resolve_base_config_path(
     return default_configs_dir() / "base.yaml"
 
 
-def normalize_target_string(value: str) -> str:
-    """Rewrite legacy dotted target / callable / builder strings into ``flashmimic.*``."""
-    if not isinstance(value, str):
-        return value
-    if value == "sonic://scene_sonic.xml":
-        return "flashmimic://scene_flashmimic.xml"
-    if value == "SonicTorchFlashSACG1Tracking":
-        return "FlashMimicDirectG1Tracking"
+def validate_canonical_identifiers(cfg: Mapping[str, Any]) -> None:
+    """Reject retired scene URIs, task names, builder aliases, or non-canonical dotted targets."""
+    training = cfg.get("training")
+    if isinstance(training, Mapping):
+        task_name = training.get("task_name")
+        if task_name is not None and str(task_name) not in CANONICAL_TASK_NAMES:
+            raise ValueError(
+                f"Unsupported training.task_name={task_name!r}; expected one of {sorted(CANONICAL_TASK_NAMES)}"
+            )
 
-    # Builder syntax: ``pkg.mod:fn``
-    if ":" in value:
-        _mod, fn_name = value.rsplit(":", 1)
-        if fn_name in _BUILDER_REMAP:
-            return _BUILDER_REMAP[fn_name]
-        return value
+    fm = cfg.get("flashmimic")
+    if isinstance(fm, Mapping):
+        engine = fm.get("engine")
+        if engine is not None and (not isinstance(engine, str) or engine.strip() not in ALLOWED_ENGINE_NAMES):
+            raise ValueError(
+                f"Unsupported flashmimic.engine={engine!r}; expected one of {sorted(ALLOWED_ENGINE_NAMES)}"
+            )
 
-    # Never touch external framework targets (e.g., unilab.*).
-    if value.startswith(("unilab.", "unisim.", "torch.", "flashmimic.")):
-        return value
+    env_cfg = cfg.get("env")
+    if isinstance(env_cfg, Mapping):
+        scene = env_cfg.get("scene")
+        if isinstance(scene, Mapping):
+            mf = scene.get("model_file")
+            if isinstance(mf, str) and "://" in mf and mf != CANONICAL_SCENE_URI:
+                raise ValueError(
+                    f"Unsupported env.scene.model_file URI {mf!r}; expected {CANONICAL_SCENE_URI!r}"
+                )
 
-    parts = value.split(".")
-    if len(parts) >= 3:
-        symbol = _SYMBOL_ALIASES.get(parts[-1], parts[-1])
-        # Match 2-segment suffix (e.g. tasks.tensor_observations) or 1-segment suffix
-        for suffix_len in (2, 1):
-            if len(parts) > suffix_len + 1:
-                mod_suffix = ".".join(parts[-(suffix_len + 1) : -1])
-                if mod_suffix in _MODULE_REMAP:
-                    return f"{_MODULE_REMAP[mod_suffix]}.{symbol}"
-    return value
+    algo = cfg.get("algo")
+    ap = algo.get("algo_params") if isinstance(algo, Mapping) else None
+    if isinstance(ap, Mapping):
+        ac = ap.get("actor_config")
+        if isinstance(ac, Mapping) and ac.get("builder") is not None:
+            b = ac["builder"]
+            if not isinstance(b, str) or b.strip() not in CANONICAL_ACTOR_BUILDERS:
+                raise ValueError(
+                    f"Unsupported algo.algo_params.actor_config.builder={b!r}; "
+                    f"expected one of {sorted(CANONICAL_ACTOR_BUILDERS)}"
+                )
+        rbt = ap.get("replay_batch_transform")
+        if isinstance(rbt, Mapping) and rbt.get("builder") is not None:
+            rb = rbt["builder"]
+            if not isinstance(rb, str) or rb.strip() != CANONICAL_MIRROR_BUILDER:
+                raise ValueError(
+                    f"Unsupported algo.algo_params.replay_batch_transform.builder={rb!r}; "
+                    f"expected {CANONICAL_MIRROR_BUILDER!r}"
+                )
+        n_step = ap.get("n_step")
+        if n_step is not None and (
+            isinstance(n_step, bool) or not isinstance(n_step, int) or n_step not in VALID_TRITON_N_STEPS
+        ):
+            raise ValueError(
+                f"Unsupported algo.algo_params.n_step={n_step!r}; "
+                f"Triton replay requires n_step in {sorted(VALID_TRITON_N_STEPS)}"
+            )
 
+    def _check_targets(obj: Any, path: str = "") -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                child = f"{path}.{k}" if path else str(k)
+                if k in ("_target_", "func", "target") and isinstance(v, str) and "." in v:
+                    if not v.startswith(("flashmimic.", "unilab.", "unisim.", "torch.")):
+                        raise ValueError(f"Non-canonical dotted target at {child}: {v!r}")
+                _check_targets(v, child)
+        elif isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                _check_targets(item, f"{path}[{idx}]")
 
-def normalize_config_targets(obj: Any) -> Any:
-    """Recursively normalize legacy target strings in a config tree (non-destructive copy)."""
-    if isinstance(obj, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if k in ("func", "_target_", "builder", "target", "model_file", "task_name") and isinstance(
-                v, str
-            ):
-                out[k] = normalize_target_string(v)
-            else:
-                out[k] = normalize_config_targets(v)
-        if "training" in out and "env" in out:
-            training = out.get("training")
-            env_cfg = out.get("env")
-            if isinstance(training, dict) and isinstance(env_cfg, dict):
-                nan_guard = training.get("nan_guard")
-                if isinstance(nan_guard, dict) and "defer_validation" in nan_guard:
-                    defer = nan_guard.pop("defer_validation")
-                    if defer is not None and "finite_validation_mode" not in env_cfg:
-                        env_cfg["finite_validation_mode"] = "deferred" if bool(defer) else "strict"
-                if "finite_validation_interval" in training:
-                    interval = training.pop("finite_validation_interval")
-                    if interval is not None and "finite_validation_interval" not in env_cfg:
-                        env_cfg["finite_validation_interval"] = interval
-        return out
-    if isinstance(obj, list):
-        return [normalize_config_targets(v) for v in obj]
-    if isinstance(obj, tuple):
-        return tuple(normalize_config_targets(v) for v in obj)
-    if isinstance(obj, str):
-        return normalize_target_string(obj)
-    return obj
+    _check_targets(cfg)
 
 
 def _deep_merge(base: MutableMapping[str, Any], patch: Mapping[str, Any]) -> MutableMapping[str, Any]:
@@ -204,12 +192,21 @@ def _check_unknown_keys(section: str, mapping: Mapping[str, Any], allowed: froze
 
 
 def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
-    """Enforce unknown-field rejection aligned with ``flashmimic.engine.runner.validate_training_config``."""
+    """Enforce unknown-field and canonical-identifier checks aligned with ``validate_training_config``."""
     _check_unknown_keys("top-level", cfg, _ALLOWED_CONFIG_TOP_KEYS)
     if isinstance(cfg.get("flashmimic"), Mapping):
         _check_unknown_keys("flashmimic", cfg["flashmimic"], ALLOWED_FLASHMIMIC_KEYS)
     if isinstance(cfg.get("schedule"), Mapping):
         _check_unknown_keys("schedule", cfg["schedule"], _ALLOWED_SCHEDULE_KEYS)
+    if isinstance(cfg.get("training"), Mapping):
+        _check_unknown_keys("training", cfg["training"], ALLOWED_TRAINING_KEYS)
+        sp1g = cfg["training"].get("single_process_1g")
+        if sp1g is not None:
+            if not isinstance(sp1g, Mapping):
+                raise ValueError(f"training.single_process_1g must be a mapping, got {type(sp1g).__name__}")
+            _check_unknown_keys("training.single_process_1g", sp1g, ALLOWED_SINGLE_PROCESS_KEYS)
+    elif cfg.get("training") is not None:
+        raise ValueError(f"training must be a mapping, got {type(cfg['training']).__name__}")
     if isinstance(cfg.get("algo"), Mapping):
         _check_unknown_keys("algo", cfg["algo"], ALLOWED_ALGO_KEYS)
         ap = cfg["algo"].get("algo_params")
@@ -223,11 +220,66 @@ def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
         acts = cfg["env"].get("actions")
         if isinstance(acts, Mapping) and isinstance(acts.get("joint_pos"), Mapping):
             _check_unknown_keys("env.actions.joint_pos", acts["joint_pos"], ALLOWED_ACTION_JOINT_POS_KEYS)
+    validate_canonical_identifiers(cfg)
+
+
+def _extract_nested_motion_param(mapping: Mapping[str, Any], key: str) -> tuple[bool, Any]:
+    """Check whether ``mapping`` explicitly declares a nested motion param under ``env`` or ``env_overrides``."""
+    ov = mapping.get("env_overrides")
+    dotted = f"env.commands.motion.params.{key}"
+    if isinstance(ov, Mapping) and dotted in ov:
+        return True, ov[dotted]
+    env_blk = mapping.get("env")
+    if isinstance(env_blk, Mapping):
+        mp = (
+            env_blk.get("commands", {}).get("motion", {}).get("params", {})
+            if isinstance(env_blk.get("commands"), Mapping)
+            and isinstance(env_blk.get("commands", {}).get("motion"), Mapping)
+            else {}
+        )
+        if isinstance(mp, Mapping) and key in mp:
+            return True, mp[key]
+    return False, None
+
+
+def _check_raw_flashmimic_nested_conflicts(raw: Mapping[str, Any]) -> None:
+    """Detect contradictions between top-level ``flashmimic`` and explicit nested ``env`` fields before normalization."""
+    fm = raw.get("flashmimic")
+    if not isinstance(fm, Mapping):
+        return
+
+    has_mp_storage, mp_storage = _extract_nested_motion_param(raw, "motion_table_storage")
+    fm_storage = fm.get("motion_table_storage")
+    if has_mp_storage and mp_storage is not None and fm_storage is not None:
+        if str(fm_storage).strip().lower() != str(mp_storage).strip().lower():
+            raise ValueError(
+                f"Conflicting motion_table_storage: flashmimic={fm_storage!r} vs "
+                f"env.commands.motion.params={mp_storage!r}"
+            )
+
+    has_mp_offsets, mp_offsets = _extract_nested_motion_param(raw, "future_frame_offsets")
+    fm_offsets = fm.get("future_frame_offsets")
+    if has_mp_offsets and mp_offsets is not None and fm_offsets is not None:
+        if list(mp_offsets) != list(fm_offsets):
+            raise ValueError(
+                f"Conflicting future_frame_offsets: flashmimic={fm_offsets!r} vs "
+                f"env.commands.motion.params={mp_offsets!r}"
+            )
+
+    has_mp_mode, mp_mode = _extract_nested_motion_param(raw, "source_schedule_mode")
+    fm_mode = fm.get("source_schedule_mode")
+    if has_mp_mode and mp_mode is not None and fm_mode is not None:
+        if str(mp_mode) != str(fm_mode):
+            raise ValueError(
+                f"Conflicting source_schedule_mode: flashmimic={fm_mode!r} vs "
+                f"env.commands.motion.params={mp_mode!r}"
+            )
 
 
 def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> dict[str, Any]:
     """Apply overlay YAML sections cleanly onto a resolved base config without dropping fields."""
     _check_unknown_keys("overlay top-level", recipe, _ALLOWED_CONFIG_TOP_KEYS)
+    _check_raw_flashmimic_nested_conflicts(recipe)
 
     # Track explicit delay fields in overlay vs inherited base defaults.
     _delay_keys = ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp")
@@ -298,7 +350,7 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
             else:
                 env_cfg[dk] = copy.deepcopy(vv)
 
-    # Optional critic_observations block (preserving base func namespace & ground_geom_names=['floor']).
+    # Optional critic_observations block (preserving base func & ground_geom_names=['floor']).
     critic_obs = recipe.get("critic_observations")
     if isinstance(critic_obs, Mapping) and "robot_body_support" in critic_obs:
         spec = critic_obs["robot_body_support"]
@@ -342,20 +394,12 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
             kwargs.setdefault("support_body_names", list(bs_params.get("body_names", GROUND_SUPPORT_BODY_NAMES)))
             kwargs.setdefault("support_include_log_force", bool(bs_params.get("include_log_force", True)))
 
-    # Keep lifecycle checkpoint_iterations within algo.max_iterations when present.
     if "max_iterations" in cfg.get("algo", {}):
         max_it = int(cfg["algo"]["max_iterations"])
         cfg["algo"]["save_interval"] = min(int(cfg["algo"].get("save_interval", max_it)), max_it)
-        lifecycle = cfg.get("training", {}).get("lifecycle")
-        if isinstance(lifecycle, dict):
-            lifecycle.pop("max_iterations", None)
-            ckpts = lifecycle.get("checkpoint_iterations")
-            if isinstance(ckpts, list):
-                lifecycle["checkpoint_iterations"] = [int(x) for x in ckpts if int(x) <= max_it]
 
-    normalized = normalize_config_targets(cfg)
-    _validate_known_structure(normalized)
-    return normalized
+    _validate_known_structure(cfg)
+    return cfg
 
 
 def load_yaml_or_json(path: Path | str) -> dict[str, Any]:
@@ -389,6 +433,12 @@ def validate_flashmimic_config(
     if not isinstance(fm, Mapping):
         raise ValueError("Missing or non-mapping 'flashmimic' section")
     _check_unknown_keys("flashmimic", fm, ALLOWED_FLASHMIMIC_KEYS)
+
+    engine = fm.get("engine")
+    if engine is not None and (not isinstance(engine, str) or engine.strip() not in ALLOWED_ENGINE_NAMES):
+        raise ValueError(
+            f"Unsupported flashmimic.engine={engine!r}; expected one of {sorted(ALLOWED_ENGINE_NAMES)}"
+        )
 
     offsets = fm.get("future_frame_offsets")
     if not isinstance(offsets, (list, tuple)) or len(offsets) != 10:
@@ -494,6 +544,99 @@ def validate_flashmimic_config(
     return dict(fm)
 
 
+def _apply_max_iterations_override(cfg: dict[str, Any], max_iterations: int) -> None:
+    """Apply an explicit ``max_iterations`` budget consistently across algo, engine, and schedules."""
+    if isinstance(max_iterations, bool) or not isinstance(max_iterations, int) or max_iterations < 1:
+        raise ValueError(f"max_iterations must be an integer >= 1, got {max_iterations!r}")
+    max_it = int(max_iterations)
+
+    fm = cfg.get("flashmimic") if isinstance(cfg.get("flashmimic"), dict) else None
+    sched = cfg.get("schedule") if isinstance(cfg.get("schedule"), dict) else None
+    algo = cfg.setdefault("algo", {})
+    ap = algo.get("algo_params") if isinstance(algo.get("algo_params"), dict) else {}
+
+    orig_total_raw = (
+        (sched.get("total_updates") if sched else None)
+        or (fm.get("total_updates") if fm else None)
+        or (fm.get("schedule_steps") if fm else None)
+        or algo.get("max_iterations")
+        or max_it
+    )
+    orig_total = max(1, int(orig_total_raw))
+
+    algo["max_iterations"] = max_it
+    algo["save_interval"] = min(int(algo.get("save_interval", max_it)), max_it)
+
+    if fm is not None:
+        fm["progress_clock"] = "updates"
+        fm["total_updates"] = max_it
+        fm["schedule_steps"] = max_it
+        fm.pop("wall_clock_minutes", None)
+        fm.pop("updates_per_minute", None)
+        if fm.get("swa_clock") == "wall_clock":
+            fm["swa_clock"] = "updates"
+            fm.pop("swa_wall_clock_minutes", None)
+        if isinstance(fm.get("swa_update_steps"), list):
+            fm["swa_update_steps"] = [int(x) for x in fm["swa_update_steps"] if int(x) < max_it]
+
+    if sched is not None:
+        sched["progress_clock"] = "updates"
+        sched["total_updates"] = max_it
+        sched.pop("horizon_seconds", None)
+        if sched.get("swa_clock") == "wall_clock":
+            sched["swa_clock"] = "updates"
+            sched.pop("swa_wall_clock_minutes", None)
+        if isinstance(sched.get("swa_update_steps"), list):
+            sched["swa_update_steps"] = [int(x) for x in sched["swa_update_steps"] if int(x) < max_it]
+
+    if max_it < orig_total:
+        scale = float(max_it) / float(orig_total)
+
+        ent = ap.get("temp_target_entropy_anneal")
+        if isinstance(ent, dict) and "start" in ent and "end" in ent and int(ent["end"]) > max_it:
+            if max_it == 1:
+                ent["start"] = 0
+                ent["end"] = 1
+                if fm is not None:
+                    fm["allow_early_entropy_anneal"] = True
+                if sched is not None:
+                    sched["allow_early_entropy_anneal"] = True
+            else:
+                new_start = min(max_it - 1, max(1, int(round(int(ent["start"]) * scale))))
+                new_end = max(new_start + 1, min(max_it, int(round(int(ent["end"]) * scale))))
+                ent["start"] = new_start
+                ent["end"] = new_end
+            if sched is not None:
+                if "entropy_anneal_start_step" in sched:
+                    sched["entropy_anneal_start_step"] = ent["start"]
+                if "entropy_anneal_end_step" in sched:
+                    sched["entropy_anneal_end_step"] = ent["end"]
+
+        gr = ap.get("gamma_ramp")
+        if isinstance(gr, dict) and "end_iteration" in gr and int(gr["end_iteration"]) > max_it:
+            new_s = min(max_it, max(0, int(round(int(gr.get("start_iteration", 0)) * scale))))
+            new_e = max(new_s, min(max_it, int(round(int(gr["end_iteration"]) * scale))))
+            gr["start_iteration"] = new_s
+            gr["end_iteration"] = new_e
+
+        per_cfg = ap.get("c51_per")
+        if isinstance(per_cfg, dict):
+            for pk in ("alpha_anneal_steps", "beta_anneal_steps"):
+                if pk in per_cfg and per_cfg[pk] is not None and int(per_cfg[pk]) > max_it:
+                    per_cfg[pk] = max(1, int(round(int(per_cfg[pk]) * scale)))
+                    if sched is not None:
+                        sk = f"per_{pk}"
+                        if sk in sched:
+                            sched[sk] = per_cfg[pk]
+
+        acc = ap.get("residual_action_acc_ramp")
+        if isinstance(acc, dict) and "end" in acc and int(acc["end"]) > max_it:
+            new_s = min(max_it, max(0, int(round(int(acc.get("start", 0)) * scale))))
+            new_e = max(new_s, min(max_it, int(round(int(acc["end"]) * scale))))
+            acc["start"] = new_s
+            acc["end"] = new_e
+
+
 def load_config(
     config_path: Path | str | None = None,
     *,
@@ -519,14 +662,16 @@ def load_config(
 
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
         # Full run_config.json document
-        cfg = normalize_config_targets(copy.deepcopy(raw["config"]))
+        cfg = copy.deepcopy(raw["config"])
         for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in cfg:
                 cfg[k] = copy.deepcopy(raw[k])
+        _check_raw_flashmimic_nested_conflicts(cfg)
         _validate_known_structure(cfg)
     elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
         # Standalone full YAML/JSON config
-        cfg = normalize_config_targets(copy.deepcopy(raw))
+        cfg = copy.deepcopy(raw)
+        _check_raw_flashmimic_nested_conflicts(cfg)
         _validate_known_structure(cfg)
     else:
         # Overlay recipe merged onto base.yaml
@@ -565,16 +710,10 @@ def load_config(
         cfg["algo"]["num_envs"] = int(num_envs)
 
     if max_iterations is not None:
-        max_it = int(max_iterations)
-        cfg["algo"]["max_iterations"] = max_it
-        cfg["algo"]["save_interval"] = min(int(cfg["algo"].get("save_interval", max_it)), max_it)
-        lifecycle = cfg.get("training", {}).get("lifecycle")
-        if isinstance(lifecycle, dict):
-            lifecycle.pop("max_iterations", None)
-            lifecycle["checkpoint_iterations"] = [max_it]
+        _apply_max_iterations_override(cfg, max_iterations)
 
     if output_dir is not None:
-        cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
+        cfg.setdefault("training", {})["log_dir"] = str(Path(output_dir).expanduser().resolve())
 
     if "flashmimic" in cfg:
         sha_val = source_core_sha256 or os.environ.get("FLASHMIMIC_SOURCE_CORE_SHA256")

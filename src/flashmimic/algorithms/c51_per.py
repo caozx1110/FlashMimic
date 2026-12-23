@@ -34,30 +34,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-
-try:
-    from omegaconf import DictConfig, OmegaConf
-except ImportError:  # pragma: no cover - local CPU unit test fallback without omegaconf
-    DictConfig = ()  # type: ignore[assignment,misc]
-    OmegaConf = None  # type: ignore[assignment]
-
-try:
-    from unilab.rl.runtime.ipc.replay_pipelines.device import _ring_spans
-except ImportError:  # pragma: no cover - local CPU unit test fallback without unilab
-
-    def _ring_spans(start: int, end: int, capacity: int) -> list[tuple[int, int]]:
-        count = int(end) - int(start)
-        if count <= 0:
-            return []
-        if count >= capacity:
-            return [(0, int(capacity))]
-        off = int(start) % int(capacity)
-        first = min(count, int(capacity) - off)
-        spans = [(off, first)]
-        rem = count - first
-        if rem > 0:
-            spans.append((0, rem))
-        return spans
+from omegaconf import DictConfig, OmegaConf
+from unilab.rl.runtime.ipc.replay_pipelines.device import _ring_spans
 
 
 _ALLOWED_KEYS = frozenset(

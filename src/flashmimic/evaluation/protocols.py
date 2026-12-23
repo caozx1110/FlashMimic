@@ -77,23 +77,6 @@ def tracking_failures(ref_pos, robot_pos, ref_quat, robot_quat):
     return height > ROOT_Z_THRESHOLD_M, tilt > GRAVITY_Z_THRESHOLD
 
 
-def supermimic_root_z(env, command_name="motion"):
-    command = env.command_manager.get_term(command_name)
-    return (command.anchor_pos_w[:, 2] - command.robot_anchor_pos_w[:, 2]).abs() > (
-        ROOT_Z_THRESHOLD_M
-    )
-
-
-def supermimic_gravity_z(env, command_name="motion"):
-    command = env.command_manager.get_term(command_name)
-    return tracking_failures(
-        command.anchor_pos_w,
-        command.robot_anchor_pos_w,
-        command.anchor_quat_w,
-        command.robot_anchor_quat_w,
-    )[1]
-
-
 def strict_failure_terms(
     sim_p: torch.Tensor,
     sim_R: torch.Tensor,
@@ -224,13 +207,10 @@ def _configure_deterministic_eval_env(cfg: Any, *, protocol_label: str) -> dict[
             previous = cfg.env.get(field) or {}
             cfg.env[field] = {name: None for name in previous}
         params = cfg.env.commands.motion.params
-        params.tokenizer_enable_corruption = False
         params.pose_range = {axis: [0.0, 0.0] for axis in ("x", "y", "z", "roll", "pitch", "yaw")}
         params.velocity_range = {axis: [0.0, 0.0] for axis in params.pose_range}
         params.joint_position_range = [0.0, 0.0]
         params.joint_default_position_range = [0.0, 0.0]
-        params.encoder_sample_probs = [1.0, 0.0, 0.0]
-        params.teleop_sample_prob_when_smpl = 0.0
         params.sampling_start_ratio = 0.0
         params.truncate_on_clip_end = True
         cfg.env.commands.motion.resampling_time_range = [1.0e9, 1.0e9]
@@ -250,16 +230,16 @@ def configure_supermimic(cfg):
     with open_dict(cfg):
         cfg.env.terminations = {
             "time_out": {
-                "func": "unilab.tasks.motion_tracking.common.manager_terms.motion_clip_end",
+                "func": "motion_clip_end",
                 "time_out": True,
                 "params": {"command_name": "motion"},
             },
             "supermimic_root_z": {
-                "func": "flashmimic.evaluation.protocols.supermimic_root_z",
+                "func": "supermimic_root_z",
                 "params": {"command_name": "motion"},
             },
             "supermimic_gravity_z": {
-                "func": "flashmimic.evaluation.protocols.supermimic_gravity_z",
+                "func": "supermimic_gravity_z",
                 "params": {"command_name": "motion"},
             },
         }

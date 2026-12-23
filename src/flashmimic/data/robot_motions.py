@@ -33,6 +33,24 @@ TRACKED_BODIES = (
     "right_elbow_link",
     "right_wrist_yaw_link",
 )
+def robot_field_shapes_for_spec(spec: Any) -> dict[str, tuple[int, ...]]:
+    """Return canonical motion-store robot field shapes for a ``RobotSpec`` (G1, T800, ...)."""
+    dof = int(spec.dof)
+    num_bodies = len(spec.bodies)
+    return {
+        "root_pos": (3,),
+        "root_quat": (4,),
+        "root_lin_vel_w": (3,),
+        "root_ang_vel_w": (3,),
+        "joint_pos": (dof,),
+        "joint_vel": (dof,),
+        "body_pos_w": (num_bodies, 3),
+        "body_quat_w": (num_bodies, 4),
+        "body_lin_vel_w": (num_bodies, 3),
+        "body_ang_vel_w": (num_bodies, 3),
+    }
+
+
 ROBOT_FIELD_SHAPES = {
     "root_pos": (3,),
     "root_quat": (4,),

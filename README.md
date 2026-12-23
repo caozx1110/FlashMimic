@@ -8,7 +8,7 @@
 
 **Official Project Page**: [https://flashmimic.caozx.site](https://flashmimic.caozx.site)
 
-**FlashMimic** is a single-GPU, pure model-free whole-body humanoid motion tracking framework built on **UniLab `TorchEnv` (Direct mode)** (`unilab==1.7.0`, `unisim-core==2.11.1`, `mujoco>=4.1.0,<4.3`, `mujoco-warp>=4.1.0,<4.3`). Using pure onboard proprioception with zero motion capture, **FlashMimic (EMA)** reaches **96.52% native strict tracking success on BONES-SEED (129,488 clips)**, **9.61 mm MPJPE-L**, and **60.19 mm root drift** in **1.50 hours on a single H200 GPU** — and scales to full-corpus parity on single **24–48 GB** consumer/workstation GPUs (**RTX 4090 24 GB / 48 GB**, **NVIDIA L40S 45 GB**) in **4.32–5.27 hours** via host-pinned UVA motion tables.
+**FlashMimic** is a single-GPU, pure model-free whole-body humanoid motion tracking framework built on **UniLab `TorchEnv` (Direct mode)** (`unilab==1.7.0`, `unisim-core==2.11.1`, `mujoco>=4.1.0,<4.3`, `mujoco-warp>=4.1.0,<4.3`). Trained on the full BONES-SEED corpus (`129,785` official filtered store entries -> `129,488` usable training clips after excluding 297 ineligible/short clips and 5 documented anomaly clips) with pure onboard proprioception and zero motion capture, **FlashMimic (EMA)** reaches **96.52% native strict tracking success on the full BONES-SEED evaluation corpus**, **9.61 mm MPJPE-L**, and **60.19 mm root drift** in **1.50 hours on a single H200 GPU**, and reaches matching single-GPU `267,840`-update parity on **24–48 GB** GPUs (**RTX 4090 24 GB / 48 GB**, **NVIDIA L40S 45 GB**) in **4.32–5.27 hours** via host-pinned UVA motion tables.
 
 ---
 
@@ -24,11 +24,13 @@
 
 ---
 
-## Verified Single-GPU Results
+## Single-GPU Paper Benchmark Summary
+
+> **Scope & Cohort Notes**: All rows below train on the full BONES-SEED motion library (`129,785` official filtered store clips in `src/flashmimic/data/motion_store.py`, yielding `129,488` usable training clips after removing 297 ineligible/short clips and 5 excluded anomaly clip IDs `[11803, 36340, 101545, 125100, 125101]`). Table 1 and Table 3 report **full BONES-SEED** and **LAFAN1-862** evaluation cohorts (G1 release weight metrics are mirrored in `weights/manifest.json`); Table 2 reports **BONES-dev1013** (`1,013`-clip development intersection cohort built by `flashmimic-prepare-data subset`) for the 24–48 GB UVA hardware-scaling runs alongside the H200 baseline. Per-run training checkpoints and raw telemetry logs are not committed to this code repository.
 
 ### 1. Unitree G1 29-DoF & Terrain Co-Training (`1×H200`, PD-Aligned Protocol, Dual-Seed Mean)
 
-| Model & Weight | Train (`1×H200`) | BONES `Nat` / `Uni` (%) | `MPJPE-L` (mm) / `PCK@50` (%) | `Drift` (mm) | LAFAN Strict / SM (`/862`) | Combined Stress / Terrain | G1 4-Gate (`p50` ms) | ONNX Gate 1 `act` / `phys` |
+| Model & Weight | Train (`1×H200`) | Full BONES `Nat` / `Uni` (%) | `MPJPE-L` (mm) / `PCK@50` (%) | `Drift` (mm) | LAFAN-862 Strict / SM | Combined Stress / Terrain | G1 4-Gate (`p50` ms) | ONNX Gate 1 `act` / `phys` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`FlashMimic` (EMA)** *(default)* | **`1.50 h`** (`269k`) | **`96.52`** / `99.85` | **`9.61`** / `97.72` | **`60.19`** | **`555.0`** / `789.5` | Stress `243.5` | **8/8 pass** (`1.27`) | **`2.09e-6`** / `3.81e-6` |
 | **`FlashMimic-Robust` (SWA)** *(all-weather)* | **`1.50 h`** (`267k`) | `96.09` / `99.85` | `9.95` / `97.50` | `63.57` | `519.7` / `786.7` | Stress **`301.0`** | **8/8 pass** (`1.24`) | `3.22e-6` / `4.77e-6` |
@@ -36,18 +38,18 @@
 | **`FlashMimic-Terrain` (SWA)** *(flat + terrain)* | **`1.50 h`** (`267k`) | `95.90` / `99.85` | `10.12` / — | `65.39` | — / `784.8` | Terrain **`76/76` (`100%`)** | **8/8 pass** (`1.22`) | `1.57e-6` / — |
 | *PartyMimic (PD-aligned)* | `1.50 h` | `96.30` / — | `10.38` / `97.76` | `116.92` | `527.5` / `806.0` | Stress `304.5` | — | — |
 
-### 2. Single-GPU Hardware Scaling (`24–141 GB`, Unitree G1 29-DoF, 1:1 UTD Parity = `267,840` Updates)
+### 2. Single-GPU Hardware Scaling (`24–141 GB`, Unitree G1 29-DoF, Fixed `267,840`-Update Budget)
 
-| Hardware Profile | Preset Config | Motion Table | `num_envs` / `rb` / `UTD` | Peak VRAM | Total Wall Time | Steady Throughput | Eval Summary (EMA) |
+| Hardware Profile | Preset Config | Motion Table | `num_envs` / `rb` / `UTD` | Peak VRAM | Total Wall Time | Steady Throughput | Eval Cohort & Summary (EMA) |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **NVIDIA H200 (141 GB)** | [`configs/g1_default.yaml`](configs/g1_default.yaml) | `cuda` | `6144` / `512` / `2` | GPU-resident | **`1.50 h`** | `~152k FPS` / `49.6 UPS` | BONES-129k `96.52%` Strict, `9.61 mm` MPJPE-L, `8/8` G1 (`1.27 ms`) |
+| **NVIDIA H200 (141 GB)** | [`configs/g1_default.yaml`](configs/g1_default.yaml) | `cuda` | `6144` / `512` / `2` | GPU-resident (`>= 96 GB` GPU) | **`1.50 h`** | `~152k FPS` / `49.6 UPS` | Full BONES `96.52%` Strict, `9.61 mm` MPJPE-L, `8/8` G1 (`1.27 ms`) |
 | **NVIDIA RTX 4090 (48 GB)** | [`configs/g1_rtx4090_48gb.yaml`](configs/g1_rtx4090_48gb.yaml) | `cpu_pinned` (UVA) | `6144` / `384` / `2` | **`41.18 GiB`** | **`4.32 h`** | `54,426 FPS` / `17.72 UPS` | BONES-dev1013 `96.54%` Strict, `7.15 mm` SM MPJPE-L, `8/8` G1 (`1.27 ms`) |
 | **NVIDIA L40S (45 GB)** | [`configs/g1_l40s_45gb.yaml`](configs/g1_l40s_45gb.yaml) | `cpu_pinned` (UVA) | `6144` / `384` / `2` | **`41.29 GiB`** | **`4.62 h`** | `51,104 FPS` / `16.64 UPS` | BONES-dev1013 `96.54%` Strict, `7.14 mm` SM MPJPE-L, `8/8` G1 (`1.19 ms`) |
 | **NVIDIA RTX 4090 (24 GB)** | [`configs/g1_rtx4090_24gb.yaml`](configs/g1_rtx4090_24gb.yaml) | `cpu_pinned` (UVA) | `3072` / `256` / `1` | **`17.54 GiB`** | **`5.27 h`** | `43,852 FPS` / `14.28 UPS` | BONES-dev1013 `96.05%` Strict, `7.19 mm` SM MPJPE-L, `8/8` G1 (`1.21 ms`) |
 
 ### 3. Multi-Robot Transfer: EngineAI T800 (25-DoF, `1×H200`, `1.50 h`, EMA)
 
-| Robot & Preset | Train (`1×H200`) | BONES-129k Strict / SM (%) | `MPJPE-L` (mm) | `Drift` (mm) | Body Ori (`deg`) | LAFAN-862 Strict / SM (%) | CPU MNN Latency | Gate 1 Parity (static / closed-loop) |
+| Robot & Preset | Train (`1×H200`) | Full BONES Strict / SM (%) | `MPJPE-L` (mm) | `Drift` (mm) | Body Ori (`deg`) | LAFAN-862 Strict / SM (%) | CPU MNN Latency | Gate 1 Parity (static / closed-loop) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **EngineAI T800 (25-DoF)** ([`configs/t800_default.yaml`](configs/t800_default.yaml)) | **`1.50 h`** | **`92.41`** / **`99.21`** | **`11.00`** | `92.07` | `3.43°` | `52.82` (`455.3/862`) / `86.85` (`748.7/862`) | **`1.22 ms`** (`p95 1.24 ms`) | `1.22e-6` / `4.02e-6` |
 

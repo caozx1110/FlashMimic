@@ -47,14 +47,11 @@ from flashmimic_contract import (  # noqa: E402
     read_motion_pack_bin,
     write_motion_pack_bin,
 )
-from flashmimic.algorithms.actor_ema import average_actor_states_swa  # noqa: E402
 from flashmimic.algorithms.actors import build_resrms_actor  # noqa: E402
 from flashmimic.algorithms.c51_per import gumbel_topk_resample  # noqa: E402
-from flashmimic.algorithms.checkpoint import (  # noqa: E402
-    export_actor_pack,
-    load_actor_checkpoint,
-)
+from flashmimic.algorithms.checkpoint import load_actor_checkpoint  # noqa: E402
 from flashmimic.config import load_config  # noqa: E402
+from flashmimic.engine.runner import build_swa_actor_state  # noqa: E402
 from flashmimic.evaluation.evaluator import evaluate_policy, run_evaluation_rollout  # noqa: E402
 from flashmimic.evaluation.gmt_metrics import ANKLES, BODY_NAMES, PELVIS  # noqa: E402
 from flashmimic.evaluation.protocols import (  # noqa: E402
@@ -653,21 +650,42 @@ def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_p
     with pytest.raises(RuntimeError, match="non-finite"):
         _verify_onnx_parity(nan_mod, onnx_path, num_samples=2, multi_output=True)
 
-    # 5. sim2sim_mujoco safety-guard loader runs cleanly in an isolated zero-trust subprocess (no torch/unilab).
+    # 5. sim2sim_mujoco safety-guard loader honors YAML flags faithfully in an isolated zero-trust subprocess.
     dep_yaml = tmp_path / "deploy.yaml"
     dep_yaml.write_text(yaml.safe_dump(yaml_default, sort_keys=False), encoding="utf-8")
+    all_false = yaml.safe_load(dep_yaml.read_text(encoding="utf-8"))
+    all_false["flashmimic_decoder"]["safety"]["enable_joint_limit_clamp"] = False
+    all_false["flashmimic_decoder"]["safety"]["enable_torque_guard"] = False
+    all_false["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] = False
+    dep_false = tmp_path / "deploy_all_false.yaml"
+    dep_false.write_text(yaml.safe_dump(all_false, sort_keys=False), encoding="utf-8")
+    omitted_doc = yaml.safe_load(dep_yaml.read_text(encoding="utf-8"))
+    omitted_doc["flashmimic_decoder"]["safety"].pop("enable_joint_limit_clamp", None)
+    omitted_doc["flashmimic_decoder"]["safety"].pop("enable_torque_guard", None)
+    omitted_doc["flashmimic_decoder"]["safety"].pop("use_hw_88nm_hip_pitch_limit", None)
+    dep_omitted = tmp_path / "deploy_omitted.yaml"
+    dep_omitted.write_text(yaml.safe_dump(omitted_doc, sort_keys=False), encoding="utf-8")
     probe = (
         f"import sys; from pathlib import Path; sys.path.insert(0, {str(DEPLOY_DIR)!r}); "
         "import sim2sim_mujoco as s; "
         f"p = Path({str(dep_yaml)!r}); "
+        f"pf = Path({str(dep_false)!r}); "
+        f"po = Path({str(dep_omitted)!r}); "
         "raw_cfg, _, _, _ = s._load_decoder_from_deploy_yaml(p, enable_safety_guards=False); "
         "guard_cfg, _, _, _ = s._load_decoder_from_deploy_yaml(p, enable_safety_guards=True); "
+        "false_cfg, _, _, _ = s._load_decoder_from_deploy_yaml(pf, enable_safety_guards=True); "
+        "omit_cfg, _, _, _ = s._load_decoder_from_deploy_yaml(po, enable_safety_guards=True); "
         "mk_cfg = s.make_guarded_decoder_config(raw_cfg, deploy_yaml=p); "
+        "mk_false = s.make_guarded_decoder_config(raw_cfg, deploy_yaml=pf); "
+        "mk_forced = s.make_guarded_decoder_config(raw_cfg, deploy_yaml=pf, force_regression_guards=True); "
         "assert raw_cfg.enable_joint_limit_clamp is False and raw_cfg.enable_torque_guard is False; "
         "assert guard_cfg.enable_joint_limit_clamp is True and guard_cfg.enable_torque_guard is True; "
         "assert guard_cfg.use_hw_88nm_hip_pitch_limit is True; "
-        "assert mk_cfg.enable_joint_limit_clamp is True and mk_cfg.enable_torque_guard is True; "
-        "assert mk_cfg.use_hw_88nm_hip_pitch_limit is True; "
+        "assert false_cfg.enable_joint_limit_clamp is False and false_cfg.enable_torque_guard is False and false_cfg.use_hw_88nm_hip_pitch_limit is False; "
+        "assert omit_cfg.enable_joint_limit_clamp is False and omit_cfg.enable_torque_guard is False and omit_cfg.use_hw_88nm_hip_pitch_limit is True; "
+        "assert mk_cfg.enable_joint_limit_clamp is True and mk_cfg.enable_torque_guard is True and mk_cfg.use_hw_88nm_hip_pitch_limit is True; "
+        "assert mk_false.enable_joint_limit_clamp is False and mk_false.enable_torque_guard is False and mk_false.use_hw_88nm_hip_pitch_limit is False; "
+        "assert mk_forced.enable_joint_limit_clamp is True and mk_forced.enable_torque_guard is True and mk_forced.use_hw_88nm_hip_pitch_limit is True; "
         "print('SIM2SIM_GUARD_OK')"
     )
     sub = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
@@ -712,23 +730,27 @@ def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_
     )
 
     # Raw arithmetic average without re-projection shrinks UnitLinear row norms strictly < 1.0.
-    unproj = average_actor_states_swa([a1.state_dict(), a2.state_dict()], reproject_hyperspherical=False)
+    unproj, _ = build_swa_actor_state([a1.state_dict(), a2.state_dict()], reproject_unit_linear=False)
     unproj_norms = torch.linalg.vector_norm(unproj["in_proj.w.weight"], ord=2, dim=-1)
     assert float(unproj_norms.mean()) < 0.85
 
-    # Default SWA re-projects all UnitLinear rows back onto unit sphere (both without & with actor template).
-    for swa_sd in (
-        average_actor_states_swa([a1.state_dict(), a2.state_dict()]),
-        average_actor_states_swa([a1.state_dict(), a2.state_dict()], actor=a1),
-    ):
-        unit_keys = [k for k in swa_sd if k.endswith(".w.weight")]
-        assert len(unit_keys) > 0
-        for key in unit_keys:
-            norms = torch.linalg.vector_norm(swa_sd[key], ord=2, dim=-1)
-            torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0.0)
+    # Default SWA re-projects all UnitLinear rows back onto unit sphere using the actor template.
+    swa_sd, proj_delta = build_swa_actor_state(
+        [a1.state_dict(), a2.state_dict()], actor_template=a1, reproject_unit_linear=True
+    )
+    assert proj_delta > 0.0
+    unit_keys = [k for k in swa_sd if k.endswith(".w.weight")]
+    assert len(unit_keys) > 0
+    for key in unit_keys:
+        norms = torch.linalg.vector_norm(swa_sd[key], ord=2, dim=-1)
+        torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0.0)
 
-    # export_actor_pack must label raw actor "raw" (NEVER "ema") when EMA is absent,
-    # and fail loudly when obs_normalization=True but obs_normalizer stats are missing.
+    # Checkpoint loading must fail loudly when obs_normalizer is missing under obs_normalization=True,
+    # and when embedded config is missing.
+    base_cfg = load_config("configs/g1_default.yaml")
+    base_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+    )
     obs_norm_sd = {
         "_mean": torch.zeros(1, 96, dtype=torch.float32),
         "_std": torch.ones(1, 96, dtype=torch.float32),
@@ -747,28 +769,24 @@ def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_
             "critic": {},
             "obs_normalizer": obs_norm_sd,
             "actor_semantics": semantics,
+            "portable_run_config": {"config": base_cfg},
             "update_count": 500,
         },
         raw_ckpt,
     )
-    out_raw_pack = tmp_path / "exported_raw.pt"
-    info = export_actor_pack(raw_ckpt, out_raw_pack)
-    assert info["method"] == "raw"
-    loaded_raw = load_actor_checkpoint(out_raw_pack, device="cpu")
-    assert loaded_raw.metadata["method"] == "raw"
+    loaded_raw = load_actor_checkpoint(raw_ckpt, device="cpu")
+    assert loaded_raw.deterministic_action(torch.zeros(2, 96)).shape == (2, 12)
 
-    # Missing obs_normalizer when obs_normalization=True must fail loudly in both load and export!
     missing_norm_ckpt = tmp_path / "missing_norm.pt"
     torch.save(
         {
             "actor": a1.state_dict(),
             "critic": {},
             "actor_semantics": semantics,
+            "portable_run_config": {"config": base_cfg},
             "update_count": 500,
         },
         missing_norm_ckpt,
     )
     with pytest.raises(ValueError, match="obs_normalizer"):
         load_actor_checkpoint(missing_norm_ckpt, device="cpu")
-    with pytest.raises(ValueError, match="obs_normalizer"):
-        export_actor_pack(missing_norm_ckpt, tmp_path / "should_fail.pt")

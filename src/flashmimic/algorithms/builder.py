@@ -43,8 +43,6 @@ def apply_configured_critic_expansion(
             temperature_lr=temp_lr,
             temperature_lr_end=temp_lr_end,
         )
-    if getattr(learner, "critic_config", None) is not None:
-        return
     from .value_heads import apply_critic_expansion
 
     apply_critic_expansion(learner, _algo_param(algo_cfg, "critic_expansion", 4))

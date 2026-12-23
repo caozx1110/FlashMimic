@@ -5,53 +5,12 @@ mode the sampled batch precedes the physics step, and the ring publish follows
 both streams. No concurrent reads of a writing replay slot or updating actor.
 """
 
-from copy import deepcopy
 import math
 import time
 
 import torch
 
 from flashmimic.robots import from_cfg
-
-
-def learner_config(source, seed, steps, lr_scale=1.0, actor_update_every=1):
-    if seed not in (42, 43) or steps <= 2000 or actor_update_every not in (1, 2):
-        raise ValueError("seed, schedule, or actor_update_every")
-    cfg = deepcopy(source["config"])
-    algo = cfg["algo"]
-    ap = algo["algo_params"]
-    if (
-        algo["gamma"],
-        algo["tau"],
-        algo["batch_size"],
-        algo["replay_buffer_n"],
-        ap["n_step"],
-        ap["vector_c51"]["num_channels"],
-        ap["actor_update_every"],
-    ) != (0.96, 0.02, 12288, 512, 3, 4, 1):
-        raise ValueError("Standard FlashMimic training configuration required")
-    algo.update(seed=seed, max_iterations=steps)
-    ap["actor_update_every"] = int(actor_update_every)
-    if actor_update_every > 1 and ap.get("actor_ema_half_lives"):
-        ap["actor_ema_half_lives"] = [
-            max(1, int(round(h / actor_update_every))) for h in ap["actor_ema_half_lives"]
-        ]
-    ap["learning_rate_decay_steps"] = steps
-    ap["gamma_ramp"].update(start_iteration=steps // 2, end_iteration=steps)
-    actor_steps = max(1, steps // int(actor_update_every))
-    ap["temp_target_entropy_anneal"].update(
-        start=round(0.55 * actor_steps), end=round(0.94 * actor_steps)
-    )
-    ap["c51_per"]["beta_anneal_steps"] = steps
-    ap["replay_batch_transform"]["kwargs"]["seed"] = 147009 + seed - 42
-    ap["residual_action_acc_ramp"].update(start=round(0.75 * steps), end=steps)
-    if lr_scale != 1.0:
-        for key in ("actor_lr", "critic_lr"):
-            algo[key] = float(algo[key]) * float(lr_scale)
-        for key in ("learning_rate_init", "learning_rate_peak", "learning_rate_end"):
-            if key in ap and ap[key] is not None:
-                ap[key] = float(ap[key]) * float(lr_scale)
-    return cfg
 
 
 def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None):

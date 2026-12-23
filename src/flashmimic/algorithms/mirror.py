@@ -14,7 +14,7 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, RobotSpec, robot_spec
+from flashmimic.robots import REGISTERED_ROBOT_SPECS, RobotSpec
 from flashmimic.robots.base import mirror_symmetric_joint_bounds
 from flashmimic.tasks.constants import support_feature_groups
 
@@ -144,8 +144,12 @@ class _Layout:
             self.sign += signs
 
 
-def _func_name(func: str) -> str:
-    return func.rsplit(".", 1)[-1].rsplit(":", 1)[-1]
+def _validate_term_id(func: str) -> str:
+    if not isinstance(func, str) or not func or "." in func or ":" in func:
+        raise ValueError(
+            f"Replay mirror requires canonical short observation term ID (no dotted paths), got {func!r}"
+        )
+    return func
 
 
 def _build_mirror_layout(
@@ -163,7 +167,7 @@ def _build_mirror_layout(
     jp, js = joint_mirror(joint_names, spec=spec)
     layout = _Layout()
     for func, history in terms:
-        name = _func_name(func)
+        name = _validate_term_id(func)
         for _ in range(max(1, int(history))):
             if name in ("sonic_base_ang_vel",):
                 layout.block(PSEUDO)
@@ -218,31 +222,6 @@ def _build_mirror_layout(
             else:
                 raise ValueError(f"Replay mirror has no rule for observation term {func}")
     return layout.perm, layout.sign, layout.joint_pos_starts
-
-
-def build_mirror(
-    terms: Sequence[tuple[str, int]],
-    *,
-    joint_names: Sequence[str],
-    body_names: Sequence[str],
-    future_frames: int,
-    support_body_names: Sequence[str] | None = None,
-    support_include_log_force: bool = False,
-    spec: RobotSpec | None = None,
-    height_scan_grid: tuple[int, int] = (11, 11),
-) -> tuple[list[int], list[float]]:
-    """Build signed permutation for an observation group in frame-major history order."""
-    perm, sign, _ = _build_mirror_layout(
-        terms,
-        joint_names=joint_names,
-        body_names=body_names,
-        future_frames=future_frames,
-        support_body_names=support_body_names,
-        support_include_log_force=support_include_log_force,
-        spec=spec,
-        height_scan_grid=height_scan_grid,
-    )
-    return perm, sign
 
 
 def apply_mirror(x: torch.Tensor, perm: torch.Tensor, sign: torch.Tensor) -> torch.Tensor:
@@ -492,35 +471,3 @@ class ReplayMirrorTransform:
             print(f"[MirrorFuse] first batch: {self.fused_fields} fused fields{audit}", flush=True)
         self.calls += 1
         return out
-
-
-def transform_spec(config: dict) -> dict:
-    """Derive mirror transform config from a resolved run config."""
-    observations = config["env"]["observations"]
-    command = config["env"]["commands"]["motion"]["params"]
-
-    def terms(group):
-        return [
-            (term["func"], term.get("history_length", 1))
-            for term in observations[group]["terms"].values()
-        ]
-
-    support = observations["critic"]["terms"].get("body_support", {}).get("params", {})
-    support_layout = (
-        {"support_body_names": support["body_names"]} if "ground_geom_names" in support else {}
-    )
-    if support.get("include_log_force", False):
-        support_layout["support_include_log_force"] = True
-    return {
-        "builder": "flashmimic.algorithms.mirror:ReplayMirrorTransform",
-        "kwargs": {
-            "probability": 0.5,
-            "actor_terms": terms("actor"),
-            "critic_terms": terms("critic"),
-            "joint_names": list(robot_spec(command.get("robot", G1.name)).policy),
-            "body_names": command["body_names"],
-            "future_frames": int(command["num_future_frames"]),
-            "seed": int(config["algo"]["seed"]) + 147000,
-            **support_layout,
-        },
-    }
