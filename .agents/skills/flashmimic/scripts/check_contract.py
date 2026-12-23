@@ -1022,12 +1022,55 @@ def check_config(
         tname_s = training_doc["task_name"]
         if tname_s in _CANONICAL_TASK_ROBOTS and not allow_custom_robot:
             robot_sources.append((f"training.task_name({tname_s})", _CANONICAL_TASK_ROBOTS[tname_s]))
-    if not allow_custom_robot and isinstance(jp_for_rob, Mapping) and isinstance(jp_for_rob.get("actuator_names"), list):
-        act_len = len(jp_for_rob["actuator_names"])
-        if act_len == 29:
-            robot_sources.append(("env.actions.joint_pos.actuator_names(29)", "g1_29dof"))
-        elif act_len == 25:
-            robot_sources.append(("env.actions.joint_pos.actuator_names(25)", "engineai_t800_25dof"))
+    if not allow_custom_robot and isinstance(jp_for_rob, Mapping) and jp_for_rob.get("actuator_names") is not None:
+        raw_act_names = jp_for_rob["actuator_names"]
+        if (
+            not isinstance(raw_act_names, (list, tuple))
+            or not raw_act_names
+            or not all(isinstance(n, str) and n for n in raw_act_names)
+        ):
+            errors.append(
+                f"env.actions.joint_pos.actuator_names must be a non-empty list of joint names, got {raw_act_names!r}"
+            )
+        else:
+            matched_robot: str | None = None
+            try:
+                from flashmimic.robots import REGISTERED_ROBOT_SPECS
+
+                matched = [spec.name for spec in REGISTERED_ROBOT_SPECS if tuple(raw_act_names) == spec.joints]
+                if len(matched) == 1:
+                    matched_robot = matched[0]
+            except ImportError:
+                _g1_joints = (
+                    "left_hip_pitch_joint", "left_hip_roll_joint", "left_hip_yaw_joint",
+                    "left_knee_joint", "left_ankle_pitch_joint", "left_ankle_roll_joint",
+                    "right_hip_pitch_joint", "right_hip_roll_joint", "right_hip_yaw_joint",
+                    "right_knee_joint", "right_ankle_pitch_joint", "right_ankle_roll_joint",
+                    "waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint",
+                    "left_shoulder_pitch_joint", "left_shoulder_roll_joint", "left_shoulder_yaw_joint",
+                    "left_elbow_joint", "left_wrist_roll_joint", "left_wrist_pitch_joint", "left_wrist_yaw_joint",
+                    "right_shoulder_pitch_joint", "right_shoulder_roll_joint", "right_shoulder_yaw_joint",
+                    "right_elbow_joint", "right_wrist_roll_joint", "right_wrist_pitch_joint", "right_wrist_yaw_joint",
+                )
+                _t800_joints = (
+                    "J00_HIP_PITCH_L", "J01_HIP_ROLL_L", "J02_HIP_YAW_L", "J03_KNEE_PITCH_L",
+                    "J04_ANKLE_PITCH_L", "J05_ANKLE_ROLL_L", "J06_HIP_PITCH_R", "J07_HIP_ROLL_R",
+                    "J08_HIP_YAW_R", "J09_KNEE_PITCH_R", "J10_ANKLE_PITCH_R", "J11_ANKLE_ROLL_R",
+                    "J12_TORSO_YAW", "J13_SHOULDER_PITCH_L", "J14_SHOULDER_ROLL_L", "J15_SHOULDER_YAW_L",
+                    "J16_ELBOW_PITCH_L", "J17_ELBOW_YAW_L", "J18_SHOULDER_PITCH_R", "J19_SHOULDER_ROLL_R",
+                    "J20_SHOULDER_YAW_R", "J21_ELBOW_PITCH_R", "J22_ELBOW_YAW_R", "J23_HEAD_PITCH", "J24_HEAD_YAW",
+                )
+                if tuple(raw_act_names) == _g1_joints:
+                    matched_robot = "g1_29dof"
+                elif tuple(raw_act_names) == _t800_joints:
+                    matched_robot = "engineai_t800_25dof"
+            if matched_robot is not None:
+                robot_sources.append(("env.actions.joint_pos.actuator_names", matched_robot))
+            else:
+                errors.append(
+                    "env.actions.joint_pos.actuator_names does not match any registered robot's "
+                    f"canonical joint order ({len(raw_act_names)} entries)"
+                )
 
     distinct_robots = {rob for _, rob in robot_sources}
     if len(distinct_robots) > 1:

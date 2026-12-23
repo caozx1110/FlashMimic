@@ -30,6 +30,7 @@ from flashmimic.config_schema import (
     CANONICAL_TASK_NAMES,
     VALID_TRITON_N_STEPS,
     check_explicit_motion_param_conflicts,
+    normalize_joint_pos_scale,
     reconcile_robot_and_task_declarations,
     validate_dotted_targets,
 )
@@ -242,6 +243,7 @@ def validate_config_structure(
         extra_robot_sources=extra_robot_sources,
         require_identifiable=require_checkpoint_schema,
     )
+    normalize_joint_pos_scale(cfg, robot_name)
     if require_checkpoint_schema:
         env_blk = cfg.get("env")
         if not isinstance(env_blk, Mapping):

@@ -203,6 +203,7 @@ def load_actor_and_config(
 ) -> tuple[nn.Module, nn.Module, dict[str, Any], dict[str, Any]]:
     """Load either a portable actor-pack OR a full FlashSAC learner checkpoint strictly."""
     from flashmimic.algorithms.checkpoint import load_actor_checkpoint
+    from flashmimic.config_schema import normalize_joint_pos_scale
     from flashmimic.robots import from_cfg
 
     restored = load_actor_checkpoint(
@@ -216,6 +217,22 @@ def load_actor_and_config(
         raise ValueError(
             f"G1 ONNX export requires g1_29dof config, got robot={robot_spec.name!r}"
         )
+    jp_cfg = restored.config.get("env", {}).get("actions", {}).get("joint_pos", {})
+    act_names = jp_cfg.get("actuator_names") if isinstance(jp_cfg, Mapping) else None
+    if act_names is not None and tuple(act_names) != tuple(SONIC_JOINT_ORDER):
+        raise ValueError(
+            "G1 ONNX export refuses non-canonical env.actions.joint_pos.actuator_names order"
+        )
+    declared_scale = normalize_joint_pos_scale(restored.config, robot_spec.name)
+    if declared_scale is not None:
+        for jname, sc, canon in zip(
+            SONIC_JOINT_ORDER, declared_scale, SONIC_ACTION_SCALE_SDK, strict=True
+        ):
+            if not math.isclose(float(sc), float(canon), rel_tol=1e-4, abs_tol=1e-5):
+                raise ValueError(
+                    f"G1 ONNX export refuses mismatched env.actions.joint_pos.scale[{jname!r}]="
+                    f"{sc:.8g} != canonical G1 scale {float(canon):.8g}"
+                )
     semantics = restored.metadata["actor_semantics"]
     if int(semantics["obs_dim"]) != ACTOR_OBS_DIM or int(semantics["action_dim"]) != SONIC_ACTION_DIM:
         raise ValueError(

@@ -667,6 +667,68 @@ def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(t
     with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
         exporter.load_actor_and_config(valid_dual_ckpt, explicit_t800_cfg_path)
 
+    # 9. Swapped actuator order and altered per-joint action scale in EITHER portable OR primary
+    #    config MUST be rejected both without and with an explicit valid config_path, and
+    #    export_onnx MUST refuse mismatched per-joint scales even when both copies agree.
+    def _swap_hip_order(c: dict) -> None:
+        names = list(c["env"]["actions"]["joint_pos"]["actuator_names"])
+        names[0], names[1] = names[1], names[0]
+        c["env"]["actions"]["joint_pos"]["actuator_names"] = names
+
+    def _double_hip_pitch_scale(c: dict) -> None:
+        sc = dict(c["env"]["actions"]["joint_pos"]["scale"])
+        sc["left_hip_pitch_joint"] = float(sc["left_hip_pitch_joint"]) * 2.0
+        c["env"]["actions"]["joint_pos"]["scale"] = sc
+
+    action_contract_cases = [
+        ("swap_order_portable", good_g1_cfg, _mut_portable(_swap_hip_order), "canonical joint order"),
+        ("swap_order_primary", _mut_portable(_swap_hip_order), good_g1_cfg, "canonical joint order"),
+        ("double_scale_portable", good_g1_cfg, _mut_portable(_double_hip_pitch_scale), "left_hip_pitch_joint"),
+        ("double_scale_primary", _mut_portable(_double_hip_pitch_scale), good_g1_cfg, "left_hip_pitch_joint"),
+    ]
+    for label, prim_cfg, port_cfg, msg_re in action_contract_cases:
+        ap_pt = tmp_path / f"{label}.pt"
+        torch.save(
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "robot": "g1_29dof",
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "config": prim_cfg,
+                "portable_run_config": {"robot": "g1_29dof", "config": port_cfg},
+            },
+            ap_pt,
+        )
+        for cfg_arg in (None, explicit_valid_cfg_path):
+            with pytest.raises(ValueError, match=msg_re):
+                load_actor_checkpoint(ap_pt, config_path=cfg_arg, device="cpu")
+            with pytest.raises(ValueError, match=msg_re):
+                exporter.load_actor_and_config(ap_pt, cfg_arg)
+
+    # Even if BOTH copies share a doubled per-joint scale, explicit canonical config_path and
+    # G1 ONNX export must both reject the scale mismatch (never silently emit canonical 0.35066).
+    both_scaled_cfg = _mut_portable(_double_hip_pitch_scale)
+    both_scaled_pt = tmp_path / "both_doubled_scale.pt"
+    torch.save(
+        {
+            "schema": ACTOR_PACK_SCHEMA,
+            "robot": "g1_29dof",
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+            "config": both_scaled_cfg,
+            "portable_run_config": {"robot": "g1_29dof", "config": both_scaled_cfg},
+        },
+        both_scaled_pt,
+    )
+    with pytest.raises(ValueError, match="left_hip_pitch_joint"):
+        load_actor_checkpoint(both_scaled_pt, config_path=explicit_valid_cfg_path, device="cpu")
+    with pytest.raises(ValueError, match="canonical G1 scale"):
+        exporter.load_actor_and_config(both_scaled_pt, None)
+    with pytest.raises(ValueError, match="left_hip_pitch_joint"):
+        exporter.load_actor_and_config(both_scaled_pt, explicit_valid_cfg_path)
+
 
 def test_full_learner_checkpoint_save_reload_eval_and_export_end_to_end(tmp_path: Path) -> None:
     """Save full SonicFlashSACLearner state + sanitized sibling config.json -> reload in eval & export."""

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,7 +31,8 @@ from flashmimic.config import (
     validate_canonical_identifiers,
     validate_config_structure,
 )
-from flashmimic.robots import from_cfg
+from flashmimic.config_schema import normalize_joint_pos_scale
+from flashmimic.robots import from_cfg, robot_spec
 from flashmimic.utils import sha256_file
 
 ACTOR_PACK_SCHEMA = "flashmimic.actor-pack.v1"
@@ -190,6 +192,38 @@ def _load_checkpoint_config_file(
     return cfg
 
 
+def _assert_action_scales_agree(
+    lhs: Mapping[str, Any],
+    lhs_robot: str,
+    rhs: Mapping[str, Any],
+    rhs_robot: str,
+    *,
+    lhs_label: str,
+    rhs_label: str,
+) -> None:
+    if lhs_robot != rhs_robot:
+        raise ValueError(
+            f"Conflicting checkpoint configs: {lhs_label} robot={lhs_robot!r} vs "
+            f"{rhs_label} robot={rhs_robot!r}"
+        )
+    s1 = normalize_joint_pos_scale(lhs, lhs_robot)
+    s2 = normalize_joint_pos_scale(rhs, rhs_robot)
+    if (s1 is None) != (s2 is None):
+        raise ValueError(
+            f"Conflicting checkpoint configs at env.actions.joint_pos.scale: "
+            f"{lhs_label}={'present' if s1 is not None else 'absent'} vs "
+            f"{rhs_label}={'present' if s2 is not None else 'absent'}"
+        )
+    if s1 is not None and s2 is not None:
+        joints = robot_spec(lhs_robot).joints
+        for jname, v1, v2 in zip(joints, s1, s2, strict=True):
+            if not math.isclose(v1, v2, rel_tol=1e-6, abs_tol=1e-7):
+                raise ValueError(
+                    f"Conflicting checkpoint configs at env.actions.joint_pos.scale[{jname!r}]: "
+                    f"{lhs_label}={v1:.8g} vs {rhs_label}={v2:.8g}"
+                )
+
+
 def _assert_embedded_configs_agree(
     primary: Mapping[str, Any],
     primary_robot: str,
@@ -216,6 +250,7 @@ def _assert_embedded_configs_agree(
         ("algo", "obs_normalization"),
         ("algo", "algo_params", "actor_config", "builder"),
         ("algo", "algo_params", "actor_config", "kwargs"),
+        ("env", "actions", "joint_pos", "actuator_names"),
         ("env", "actions", "joint_pos", "normalized_action_mode"),
         ("env", "actions", "joint_pos", "normalized_action_gain"),
         ("env", "actions", "joint_pos", "normalized_action_gain_max"),
@@ -236,6 +271,14 @@ def _assert_embedded_configs_agree(
                 f"Conflicting embedded checkpoint configs at {dotted}: "
                 f"primary={v1!r} vs portable_run_config={v2!r}"
             )
+    _assert_action_scales_agree(
+        primary,
+        primary_robot,
+        portable,
+        portable_robot,
+        lhs_label="primary",
+        rhs_label="portable_run_config",
+    )
 
 
 def _extract_config_from_checkpoint(
@@ -296,7 +339,22 @@ def _extract_config_from_checkpoint(
             explicit_robot_sources["checkpoint.config.robot"] = primary_robot
         if portable_robot is not None:
             explicit_robot_sources["checkpoint.portable_run_config.config.robot"] = portable_robot
-        return _load_checkpoint_config_file(config_path, extra_robot_sources=explicit_robot_sources)
+        explicit_cfg = _load_checkpoint_config_file(
+            config_path, extra_robot_sources=explicit_robot_sources
+        )
+        explicit_robot = str(explicit_cfg["flashmimic"]["robot"])
+        ref_cfg = primary_cfg if primary_cfg is not None else portable_cfg
+        ref_robot = primary_robot if primary_robot is not None else portable_robot
+        if ref_cfg is not None and ref_robot is not None:
+            _assert_action_scales_agree(
+                ref_cfg,
+                ref_robot,
+                explicit_cfg,
+                explicit_robot,
+                lhs_label="embedded",
+                rhs_label="explicit config_path",
+            )
+        return explicit_cfg
 
     if primary_cfg is not None:
         return primary_cfg

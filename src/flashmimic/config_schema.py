@@ -6,6 +6,7 @@ import ast
 from collections.abc import Mapping
 import importlib
 import importlib.util
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -379,10 +380,23 @@ def reconcile_robot_and_task_declarations(
             if jp.get("robot") is not None:
                 _add_robot("env.actions.joint_pos.robot", jp["robot"])
             act_names = jp.get("actuator_names")
-            if isinstance(act_names, (list, tuple)) and act_names:
+            if act_names is not None:
+                if (
+                    not isinstance(act_names, (list, tuple))
+                    or not act_names
+                    or not all(isinstance(n, str) and n for n in act_names)
+                ):
+                    raise ValueError(
+                        "env.actions.joint_pos.actuator_names must be a non-empty list of joint names, "
+                        f"got {act_names!r}"
+                    )
                 matched = [spec.name for spec in REGISTERED_ROBOT_SPECS if tuple(act_names) == spec.joints]
-                if len(matched) == 1:
-                    sources.append(("env.actions.joint_pos.actuator_names", matched[0]))
+                if len(matched) != 1:
+                    raise ValueError(
+                        "env.actions.joint_pos.actuator_names does not match any registered robot's "
+                        f"canonical joint order ({len(act_names)} entries)"
+                    )
+                sources.append(("env.actions.joint_pos.actuator_names", matched[0]))
         cmds = env_blk.get("commands")
         mot = cmds.get("motion") if isinstance(cmds, Mapping) else None
         mp = mot.get("params") if isinstance(mot, Mapping) else None
@@ -400,3 +414,63 @@ def reconcile_robot_and_task_declarations(
             )
         return "g1_29dof"
     return sources[0][1]
+
+
+def normalize_joint_pos_scale(
+    cfg: Mapping[str, Any],
+    robot_name: str,
+) -> tuple[float, ...] | None:
+    """Normalize env.actions.joint_pos.scale into canonical robot joint order as finite positive floats."""
+    from flashmimic.robots import robot_spec
+
+    env_blk = cfg.get("env")
+    if not isinstance(env_blk, Mapping):
+        return None
+    acts = env_blk.get("actions")
+    jp = acts.get("joint_pos") if isinstance(acts, Mapping) else None
+    if not isinstance(jp, Mapping) or "scale" not in jp or jp["scale"] is None:
+        return None
+
+    spec = robot_spec(robot_name)
+    raw_scale = jp["scale"]
+
+    def _checked_float(val: Any, label: str) -> float:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"{label} must be a finite positive float, got {val!r}")
+        fval = float(val)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"{label} must be finite and > 0, got {val!r}")
+        return fval
+
+    if isinstance(raw_scale, Mapping):
+        expected = set(spec.joints)
+        actual = set(raw_scale.keys())
+        missing = sorted(expected - actual)
+        unknown = sorted(actual - expected)
+        if missing or unknown:
+            raise ValueError(
+                f"env.actions.joint_pos.scale keys mismatch for robot {spec.name!r} "
+                f"(missing={missing[:5]}, unknown={unknown[:5]})"
+            )
+        return tuple(
+            _checked_float(raw_scale[j], f"env.actions.joint_pos.scale[{j!r}]") for j in spec.joints
+        )
+
+    if isinstance(raw_scale, (list, tuple)):
+        if len(raw_scale) != spec.dof:
+            raise ValueError(
+                f"env.actions.joint_pos.scale length {len(raw_scale)} != robot {spec.name!r} dof {spec.dof}"
+            )
+        act_names = jp.get("actuator_names")
+        if act_names is not None and (
+            not isinstance(act_names, (list, tuple)) or tuple(act_names) != spec.joints
+        ):
+            raise ValueError(
+                f"env.actions.joint_pos.actuator_names does not match RobotSpec {spec.name!r} canonical order"
+            )
+        return tuple(
+            _checked_float(v, f"env.actions.joint_pos.scale[{idx}]") for idx, v in enumerate(raw_scale)
+        )
+
+    scalar = _checked_float(raw_scale, "env.actions.joint_pos.scale")
+    return tuple(scalar for _ in spec.joints)
