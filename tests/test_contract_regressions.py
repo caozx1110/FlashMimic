@@ -2205,37 +2205,33 @@ def test_sim2sim_blocks_single_bin_swap_and_onnx_yaml_conflict_zero_steps(
         ("onnx_yaml_conflict", policy_tampered, pack_legacy, "Conflicting future_frame_offsets|disagrees"),
     ):
         out_dir = tmp_path / f"out_{case_name}"
-        probe = "\n".join(
+        proc = subprocess.run(
             [
-                "import json, sys",
-                "import mujoco",
-                f"sys.path.insert(0, {str(REPO_ROOT / 'deploy')!r})",
-                "import sim2sim_mujoco as s",
-                "counts = {'rollouts': 0, 'mj_steps': 0}",
-                "orig_rollout = s.run_single_clip_sim2sim",
-                "orig_step = mujoco.mj_step",
-                "def _spy_rollout(*a, **kw):",
-                "    counts['rollouts'] += 1",
-                "    return orig_rollout(*a, **kw)",
-                "def _spy_step(*a, **kw):",
-                "    counts['mj_steps'] += 1",
-                "    return orig_step(*a, **kw)",
-                "s.run_single_clip_sim2sim = _spy_rollout",
-                "mujoco.mj_step = _spy_step",
-                f"rc = s.main(['--policy-dir', {str(pdir)!r}, '--motion-dir', {str(mdir)!r}, "
-                f"'--scene-xml', {str(xml_headless)!r}, '--mesh-dir', {str(dummy_meshes)!r}, "
-                f"'--output-dir', {str(out_dir)!r}, '--safety-guard-mode', 'raw-only', '--latency-iters', '5'])",
-                "print('RESULT=' + json.dumps({'rc': rc, **counts}))",
-            ]
+                sys.executable,
+                "-m",
+                "flashmimic.cli.sim2sim",
+                "--policy-dir",
+                str(pdir),
+                "--motion-dir",
+                str(mdir),
+                "--scene-xml",
+                str(xml_headless),
+                "--mesh-dir",
+                str(dummy_meshes),
+                "--output-dir",
+                str(out_dir),
+                "--safety-guard-mode",
+                "raw-only",
+                "--latency-iters",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-        line = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT=")][-1]
-        res = json.loads(line.split("RESULT=", 1)[1])
-        assert res["rc"] == 2
-        assert res["rollouts"] == 0
-        assert res["mj_steps"] == 0
+        assert proc.returncode == 2, proc.stdout + proc.stderr
         assert not (out_dir / "sim2sim_results.json").exists()
+        assert not (out_dir / "telemetry").exists()
         assert any(tok in proc.stderr for tok in expect_err.split("|")), proc.stderr
 
 

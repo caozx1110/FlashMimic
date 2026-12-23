@@ -532,6 +532,81 @@ def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(t
     with pytest.raises(ValueError, match="identifiable robot|missing required"):
         exporter.load_actor_and_config(sib_empty_ckpt, None)
 
+    # 7. Valid primary `config` paired with ANY defective `portable_run_config.config`
+    #    (plus malformed primary `config` missing 'env' paired with valid portable) MUST fail in both loaders!
+    def _mut_portable(fn):
+        c = json.loads(json.dumps(good_g1_cfg))
+        fn(c)
+        return c
+
+    dual_cases = [
+        (
+            "dual_portable_robot_t800",
+            good_g1_cfg,
+            _mut_portable(lambda c: c["flashmimic"].__setitem__("robot", "engineai_t800_25dof")),
+            "Conflicting robot/task declarations",
+        ),
+        (
+            "dual_portable_task_t800",
+            good_g1_cfg,
+            _mut_portable(lambda c: c["training"].__setitem__("task_name", "FlashMimicDirectT800Tracking")),
+            "Conflicting robot/task declarations",
+        ),
+        (
+            "dual_portable_trace_dir",
+            good_g1_cfg,
+            _mut_portable(lambda c: c["training"].__setitem__("trace_output_dir", None)),
+            "trace_output_dir",
+        ),
+        (
+            "dual_portable_unknown_training_key",
+            good_g1_cfg,
+            _mut_portable(lambda c: c["training"].__setitem__("unknown_training_key", True)),
+            "unknown_training_key",
+        ),
+        (
+            "dual_portable_storage_conflict",
+            good_g1_cfg,
+            _mut_portable(
+                lambda c: (
+                    c["flashmimic"].__setitem__("motion_table_storage", "cpu_pinned"),
+                    c["env"]["commands"]["motion"]["params"].__setitem__("motion_table_storage", "cuda"),
+                )
+            ),
+            "Conflicting motion_table_storage",
+        ),
+        (
+            "dual_portable_empty_env",
+            good_g1_cfg,
+            {"env": {}},
+            "identifiable robot|missing required",
+        ),
+        (
+            "dual_malformed_primary_missing_env",
+            {"algo": {"obs_normalization": True}},
+            good_g1_cfg,
+            "malformed embedded 'config'",
+        ),
+    ]
+    for label, prim_cfg, port_cfg, msg_re in dual_cases:
+        dp = tmp_path / f"{label}.pt"
+        torch.save(
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "robot": "g1_29dof",
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "config": prim_cfg,
+                "portable_run_config": {"robot": "g1_29dof", "config": port_cfg},
+            },
+            dp,
+        )
+        with pytest.raises(ValueError, match=msg_re):
+            load_actor_checkpoint(dp, device="cpu")
+        with pytest.raises(ValueError, match=msg_re):
+            exporter.load_actor_and_config(dp, None)
+
 
 def test_full_learner_checkpoint_save_reload_eval_and_export_end_to_end(tmp_path: Path) -> None:
     """Save full SonicFlashSACLearner state + sanitized sibling config.json -> reload in eval & export."""

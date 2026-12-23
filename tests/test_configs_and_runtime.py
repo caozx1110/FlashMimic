@@ -490,6 +490,33 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
         )
         assert proc.returncode == 1, f"check_contract.py failed to reject {label}: {proc.stdout} {proc.stderr}"
 
+    # Wrapper robot conflict must fail in validate_training_config & load_training_config BOTH with and without base_config!
+    from flashmimic.engine.runner import load_training_config
+
+    resolved_g1 = load_config("configs/g1_default.yaml")
+    bad_wrapper = {
+        "schema": "flashmimic.run-config",
+        "robot": "engineai_t800_25dof",
+        "config": resolved_g1,
+    }
+    bad_wrapper_p = tmp_path / "bad_wrapper_robot.json"
+    bad_wrapper_p.write_text(json.dumps(bad_wrapper), encoding="utf-8")
+    for base_arg in (None, base_yaml):
+        with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+            validate_training_config(
+                bad_wrapper,
+                base_config=base_arg,
+                allow_uniform_fallback=True,
+                require_runnable=True,
+            )
+        with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+            load_training_config(
+                bad_wrapper_p,
+                base_config=base_arg,
+                allow_uniform_fallback=True,
+                require_runnable=True,
+            )
+
 
 def test_output_destination_guard_across_cli_runner_and_skill(tmp_path: Path) -> None:
     """Omitting training.log_dir must never inherit runs/g1_default or discard artifacts."""

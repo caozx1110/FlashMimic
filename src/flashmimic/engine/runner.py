@@ -877,12 +877,12 @@ def validate_training_config(
     validate_dotted_targets(raw)
 
     # Optional explicit overlay merge onto base_config BEFORE validation.
-    outer_robot: Any = None
+    # Preserve wrapper robot BEFORE branching so base_config merges reconcile it identically.
+    outer_robot: Any = raw.get("robot") if isinstance(raw.get("config"), Mapping) else None
     if base_config is not None:
         base_doc = dict(base_config) if isinstance(base_config, Mapping) else _load_structured(base_config)
         doc = merge_overlay(base_doc, raw)
     elif isinstance(raw.get("config"), Mapping):
-        outer_robot = raw.get("robot")
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, ALLOWED_TOP_LEVEL_KEYS)
         for k in ("flashmimic", "schedule", "seeds"):

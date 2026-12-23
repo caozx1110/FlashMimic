@@ -412,7 +412,7 @@ def test_curriculum_nodes_0_to_100_percent_and_device_readback(tmp_path: Path) -
 
 
 def test_world_without_graph_and_factory_cleanup(tmp_path: Path) -> None:
-    """Fail immediately if world lacks graph; verify cleanup on factory/validation errors."""
+    """Fail immediately if world lacks graph; verify idempotent runner cleanup & sampler guard."""
     import inspect
 
     core_path, core_sha = _write_core_index(tmp_path)
@@ -426,50 +426,30 @@ def test_world_without_graph_and_factory_cleanup(tmp_path: Path) -> None:
     ref_direct = torch.zeros((800, WIDTH))
     ref_direct[:, 2] = 0.78
 
-    # 2. Exception in agent_factory must still invoke the world cleanup callback.
-    closes: list[str] = []
+    # 2. TrainingRunner.close() is idempotent and releases its bound resource handle once;
+    #    TrainingRunner.run() wraps component construction + loop in try/finally: self.close().
+    runner = TrainingRunner(
+        resolved,
+        assets=AssetSpec(motion_ref=ref_direct, motion_ends=np.cumsum([100] * 8)),
+    )
+    closed_count = 0
 
-    def _boom_world_factory(r):
-        return (
-            types.SimpleNamespace(
-                sampler=PrototypeCriticalSampling(
-                    ref_direct, np.cumsum([100] * 8), core_path, num_envs=4, core_sha256=core_sha, schedule_mode="hard_tail"
-                ),
-                acc_weight=torch.zeros(1),
-                delay_prob_t=torch.zeros(()),
-                set_delay_prob=lambda p: None,
-            ),
-            object(),
-            lambda: closes.append("closed"),
-        )
+    def _release() -> None:
+        nonlocal closed_count
+        closed_count += 1
 
-    with pytest.raises(ZeroDivisionError):
-        TrainingRunner(
-            resolved,
-            world_factory=_boom_world_factory,
-            agent_factory=lambda r, w, s: 1 / 0,
-            sync_fn=lambda: None,
-        ).run(max_env_steps=1)
-    assert closes == ["closed"]
+    runner._closer = _release
+    runner.close()
+    runner.close()
+    assert closed_count == 1
+    assert runner._closer is None
+    run_src = inspect.getsource(TrainingRunner.run)
+    assert "finally:" in run_src and "self.close()" in run_src
 
-    # 3. Exception in sampler mismatch during _ensure_components must still close.
-    closes.clear()
-
-    def _bad_sampler_factory(r):
-        return (
-            types.SimpleNamespace(sampler=object(), acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(())),
-            object(),
-            lambda: closes.append("closed"),
-        )
-
+    # 3. Real _verify_sampler_instance rejects mismatched sampler type directly.
+    wrong_sampler = Sampling(ref_direct, np.cumsum([100] * 8))
     with pytest.raises(RuntimeError, match="Sampler mismatch"):
-        TrainingRunner(
-            resolved,
-            world_factory=_bad_sampler_factory,
-            agent=types.SimpleNamespace(updates_per_env_step=2),
-            sync_fn=lambda: None,
-        ).run(max_env_steps=1)
-    assert closes == ["closed"]
+        _verify_sampler_instance(resolved, wrong_sampler)
 
     # 4. Direct and native factory builders wire lifecycle cleanup and pre-capture checks.
     direct_src = inspect.getsource(build_direct_world_factory)

@@ -190,6 +190,54 @@ def _load_checkpoint_config_file(
     return cfg
 
 
+def _assert_embedded_configs_agree(
+    primary: Mapping[str, Any],
+    primary_robot: str,
+    portable: Mapping[str, Any],
+    portable_robot: str,
+) -> None:
+    if primary_robot != portable_robot:
+        raise ValueError(
+            f"Conflicting embedded checkpoint configs: primary robot={primary_robot!r} vs "
+            f"portable_run_config robot={portable_robot!r}"
+        )
+
+    def _get_nested(doc: Mapping[str, Any], *keys: str) -> Any:
+        cur: Any = doc
+        for k in keys:
+            if not isinstance(cur, Mapping):
+                return None
+            cur = cur.get(k)
+        return cur
+
+    compared_paths: tuple[tuple[str, ...], ...] = (
+        ("training", "task_name"),
+        ("env", "scene", "model_file"),
+        ("algo", "obs_normalization"),
+        ("algo", "algo_params", "actor_config", "builder"),
+        ("algo", "algo_params", "actor_config", "kwargs"),
+        ("env", "actions", "joint_pos", "normalized_action_mode"),
+        ("env", "actions", "joint_pos", "normalized_action_gain"),
+        ("env", "actions", "joint_pos", "normalized_action_gain_max"),
+        ("env", "actions", "joint_pos", "reference_velocity_feedforward"),
+        ("env", "actions", "joint_pos", "action_clip_value"),
+        ("env", "commands", "motion", "params", "future_frame_offsets"),
+        ("env", "commands", "motion", "params", "motion_table_storage"),
+        ("flashmimic", "motion_table_storage"),
+        ("flashmimic", "terrain_enabled"),
+        ("flashmimic", "actor_blind_terrain"),
+    )
+    for path in compared_paths:
+        v1 = _get_nested(primary, *path)
+        v2 = _get_nested(portable, *path)
+        if v1 != v2:
+            dotted = ".".join(path)
+            raise ValueError(
+                f"Conflicting embedded checkpoint configs at {dotted}: "
+                f"primary={v1!r} vs portable_run_config={v2!r}"
+            )
+
+
 def _extract_config_from_checkpoint(
     raw: Mapping[str, Any],
     checkpoint_path: Path,
@@ -200,24 +248,53 @@ def _extract_config_from_checkpoint(
     if config_path is not None:
         return _load_checkpoint_config_file(config_path, extra_robot_sources=extra_robot_sources)
 
-    if isinstance(raw.get("config"), Mapping) and "env" in raw["config"]:
-        cfg = copy.deepcopy(dict(raw["config"]))
-        reconciled = validate_config_structure(
-            cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
-        )
-        cfg.setdefault("flashmimic", {})["robot"] = reconciled
-        return cfg
+    has_primary = "config" in raw
+    has_portable = "portable_run_config" in raw
 
-    portable = raw.get("portable_run_config")
-    if isinstance(portable, Mapping):
-        inner = portable.get("config", portable)
-        if isinstance(inner, Mapping) and "env" in inner:
-            cfg = copy.deepcopy(dict(inner))
-            reconciled = validate_config_structure(
-                cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
+    primary_cfg: dict[str, Any] | None = None
+    primary_robot: str | None = None
+    if has_primary:
+        raw_primary = raw["config"]
+        if not isinstance(raw_primary, Mapping) or "env" not in raw_primary:
+            raise ValueError(
+                f"Checkpoint {checkpoint_path} has malformed embedded 'config' (must be a mapping containing 'env')"
             )
-            cfg.setdefault("flashmimic", {})["robot"] = reconciled
-            return cfg
+        primary_cfg = copy.deepcopy(dict(raw_primary))
+        primary_robot = validate_config_structure(
+            primary_cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
+        )
+        primary_cfg.setdefault("flashmimic", {})["robot"] = primary_robot
+
+    portable_cfg: dict[str, Any] | None = None
+    portable_robot: str | None = None
+    if has_portable:
+        raw_portable = raw["portable_run_config"]
+        if not isinstance(raw_portable, Mapping):
+            raise ValueError(
+                f"Checkpoint {checkpoint_path} has malformed embedded 'portable_run_config' (must be a mapping)"
+            )
+        inner = raw_portable.get("config", raw_portable)
+        if not isinstance(inner, Mapping) or "env" not in inner:
+            raise ValueError(
+                f"Checkpoint {checkpoint_path} has malformed 'portable_run_config.config' (must contain 'env')"
+            )
+        portable_cfg = copy.deepcopy(dict(inner))
+        portable_robot = validate_config_structure(
+            portable_cfg,
+            outer_robot=raw_portable.get("robot"),
+            extra_robot_sources=extra_robot_sources,
+            require_checkpoint_schema=True,
+        )
+        portable_cfg.setdefault("flashmimic", {})["robot"] = portable_robot
+
+    if primary_cfg is not None and portable_cfg is not None:
+        assert primary_robot is not None and portable_robot is not None
+        _assert_embedded_configs_agree(primary_cfg, primary_robot, portable_cfg, portable_robot)
+        return primary_cfg
+    if primary_cfg is not None:
+        return primary_cfg
+    if portable_cfg is not None:
+        return portable_cfg
 
     # Look for sibling run_config.json / config.json / config.yaml beside a full training checkpoint.
     for candidate_name in ("run_config.json", "config.json", "config.yaml"):
