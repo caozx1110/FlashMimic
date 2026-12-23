@@ -332,29 +332,46 @@ def test_sim2sim_truthful_safety_reporting_and_strict_yaml_booleans(tmp_path: Pa
     from flashmimic.config import load_config
     from flashmimic.robots import G1
 
-    # 1. Strict YAML boolean enforcement: quoted "false" / "true" MUST fail in a zero-trust subprocess.
+    # 1. Strict YAML boolean enforcement: quoted "false", integer 0, AND explicit YAML null MUST fail in both loaders.
     template_yaml = DEPLOY_DIR / "unitree_rl_lab/config/deploy_flashmimic_template.yaml"
-    quoted_doc = yaml.safe_load(template_yaml.read_text(encoding="utf-8"))
+    template_doc = yaml.safe_load(template_yaml.read_text(encoding="utf-8"))
+    bad_yaml_paths: list[Path] = []
+
+    quoted_doc = yaml.safe_load(yaml.safe_dump(template_doc))
     quoted_doc["flashmimic_decoder"]["safety"]["enable_joint_limit_clamp"] = "false"
     quoted_doc["flashmimic_decoder"]["safety"]["enable_torque_guard"] = "false"
     quoted_doc["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] = "false"
     quoted_path = tmp_path / "deploy_quoted_false.yaml"
     quoted_path.write_text(yaml.safe_dump(quoted_doc, sort_keys=False), encoding="utf-8")
+    bad_yaml_paths.append(quoted_path)
+
+    for flag_key in (
+        "enable_joint_limit_clamp",
+        "enable_torque_guard",
+        "use_hw_88nm_hip_pitch_limit",
+    ):
+        null_doc = yaml.safe_load(yaml.safe_dump(template_doc))
+        null_doc["flashmimic_decoder"]["safety"][flag_key] = None
+        null_path = tmp_path / f"deploy_null_{flag_key}.yaml"
+        null_path.write_text(yaml.safe_dump(null_doc, sort_keys=False), encoding="utf-8")
+        bad_yaml_paths.append(null_path)
 
     probe_bool = (
         f"import sys; from pathlib import Path; sys.path.insert(0, {str(DEPLOY_DIR)!r}); "
         "import sim2sim_mujoco as s; "
-        f"p = Path({str(quoted_path)!r}); "
-        "failed = 0\n"
-        "try:\n"
-        "    s._load_decoder_from_deploy_yaml(p)\n"
-        "except ValueError as e:\n"
-        "    assert 'strict YAML boolean' in str(e); failed += 1\n"
-        "try:\n"
-        "    s.make_guarded_decoder_config(s.ActionDecoderConfig(), deploy_yaml=p)\n"
-        "except ValueError as e:\n"
-        "    assert 'strict YAML boolean' in str(e); failed += 1\n"
-        "assert failed == 2, f'Expected both loaders to reject quoted booleans, got {failed}'\n"
+        f"paths = {[str(p) for p in bad_yaml_paths]!r}\n"
+        "for raw_p in paths:\n"
+        "    p = Path(raw_p)\n"
+        "    failed = 0\n"
+        "    try:\n"
+        "        s._load_decoder_from_deploy_yaml(p)\n"
+        "    except ValueError as e:\n"
+        "        assert 'strict YAML boolean' in str(e), str(e); failed += 1\n"
+        "    try:\n"
+        "        s.make_guarded_decoder_config(s.ActionDecoderConfig(), deploy_yaml=p)\n"
+        "    except ValueError as e:\n"
+        "        assert 'strict YAML boolean' in str(e), str(e); failed += 1\n"
+        "    assert failed == 2, f'Expected both loaders to reject {p.name}, got {failed}'\n"
         "print('STRICT_BOOL_OK')\n"
     )
     sub_bool = subprocess.run([sys.executable, "-c", probe_bool], capture_output=True, text=True, check=False)

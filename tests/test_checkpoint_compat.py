@@ -380,6 +380,158 @@ def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(t
         with pytest.raises(ValueError, match="obs_normalizer._mean must have shape"):
             exporter.load_actor_and_config(bad_norm_ckpt, None)
 
+    # 5. Outer wrapper / portable robot tampering, contradictory task_name, retired embedded fields,
+    #    embedded nested storage conflict, and empty {"env": {}} MUST all fail in both loaders!
+    bad_embedded_cases = []
+
+    # 5a. Portable pack outer robot = engineai_t800_25dof on G1 weights/config
+    bad_embedded_cases.append(
+        (
+            "outer_pack_robot_t800",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "robot": "engineai_t800_25dof",
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"robot": "engineai_t800_25dof", "config": good_g1_cfg},
+            },
+            "Conflicting robot/task declarations",
+        )
+    )
+
+    # 5b. Contradictory training.task_name = FlashMimicDirectT800Tracking on G1
+    t800_task_cfg = json.loads(json.dumps(good_g1_cfg))
+    t800_task_cfg["training"]["task_name"] = "FlashMimicDirectT800Tracking"
+    bad_embedded_cases.append(
+        (
+            "t800_task_on_g1",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": t800_task_cfg},
+            },
+            "Conflicting robot/task declarations",
+        )
+    )
+
+    # 5c. Retired training.trace_output_dir inside embedded portable config
+    trace_cfg = json.loads(json.dumps(good_g1_cfg))
+    trace_cfg["training"]["trace_output_dir"] = None
+    bad_embedded_cases.append(
+        (
+            "embedded_trace_output_dir",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": trace_cfg},
+            },
+            "trace_output_dir",
+        )
+    )
+
+    # 5d. Unknown training field inside embedded portable config
+    unk_cfg = json.loads(json.dumps(good_g1_cfg))
+    unk_cfg["training"]["bogus_knob"] = True
+    bad_embedded_cases.append(
+        (
+            "embedded_unknown_training_key",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": unk_cfg},
+            },
+            "bogus_knob",
+        )
+    )
+
+    # 5e. Conflicting nested CUDA vs cpu_pinned storage inside embedded portable config
+    stor_cfg = json.loads(json.dumps(good_g1_cfg))
+    stor_cfg["flashmimic"]["motion_table_storage"] = "cpu_pinned"
+    stor_cfg["env"]["commands"]["motion"]["params"]["motion_table_storage"] = "cuda"
+    bad_embedded_cases.append(
+        (
+            "embedded_storage_conflict",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": stor_cfg},
+            },
+            "Conflicting motion_table_storage",
+        )
+    )
+
+    # 5f. Empty {"env": {}} embedded config
+    bad_embedded_cases.append(
+        (
+            "embedded_empty_env",
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": obs_norm_sd,
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": {"env": {}}},
+            },
+            "identifiable robot|missing required",
+        )
+    )
+
+    for label, payload, msg_re in bad_embedded_cases:
+        p = tmp_path / f"{label}.pt"
+        torch.save(payload, p)
+        with pytest.raises(ValueError, match=msg_re):
+            load_actor_checkpoint(p, device="cpu")
+        with pytest.raises(ValueError, match=msg_re):
+            exporter.load_actor_and_config(p, None)
+
+    # 6. Sibling config.json with outer robot="engineai_t800_25dof" OR empty {"env": {}} MUST fail in both loaders!
+    sib_dir_robot = tmp_path / "sib_tampered_robot"
+    sib_dir_robot.mkdir()
+    sib_ckpt = sib_dir_robot / "final.pt"
+    torch.save(
+        {
+            "actor": actor_3blk.state_dict(),
+            "critic": {},
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+        },
+        sib_ckpt,
+    )
+    (sib_dir_robot / "config.json").write_text(
+        json.dumps({"schema": "flashmimic.run-config", "robot": "engineai_t800_25dof", "config": good_g1_cfg}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+        load_actor_checkpoint(sib_ckpt, device="cpu")
+    with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+        exporter.load_actor_and_config(sib_ckpt, None)
+
+    sib_dir_empty = tmp_path / "sib_empty_env"
+    sib_dir_empty.mkdir()
+    sib_empty_ckpt = sib_dir_empty / "final.pt"
+    torch.save(
+        {
+            "actor": actor_3blk.state_dict(),
+            "critic": {},
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+        },
+        sib_empty_ckpt,
+    )
+    (sib_dir_empty / "config.json").write_text(json.dumps({"env": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="identifiable robot|missing required"):
+        load_actor_checkpoint(sib_empty_ckpt, device="cpu")
+    with pytest.raises(ValueError, match="identifiable robot|missing required"):
+        exporter.load_actor_and_config(sib_empty_ckpt, None)
+
 
 def test_full_learner_checkpoint_save_reload_eval_and_export_end_to_end(tmp_path: Path) -> None:
     """Save full SonicFlashSACLearner state + sanitized sibling config.json -> reload in eval & export."""

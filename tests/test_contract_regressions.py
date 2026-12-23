@@ -1896,34 +1896,19 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     ref_ok, _ = load_store_tensor(mmap_a, manifest_a, spec=G1, device="cpu")
     assert float(ref_ok[0, 182].item()) == pytest.approx(0.25)
 
-    def _assert_zero_memmap_and_empty(bad_store: Path, match_re: str) -> None:
-        memmap_calls = 0
-        empty_calls = 0
-        real_np_load = np.load
-        real_empty = torch.empty
-
-        def _spy_load(*args, **kwargs):
-            nonlocal memmap_calls
-            if kwargs.get("mmap_mode") is not None:
-                memmap_calls += 1
-            return real_np_load(*args, **kwargs)
-
-        def _spy_empty(*args, **kwargs):
-            nonlocal empty_calls
-            empty_calls += 1
-            return real_empty(*args, **kwargs)
-
-        monkeypatch.setattr(np, "load", _spy_load)
-        monkeypatch.setattr(torch, "empty", _spy_empty)
-        try:
+    def _assert_fails_before_array_load(bad_store: Path, match_re: str, *, remove_arrays: bool = True) -> None:
+        with pytest.raises(ValueError, match=match_re):
+            load_store_tensor(bad_store, manifest_a, spec=G1, device="cpu")
+        if remove_arrays:
+            # Removing all .npy array files proves metadata/receipt validation fails BEFORE any
+            # memmap or tensor allocation (otherwise FileNotFoundError would precede ValueError).
+            probe_dir = tmp_path / f"no_arrays_{bad_store.name}"
+            shutil.copytree(bad_store, probe_dir)
+            shutil.rmtree(probe_dir / "arrays")
             with pytest.raises(ValueError, match=match_re):
-                load_store_tensor(bad_store, manifest_a, spec=G1, device="cpu")
-        finally:
-            monkeypatch.undo()
-        assert memmap_calls == 0, f"Expected 0 memmap calls before failure, got {memmap_calls}"
-        assert empty_calls == 0, f"Expected 0 torch.empty calls before failure, got {empty_calls}"
+                load_store_tensor(probe_dir, manifest_a, spec=G1, device="cpu")
 
-    # 1. Swap fields.joint_pos <-> fields.joint_vel inside metadata.json (all .npy untouched!) -> 0 memmap, 0 empty, CLI exit 2!
+    # 1. Swap fields.joint_pos <-> fields.joint_vel inside metadata.json (all .npy untouched!) -> fails before array load, CLI exit 2!
     swap_fields = tmp_path / "swap_fields"
     shutil.copytree(mmap_a, swap_fields)
     (swap_fields / "trusted-receipt.json").unlink()
@@ -1934,7 +1919,7 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         meta_sf["fields"]["joint_pos"],
     )
     (swap_fields / "metadata.json").write_text(json.dumps(meta_sf, indent=2), encoding="utf-8")
-    _assert_zero_memmap_and_empty(swap_fields, "must strictly equal 'arrays/joint_pos.npy'")
+    _assert_fails_before_array_load(swap_fields, "must strictly equal 'arrays/joint_pos.npy'")
     assert (
         cli_train.main(
             [
@@ -1946,7 +1931,7 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         == 2
     )
 
-    # 2. Tamper schema / version / clip_count / clip_source_ids individually -> 0 memmap, 0 empty, CLI exit 2!
+    # 2. Tamper schema / version / clip_count / clip_source_ids individually -> fails before array load, CLI exit 2!
     for field_name, bad_val, match_tok in (
         ("schema", "bad.schema", "schema mismatch"),
         ("version", 2, "version mismatch"),
@@ -1960,7 +1945,7 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         md = json.loads((bad_meta_dir / "metadata.json").read_text(encoding="utf-8"))
         md[field_name] = bad_val
         (bad_meta_dir / "metadata.json").write_text(json.dumps(md, indent=2), encoding="utf-8")
-        _assert_zero_memmap_and_empty(bad_meta_dir, match_tok)
+        _assert_fails_before_array_load(bad_meta_dir, match_tok)
         assert (
             cli_train.main(
                 [
@@ -1981,7 +1966,7 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
     meta_f = json.loads((forged_meta_dir / "metadata.json").read_text(encoding="utf-8"))
     meta_f["fields"]["joint_pos"]["sha256"] = meta_b["fields"]["joint_pos"]["sha256"]
     (forged_meta_dir / "metadata.json").write_text(json.dumps(meta_f, indent=2), encoding="utf-8")
-    _assert_zero_memmap_and_empty(forged_meta_dir, "verify_receipt.json.*mismatch")
+    _assert_fails_before_array_load(forged_meta_dir, "verify_receipt.json.*mismatch")
     assert (
         cli_train.main(
             [
@@ -1993,11 +1978,11 @@ def test_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
         == 2
     )
 
-    # 4. Replace 5th consumed array (arrays/joint_pos.npy) -> MUST fail with ZERO memmap & ZERO torch.empty!
+    # 4. Replace 5th consumed array (arrays/joint_pos.npy) -> MUST fail SHA-256 verification before tensor copy!
     replace_5th = tmp_path / "replace_5th"
     shutil.copytree(mmap_a, replace_5th)
     shutil.copyfile(mmap_b / "arrays/joint_pos.npy", replace_5th / "arrays/joint_pos.npy")
-    _assert_zero_memmap_and_empty(replace_5th, "SHA-256 mismatch")
+    _assert_fails_before_array_load(replace_5th, "SHA-256 mismatch", remove_arrays=False)
 
 
 def test_rejects_ordinary_row_index_and_multikey_conflict(

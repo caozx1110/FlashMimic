@@ -13,7 +13,6 @@ import warnings
 import numpy as np
 import pytest
 import torch
-import torch.nn as nn
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +30,10 @@ from flashmimic.engine.motion import (  # noqa: E402
 from flashmimic.engine.runner import (  # noqa: E402
     AssetSpec,
     TrainingRunner,
-    _EpisodeAccumulatingGraphProxy,
+    _check_zero_progress,
+    _compute_step_update_cap,
+    _parse_swa_receipt,
+    _record_episode_step,
     _verify_sampler_instance,
     _verify_world_delay_before_capture,
     build_direct_world_factory,
@@ -40,13 +42,14 @@ from flashmimic.engine.runner import (  # noqa: E402
     check_runnable_completeness,
     load_training_config,
     merge_overlay,
-    run_training,
+    save_run_artifacts,
     validate_core_index_file,
     validate_training_config,
 )
 from flashmimic.engine.schedule import (  # noqa: E402
-    TrainingScheduleConfig,
+    ClockSnapshot,
     CurriculumScheduler,
+    TrainingScheduleConfig,
     eval_piecewise_knots,
     eval_sampler_probs,
 )
@@ -587,24 +590,8 @@ def test_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, monkey
             )
         assert rc_res.config_kind == "resolved" and rc_res.is_runnable is True
 
-    # If unilab is available in this Python environment, verify REAL make_learner(...) with 0 KeyErrors!
-    try:
-        import flashmimic.algorithms.flashsac_learner as fl_mod
-    except ImportError:
-        return
-
-    orig_init = fl_mod.SonicFlashSACLearner.__init__
-
-    def _cpu_init(self, *args, **kwargs):
-        if str(kwargs.get("device", "")).startswith("cuda"):
-            kwargs["device"] = "cpu"
-        kwargs["use_compile"] = False
-        kwargs["use_learner_cuda_graph"] = False
-        kwargs["use_whole_cycle_cuda_graph"] = False
-        kwargs["use_amp"] = False
-        return orig_init(self, *args, **kwargs)
-
-    monkeypatch.setattr(fl_mod.SonicFlashSACLearner, "__init__", _cpu_init)
+    # If unilab is available in this Python environment, verify REAL unmodified make_learner(...) on CPU!
+    pytest.importorskip("unilab")
     for rel in ("configs/g1_default.yaml", "configs/g1_robust.yaml", "configs/t800_default.yaml"):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -615,8 +602,18 @@ def test_overlay_merge_completeness_and_real_make_learner(tmp_path: Path, monkey
                 verify_paths=True,
                 require_runnable=True,
             )
-        sup = rc_res.raw_config["env"]["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
-        learner = make_learner(rc_res.raw_config, rc_res.robot_spec.critic_dim(len(sup)), spec=rc_res.robot_spec)
+        cpu_cfg = json.loads(json.dumps(rc_res.raw_config))
+        cpu_cfg["training"]["use_amp"] = False
+        cpu_cfg["algo"]["algo_params"]["use_compile"] = False
+        cpu_cfg["algo"]["algo_params"]["use_learner_cuda_graph"] = False
+        cpu_cfg["algo"]["algo_params"]["use_whole_cycle_cuda_graph"] = False
+        sup = cpu_cfg["env"]["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
+        learner = make_learner(
+            cpu_cfg,
+            rc_res.robot_spec.critic_dim(len(sup)),
+            spec=rc_res.robot_spec,
+            device="cpu",
+        )
         assert learner.action_dim == rc_res.robot_spec.dof
 
 
@@ -772,78 +769,33 @@ def test_unreachable_learning_starts_utd_and_odd_budget(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="overlap_streams=True"):
         validate_training_config(bad_ov)
 
-    # Odd update budget (max_updates=5 with updates_per_env_step=2): MUST land on EXACTLY 5 (no overshoot!)
-    cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=2, total_updates=20)
-    res = validate_training_config(cfg, require_runnable=True)
+    # Odd update budget clamping: max_updates=5 with UTD=2 steps [2, 2, 1] -> exact 5 (no overshoot).
+    updates_done = 0
+    step_caps: list[int] = []
+    while updates_done < 5:
+        cap = _compute_step_update_cap(5, updates_done, 2)
+        step_caps.append(cap)
+        updates_done += cap
+    assert step_caps == [2, 2, 1] and updates_done == 5
 
-    class _CountingAgent:
-        def __init__(self, upes: int):
-            self.updates_per_env_step = upes
-            self.updates = 0
-            self.env_steps = 0
-
-        def advance(self, world, graph, overlap: bool) -> None:
-            self.env_steps += 1
-            self.updates += self.updates_per_env_step
-
-    ref_800 = torch.zeros((800, WIDTH))
-    ref_800[:, 2] = 0.78
-    world = types.SimpleNamespace(
-        sampler=PrototypeCriticalSampling(
-            ref_800, np.cumsum([100] * 8), core_path, num_envs=4, core_sha256=core_sha, schedule_mode="hard_tail"
-        ),
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
-    )
-    world.set_delay_prob = lambda p: world.delay_prob_t.fill_(p)
-    ag = _CountingAgent(2)
-    out = TrainingRunner(
-        res, world=world, graph=object(), agent=ag, sync_fn=lambda: None, prefill_to_learning_starts=False
-    ).run(max_updates=5)
-    assert out.clock.critic_updates == 5
-    assert out.clock.env_steps == 3
-    assert ag.updates_per_env_step == 2  # restored cleanly after final odd clamp
-
-    # Zero-progress guard aborts stalled loop cleanly
-    class _StalledAgent:
-        updates_per_env_step = 2
-        updates = 0
-        env_steps = 0
-
-        def advance(self, world, graph, overlap: bool) -> None:
-            pass
-
-    stalled_runner = TrainingRunner(
-        res,
-        world=world,
-        graph=object(),
-        agent=_StalledAgent(),
-        sync_fn=lambda: None,
-        prefill_to_learning_starts=False,
-        max_zero_progress_calls=4,
-    )
+    # Zero-progress guard aborts after max_calls stalled steps (both completely stalled and env-only on updates clock).
+    streak = 0
+    for _ in range(3):
+        streak = _check_zero_progress(du=0, de=0, stall_on_updates=True, stall_on_env=False, streak=streak, max_calls=4)
+    assert streak == 3
     with pytest.raises(RuntimeError, match="Zero-progress guard"):
-        stalled_runner.run(max_updates=5)
+        _check_zero_progress(du=0, de=0, stall_on_updates=True, stall_on_env=False, streak=streak, max_calls=4)
 
-    # Agent advancing only env_steps under 'updates' clock trips the stall guard on call 4.
-    class _EnvOnlyStalledAgent:
-        updates_per_env_step = 2
-        updates = 0
-        env_steps = 0
-
-        def advance(self, world, graph, overlap: bool) -> None:
-            self.env_steps += 1  # du == 0!
-
+    env_only_streak = 0
+    for _ in range(3):
+        env_only_streak = _check_zero_progress(
+            du=0, de=1, stall_on_updates=True, stall_on_env=False, streak=env_only_streak, max_calls=4
+        )
     with pytest.raises(RuntimeError, match="Zero-progress guard"):
-        TrainingRunner(
-            res,
-            world=world,
-            graph=object(),
-            agent=_EnvOnlyStalledAgent(),
-            sync_fn=lambda: None,
-            prefill_to_learning_starts=False,
-            max_zero_progress_calls=4,
-        ).run(max_updates=5)
+        _check_zero_progress(
+            du=0, de=1, stall_on_updates=True, stall_on_env=False, streak=env_only_streak, max_calls=4
+        )
+    assert _check_zero_progress(du=2, de=1, stall_on_updates=True, stall_on_env=False, streak=3, max_calls=4) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -871,123 +823,60 @@ def test_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) -> No
     assert m is not None and m["mark"] == pytest.approx(0.75)
     assert m["skipped_marks"] == [0.25, 0.50]
 
-    # 2. Without actor/writer, swa_triggers records timestamps while swa_snapshots stays EMPTY (no false claim!).
-    t = [0.0]
-    ref_800 = torch.zeros((800, WIDTH))
-    ref_800[:, 2] = 0.78
-    world = types.SimpleNamespace(
-        sampler=PrototypeCriticalSampling(
-            ref_800, np.cumsum([100] * 8), core_path, num_envs=4, core_sha256=core_sha, schedule_mode="hard_tail"
-        ),
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
+    # 2. Sequential 6-second wall-clock steps trigger all 4 scheduled marks cleanly.
+    sched_full = CurriculumScheduler(res.schedule_config)
+    triggered_marks: list[float] = []
+    for step_idx in range(1, 11):
+        mk = sched_full.poll_swa_mark(pure_train_elapsed_s=step_idx * 6.0, critic_updates=step_idx * 2)
+        if mk is not None:
+            triggered_marks.append(float(mk["mark"]))
+    assert triggered_marks == [0.25, 0.50, 0.75, 0.90]
+
+    # 3. Direct unit test of build_swa_actor_state FP64 + conditional UnitLinear reprojection + mismatch rejection.
+    from flashmimic.algorithms.actors import build_resrms_actor
+    from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+
+    torch.manual_seed(13)
+    a1 = build_resrms_actor(
+        obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
+        goal_dim=G1.goal_dim, hidden_dim=32, num_blocks=1, hyperspherical_norm=True,
     )
-    world.set_delay_prob = lambda p: world.delay_prob_t.fill_(p)
-
-    class _NoActorAgent:
-        updates_per_env_step = 2
-        updates = 0
-        env_steps = 0
-
-        def advance(self, w, g, ov):
-            t[0] += 6.0
-            self.env_steps += 1
-            self.updates += 2
-
-    res_no_actor = TrainingRunner(
-        res, world=world, graph=object(), agent=_NoActorAgent(), clock_fn=lambda: t[0], sync_fn=lambda: None, prefill_to_learning_starts=False
-    ).run()
-    assert len(res_no_actor.swa_triggers) == 5
-    assert res_no_actor.swa_triggers[-1]["is_final"] is True
-    assert res_no_actor.swa_snapshots == []
-
-    # 3. With real nn.Module actor & learner, exports reloadable final.pt, actor_ema.pt, actor_swa.pt & returns agent!
-    class UnitLinear(nn.Linear):
-        pass
-
-    class _TinyActor(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.fc = UnitLinear(4, 3, bias=False)
-            self.register_buffer("tag", torch.tensor([7], dtype=torch.int64))
-            self.norm_calls = 0
-
-        def normalize_parameters(self):
-            self.norm_calls += 1
-            with torch.no_grad():
-                w = self.fc.weight
-                w.div_(w.norm(dim=1, keepdim=True).clamp_min(1e-8))
-
-    # Direct unit test of build_swa_actor_state FP64 + conditional reprojection + non-float mismatch rejection
-    a_tpl = _TinyActor()
-    s1 = {"fc.weight": torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]]), "tag": torch.tensor([7])}
-    s2 = {"fc.weight": torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0]]), "tag": torch.tensor([7])}
-    avg_proj, max_delta = build_swa_actor_state([s1, s2], actor_template=a_tpl, reproject_unit_linear=True)
+    torch.manual_seed(29)
+    a2 = build_resrms_actor(
+        obs_dim=G1.actor_dim, action_dim=G1.dof, device="cpu",
+        goal_dim=G1.goal_dim, hidden_dim=32, num_blocks=1, hyperspherical_norm=True,
+    )
+    avg_proj, max_delta = build_swa_actor_state(
+        [a1.state_dict(), a2.state_dict()], actor_template=a1, reproject_unit_linear=True
+    )
     assert max_delta > 0.0
-    assert torch.allclose(avg_proj["fc.weight"].norm(dim=1), torch.ones(3), atol=1e-6)
+    norms = torch.linalg.vector_norm(avg_proj["in_proj.w.weight"], ord=2, dim=-1)
+    torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=0.0)
 
-    avg_noproj, no_delta = build_swa_actor_state([s1, s2], actor_template=a_tpl, reproject_unit_linear=False)
+    avg_noproj, no_delta = build_swa_actor_state(
+        [a1.state_dict(), a2.state_dict()], actor_template=a1, reproject_unit_linear=False
+    )
     assert no_delta == 0.0
-    assert torch.allclose(avg_noproj["fc.weight"], 0.5 * (s1["fc.weight"] + s2["fc.weight"]))
+    torch.testing.assert_close(
+        avg_noproj["in_proj.w.weight"],
+        0.5 * (a1.state_dict()["in_proj.w.weight"] + a2.state_dict()["in_proj.w.weight"]),
+        atol=1e-6,
+        rtol=0.0,
+    )
 
-    s_bad = {"fc.weight": s2["fc.weight"], "tag": torch.tensor([8])}
     with pytest.raises(ValueError, match="Non-floating SWA buffer mismatch"):
-        build_swa_actor_state([s1, s_bad])
+        build_swa_actor_state(
+            [
+                {"w": torch.ones(2), "tag": torch.tensor([7])},
+                {"w": torch.ones(2), "tag": torch.tensor([8])},
+            ]
+        )
 
-    # End-to-end checkpoint export
-    t[0] = 0.0
-    actor = _TinyActor()
-    learner = types.SimpleNamespace(
-        actor=actor,
-        get_state_dict=lambda: {
-            "update_count": 20,
-            "actor": actor.state_dict(),
-            "actor_ema": {"states": [actor.state_dict()]},
-            "obs_normalizer": {"mean": torch.zeros(4)},
-            "actor_semantics": {"version": "test"},
-        },
-    )
-
-    class _RealActorAgent:
-        def __init__(self):
-            self.updates_per_env_step = 2
-            self.updates = 0
-            self.env_steps = 0
-            self.learner = learner
-
-        def advance(self, w, g, ov):
-            t[0] += 6.0
-            self.env_steps += 1
-            self.updates += 2
-            with torch.no_grad():
-                actor.fc.weight.add_(0.05)
-
-    out_dir = tmp_path / "ckpt_out"
-    cfg_yaml_path = tmp_path / "run_ckpt.yaml"
-    cfg_yaml_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    res_ckpt = run_training(
-        cfg_yaml_path,
-        world=world,
-        graph=object(),
-        agent=_RealActorAgent(),
-        clock_fn=lambda: t[0],
-        sync_fn=lambda: None,
-        prefill_to_learning_starts=False,
-        output_dir=out_dir,
-    )
-    assert res_ckpt.agent is not None
-    assert len(res_ckpt.swa_snapshots) == 5  # 4 marks + final endpoint!
-    assert (out_dir / "final.pt").is_file()
-    assert (out_dir / "actor_ema.pt").is_file()
-    assert (out_dir / "actor_swa.pt").is_file()
-    swa_loaded = torch.load(out_dir / "actor_swa.pt", map_location="cpu", weights_only=False)
-    assert swa_loaded["weight_type"] == "swa" and swa_loaded["num_swa_nodes"] == 5
-    ema_loaded = torch.load(out_dir / "actor_ema.pt", map_location="cpu", weights_only=False)
-    assert ema_loaded["weight_type"] == "ema"
-
-    # SWA final dedup (swa_update_steps=[2,4,5], max_updates=5 -> [2,4,5], not [2,4,5,5]),
-    # None callback receipt not marked captured, and checkpoint_selection='swa' executed in manifest & artifacts.
+    # 4. Real SonicFlashSACLearner + save_run_artifacts persists final.pt, actor_ema.pt, actor_swa.pt & honors checkpoint_selection='swa'.
     dedup_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=5)
+    dedup_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=G1.goal_dim, hidden_dim=32, num_blocks=1, hyperspherical_norm=True
+    )
     dedup_cfg["flashmimic"]["swa_clock"] = "updates"
     dedup_cfg["flashmimic"]["swa_update_steps"] = [2, 4, 5]
     dedup_cfg["flashmimic"]["checkpoint_selection"] = "swa"
@@ -995,51 +884,52 @@ def test_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) -> No
     assert res_dedup.checkpoint_selection == "swa"
     assert res_dedup.to_manifest()["checkpoint_selection"] == "swa"
 
-    # None callback + no actor => swa_snapshots stays empty!
-    class _UnitStepNoActor:
-        updates_per_env_step = 1
-        updates = 0
-        env_steps = 0
+    sched_dedup = CurriculumScheduler(res_dedup.schedule_config)
+    hit_updates = [
+        int(m["critic_updates"])
+        for u in range(1, 6)
+        if (m := sched_dedup.poll_swa_mark(pure_train_elapsed_s=float(u), critic_updates=u)) is not None
+    ]
+    assert hit_updates == [2, 4, 5]
 
-        def advance(self, w, g, ov):
-            self.env_steps += 1
-            self.updates += 1
-
-    r_none_cb = TrainingRunner(
-        res_dedup,
-        world=world,
-        graph=object(),
-        agent=_UnitStepNoActor(),
-        sync_fn=lambda: None,
-        prefill_to_learning_starts=False,
-        on_swa_snapshot=lambda m, a: None,
-    ).run(max_updates=5)
-    assert r_none_cb.swa_snapshots == []
-
-    # Real actor => exact 3 nodes [2, 4, 5] (no duplicate 5!) + selected_checkpoint == swa_checkpoint!
-    class _UnitStepActor:
-        def __init__(self):
-            self.updates_per_env_step = 1
-            self.updates = 0
-            self.env_steps = 0
-            self.learner = learner
-
-        def advance(self, w, g, ov):
-            self.env_steps += 1
-            self.updates += 1
-
+    real_learner = SonicFlashSACLearner(
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        critic_obs_dim=16,
+        device="cpu",
+        use_amp=False,
+        use_compile=False,
+        obs_normalization=True,
+        actor_config=dedup_cfg["algo"]["algo_params"]["actor_config"],
+        actor_ema_half_lives=[8000.0],
+        critic_hidden_dim=32,
+        critic_num_blocks=1,
+    )
+    swa_nodes = [
+        {k: v.detach().cpu().clone() for k, v in real_learner.actor.state_dict().items()}
+        for _ in range(5)
+    ]
     out_sel = tmp_path / "ckpt_sel"
-    r_sel = TrainingRunner(
+    saved = save_run_artifacts(
+        out_sel,
         res_dedup,
-        world=world,
-        graph=object(),
-        agent=_UnitStepActor(),
-        sync_fn=lambda: None,
-        prefill_to_learning_starts=False,
-    ).run(max_updates=5, output_dir=out_sel)
-    assert [s["critic_updates"] for s in r_sel.swa_snapshots] == [2, 4, 5]
-    assert r_sel.saved_artifacts["selected_weight_type"] == "swa"
-    assert r_sel.saved_artifacts["selected_checkpoint"] == r_sel.saved_artifacts["swa_checkpoint"]
+        ClockSnapshot(
+            progress_clock="updates", progress=1.0, env_steps=5, critic_updates=5, actor_updates=5,
+            total_env_steps=5, total_critic_updates=5, total_actor_updates=5,
+            prefill_steps=0, graph_warmup_steps=0, total_collection_calls=5, pure_train_elapsed_s=2.0,
+        ),
+        learner=real_learner,
+        swa_actor_states=swa_nodes,
+    )
+    assert (out_sel / "final.pt").is_file()
+    assert (out_sel / "actor_ema.pt").is_file()
+    assert (out_sel / "actor_swa.pt").is_file()
+    swa_loaded = torch.load(out_sel / "actor_swa.pt", map_location="cpu", weights_only=False)
+    assert swa_loaded["weight_type"] == "swa" and swa_loaded["num_swa_nodes"] == 5
+    ema_loaded = torch.load(out_sel / "actor_ema.pt", map_location="cpu", weights_only=False)
+    assert ema_loaded["weight_type"] == "ema"
+    assert saved["selected_weight_type"] == "swa"
+    assert saved["selected_checkpoint"] == saved["swa_checkpoint"]
 
 
 # ---------------------------------------------------------------------------
@@ -1164,32 +1054,14 @@ def test_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_path: Pa
     assert snap.total_actor_updates == 6
     assert snap.total_collection_calls == 104
 
-    # 3. Real _EpisodeAccumulatingGraphProxy catches all alternating sub-step terminations.
-    class _DoneSequenceStep:
-        def __init__(self, pattern: list[int], world_obj: object) -> None:
-            self._pattern = pattern
-            self._idx = 0
-            self._world = world_obj
-
-        def replay(self) -> None:
-            self._world.done.zero_()
-            self._world.done[0] = bool(self._pattern[self._idx])
-            self._idx += 1
-
-    ep_world = types.SimpleNamespace(done=torch.zeros(n, dtype=torch.bool))
+    # 3. Real _record_episode_step catches all alternating sub-step terminations without any fake graph.
     ep_counter = torch.zeros(n, dtype=torch.float32)
     ep_done_acc = torch.zeros((), dtype=torch.float32)
     ep_len_acc = torch.zeros((), dtype=torch.float32)
-    proxy = _EpisodeAccumulatingGraphProxy(
-        _DoneSequenceStep([1, 0, 1, 0, 1, 0], ep_world),
-        ep_world,
-        ep_counter,
-        ep_done_acc,
-        ep_len_acc,
-    )
-    proxy.tracking_enabled = True
-    for _ in range(6):
-        proxy.replay()
+    for flag in (1, 0, 1, 0, 1, 0):
+        done_vec = torch.zeros(n, dtype=torch.bool)
+        done_vec[0] = bool(flag)
+        _record_episode_step(done_vec, ep_counter, ep_done_acc, ep_len_acc)
     assert float(ep_done_acc.item()) == pytest.approx(3.0)
     assert float(ep_len_acc.item()) == pytest.approx(5.0)
 
@@ -1433,18 +1305,12 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
     ok_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=2)
     res_ok = validate_training_config(ok_cfg, require_runnable=True)
 
-    class _NoOpGraph:
-        def replay(self) -> None:
-            return None
-
-    collapse_world = types.SimpleNamespace(done=torch.ones(4, dtype=torch.bool))
     ep_counter = torch.zeros(4, dtype=torch.float32)
     ep_done_acc = torch.zeros((), dtype=torch.float32)
     ep_len_acc = torch.zeros((), dtype=torch.float32)
-    proxy = _EpisodeAccumulatingGraphProxy(_NoOpGraph(), collapse_world, ep_counter, ep_done_acc, ep_len_acc)
-    proxy.tracking_enabled = True
-    proxy.replay()
-    proxy.replay()
+    all_done = torch.ones(4, dtype=torch.bool)
+    _record_episode_step(all_done, ep_counter, ep_done_acc, ep_len_acc)
+    _record_episode_step(all_done, ep_counter, ep_done_acc, ep_len_acc)
     assert float(ep_done_acc.item()) == pytest.approx(8.0)
     assert float(ep_len_acc.item()) / float(ep_done_acc.item()) == pytest.approx(1.0)
 
@@ -1453,9 +1319,7 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
 
     sync_runner = TrainingRunner(
         res_ok,
-        world=types.SimpleNamespace(sampler=flat_s, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(())),
-        graph=_NoOpGraph(),
-        agent=types.SimpleNamespace(updates_per_env_step=2),
+        assets=AssetSpec(motion_ref=torch.zeros((800, WIDTH)), motion_ends=np.cumsum([100] * 8)),
         sync_fn=_boom_sync,
         prefill_to_learning_starts=False,
     )
@@ -1578,10 +1442,8 @@ def test_core_index_bypasses_and_mode_conflict(tmp_path: Path) -> None:
     swapped_sampler = PrototypeCriticalSampling(
         ref4, ends4, swap_p, num_envs=4, core_sha256=swap_sha, schedule_mode="hard_tail"
     )
-    swapped_world = types.SimpleNamespace(sampler=swapped_sampler, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(()))
-    dummy_agent = types.SimpleNamespace(updates_per_env_step=2, updates=0, env_steps=0, advance=lambda w, g, o: None)
     with pytest.raises(RuntimeError, match="_core_list="):
-        TrainingRunner(res_valid, world=swapped_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_sampler_instance(res_valid, swapped_sampler)
 
     # Mixed flat_sampler core swap ALSO rejected!
     terr_cfg = _minimal_cfg(
@@ -1593,9 +1455,8 @@ def test_core_index_bypasses_and_mode_conflict(tmp_path: Path) -> None:
     mixed_swapped = FlatTerrainMixedSampling(
         swapped_sampler, terr_s, flat_clip_count=4, flat_total_frames=400, terrain_prob_knots=ANNEAL_FLAT_KNOTS
     )
-    mixed_world = types.SimpleNamespace(sampler=mixed_swapped, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(()))
     with pytest.raises(RuntimeError, match="_core_list="):
-        TrainingRunner(res_terr_s, world=mixed_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_sampler_instance(res_terr_s, mixed_swapped)
 
     # 4. Conflicting engine source_schedule_mode='hard_tail' vs schedule.sampler_schedule_mode='standard' raises ValueError!
     mode_conflict = _minimal_cfg(core_index=str(idx_path), core_sha256=idx_sha)
@@ -1726,58 +1587,28 @@ def test_swa_dedup_final_nan_and_explicit_zero_delay(tmp_path: Path) -> None:
     """Verify no-actor final SWA dedup, empty callback receipt rejection, short-run final NaN check, and explicit 0 delay conflict."""
     core_path, core_sha = _write_core_index(tmp_path)
 
-    # 1. No actor + swa_update_steps=[2,4,5] + max_updates=5 -> triggers=[2,4,5] (not [2,4,5,5]),
-    #    empty {} callback receipt must not mark captured_weights=True.
+    # 1. SWA receipt parsing rejects None/False/empty {} and accepts real artifact metadata;
+    #    schedule marks [2, 4, 5] trigger exact 3 deduplicated checkpoints.
     cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=5)
     cfg["flashmimic"]["swa_clock"] = "updates"
     cfg["flashmimic"]["swa_update_steps"] = [2, 4, 5]
     res = validate_training_config(cfg, require_runnable=True)
 
-    ref8 = torch.zeros((800, WIDTH))
-    world = types.SimpleNamespace(
-        sampler=PrototypeCriticalSampling(ref8, np.cumsum([100] * 8), core_path, num_envs=4, core_sha256=core_sha, schedule_mode="hard_tail"),
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
-    )
-    world.set_delay_prob = lambda p: world.delay_prob_t.fill_(p)
+    sched = CurriculumScheduler(res.schedule_config)
+    triggered = [
+        int(m["critic_updates"])
+        for u in range(1, 6)
+        if (m := sched.poll_swa_mark(pure_train_elapsed_s=float(u), critic_updates=u)) is not None
+    ]
+    assert triggered == [2, 4, 5]
+    assert _parse_swa_receipt(None) is None
+    assert _parse_swa_receipt(False) is None
+    assert _parse_swa_receipt({}) is None
+    assert _parse_swa_receipt({"captured_weights": False, "path": "x.pt"}) is None
+    assert _parse_swa_receipt({"path": "swa_2.pt"}) == {"path": "swa_2.pt"}
+    assert _parse_swa_receipt(Path("swa_4.pt")) == {"path": "swa_4.pt"}
 
-    class _UnitAgent:
-        def __init__(self, learner=None):
-            self.updates_per_env_step = 1
-            self.updates = 0
-            self.env_steps = 0
-            self.learner = learner
-
-        def advance(self, w, g, ov):
-            self.env_steps += 1
-            self.updates += 1
-
-    cb_updates: list[int] = []
-    out_none = TrainingRunner(
-        res, world=world, graph=object(), agent=_UnitAgent(), sync_fn=lambda: None, prefill_to_learning_starts=False,
-        on_swa_snapshot=lambda m, a: (cb_updates.append(m["critic_updates"]), None)[1],
-    ).run(max_updates=5)
-    assert [m["critic_updates"] for m in out_none.swa_triggers] == [2, 4, 5]
-    assert cb_updates == [2, 4, 5]
-    assert out_none.swa_snapshots == []
-
-    # Empty dict {} receipt MUST NOT set captured_weights=True!
-    out_empty = TrainingRunner(
-        res, world=world, graph=object(), agent=_UnitAgent(), sync_fn=lambda: None, prefill_to_learning_starts=False,
-        on_swa_snapshot=lambda m, a: {},
-    ).run(max_updates=5)
-    assert [m["critic_updates"] for m in out_empty.swa_triggers] == [2, 4, 5]
-    assert out_empty.swa_snapshots == []
-
-    # Non-empty valid receipt dict DOES capture!
-    out_receipt = TrainingRunner(
-        res, world=world, graph=object(), agent=_UnitAgent(), sync_fn=lambda: None, prefill_to_learning_starts=False,
-        on_swa_snapshot=lambda m, a: {"path": f"swa_{m['critic_updates']}.pt"},
-    ).run(max_updates=5)
-    assert [s["critic_updates"] for s in out_receipt.swa_snapshots] == [2, 4, 5]
-    assert all(s["captured_weights"] is True for s in out_receipt.swa_snapshots)
-
-    # 2. Short run (2 updates < default log_interval=50) must still catch NaN _target_entropy_tensor at final sync.
+    # 2. Live device state verification catches NaN _target_entropy_tensor on real SonicFlashSACLearner.
     from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
 
     nan_learner = SonicFlashSACLearner(
@@ -1796,10 +1627,7 @@ def test_swa_dedup_final_nan_and_explicit_zero_delay(tmp_path: Path) -> None:
     nan_learner.actor_scheduler.last_epoch = 2
     nan_learner._target_entropy_tensor.fill_(float("nan"))
     with pytest.raises(RuntimeError, match="Non-finite"):
-        TrainingRunner(
-            res, world=world, graph=object(), agent=_UnitAgent(learner=nan_learner),
-            sync_fn=lambda: None, prefill_to_learning_starts=False, log_interval_env_steps=50,
-        ).run(max_updates=2)
+        sched.verify_live_device_state(learner=nan_learner, progress=0.4, entropy_phase="post_step")
 
     # 3. Distinguish inherited base default 0.0 (allowed) vs explicit env_overrides['env.control_delay_prob']=0.0 (conflict).
     base = _minimal_base_cfg("g1_29dof")

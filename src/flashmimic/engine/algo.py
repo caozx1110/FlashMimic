@@ -13,7 +13,7 @@ import torch
 from flashmimic.robots import from_cfg
 
 
-def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None):
+def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None, device="cuda:0"):
     from flashmimic.algorithms.builder import (
         apply_configured_critic_expansion,
         apply_fastsac_paper_options,
@@ -41,7 +41,7 @@ def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None):
         crossq_joint_bn crossq_use_target_net""".split()
     eff_obs_dim = spec.actor_dim if obs_dim is None else int(obs_dim)
     learner = SonicFlashSACLearner(
-        obs_dim=eff_obs_dim, action_dim=spec.dof, critic_obs_dim=critic_dim, device="cuda:0",
+        obs_dim=eff_obs_dim, action_dim=spec.dof, critic_obs_dim=critic_dim, device=device,
         use_amp=cfg["training"]["use_amp"], **{k: params[k] for k in keys if k in params},
     )
     learner.robot_spec = spec

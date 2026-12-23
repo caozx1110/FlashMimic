@@ -495,6 +495,8 @@ def test_export_onnx_fold_post_norm_default_off_and_opt_in(tmp_path: Path) -> No
     assert not torch.allclose(actor.post_norm.weight, torch.ones_like(actor.post_norm.weight))
 
     run_doc = {
+        "schema": "flashmimic.run-config",
+        "robot": "g1_29dof",
         "config": {
             "env": {
                 "ctrl_dt": 0.02,

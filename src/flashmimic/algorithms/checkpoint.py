@@ -24,7 +24,12 @@ import torch.nn as nn
 
 from flashmimic.algorithms.actor_ema import actor_state_for_ema
 from flashmimic.algorithms.actors import resolve_actor_builder
-from flashmimic.config import load_config, validate_canonical_identifiers
+from flashmimic.config import (
+    load_config,
+    load_yaml_or_json,
+    validate_canonical_identifiers,
+    validate_config_structure,
+)
 from flashmimic.robots import from_cfg
 from flashmimic.utils import sha256_file
 
@@ -128,17 +133,79 @@ def _build_actor_from_semantics(
     return actor
 
 
+def _collect_checkpoint_robot_sources(raw: Mapping[str, Any]) -> dict[str, Any]:
+    sources: dict[str, Any] = {}
+    if raw.get("robot") is not None:
+        sources["checkpoint.robot"] = raw["robot"]
+    portable = raw.get("portable_run_config")
+    if isinstance(portable, Mapping) and portable.get("robot") is not None:
+        sources["portable_run_config.robot"] = portable["robot"]
+    return sources
+
+
+def _load_checkpoint_config_file(
+    path: Path | str,
+    *,
+    extra_robot_sources: Mapping[str, Any],
+) -> dict[str, Any]:
+    resolved_path = Path(path).expanduser()
+    if resolved_path.is_file():
+        raw_doc = load_yaml_or_json(resolved_path)
+        if isinstance(raw_doc.get("config"), Mapping):
+            cfg = copy.deepcopy(dict(raw_doc["config"]))
+            for k in ("flashmimic", "schedule", "seeds"):
+                if k in raw_doc and k not in cfg:
+                    cfg[k] = copy.deepcopy(raw_doc[k])
+            reconciled = validate_config_structure(
+                cfg,
+                outer_robot=raw_doc.get("robot"),
+                extra_robot_sources=extra_robot_sources,
+                require_checkpoint_schema=True,
+            )
+            cfg.setdefault("flashmimic", {})["robot"] = reconciled
+            return cfg
+        is_minimal_non_overlay = (
+            resolved_path.suffix.lower() == ".json"
+            or (
+                "env" in raw_doc
+                and "flashmimic" not in raw_doc
+                and "algo" not in raw_doc
+                and "base_config" not in raw_doc
+            )
+        )
+        if is_minimal_non_overlay:
+            cfg = copy.deepcopy(dict(raw_doc))
+            reconciled = validate_config_structure(
+                cfg,
+                extra_robot_sources=extra_robot_sources,
+                require_checkpoint_schema=True,
+            )
+            cfg.setdefault("flashmimic", {})["robot"] = reconciled
+            return cfg
+    cfg = load_config(path)
+    reconciled = validate_config_structure(
+        cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
+    )
+    cfg.setdefault("flashmimic", {})["robot"] = reconciled
+    return cfg
+
+
 def _extract_config_from_checkpoint(
     raw: Mapping[str, Any],
     checkpoint_path: Path,
     config_path: Path | str | None,
 ) -> dict[str, Any]:
+    extra_robot_sources = _collect_checkpoint_robot_sources(raw)
+
     if config_path is not None:
-        return load_config(config_path)
+        return _load_checkpoint_config_file(config_path, extra_robot_sources=extra_robot_sources)
 
     if isinstance(raw.get("config"), Mapping) and "env" in raw["config"]:
         cfg = copy.deepcopy(dict(raw["config"]))
-        validate_canonical_identifiers(cfg)
+        reconciled = validate_config_structure(
+            cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
+        )
+        cfg.setdefault("flashmimic", {})["robot"] = reconciled
         return cfg
 
     portable = raw.get("portable_run_config")
@@ -146,14 +213,17 @@ def _extract_config_from_checkpoint(
         inner = portable.get("config", portable)
         if isinstance(inner, Mapping) and "env" in inner:
             cfg = copy.deepcopy(dict(inner))
-            validate_canonical_identifiers(cfg)
+            reconciled = validate_config_structure(
+                cfg, extra_robot_sources=extra_robot_sources, require_checkpoint_schema=True
+            )
+            cfg.setdefault("flashmimic", {})["robot"] = reconciled
             return cfg
 
     # Look for sibling run_config.json / config.json / config.yaml beside a full training checkpoint.
     for candidate_name in ("run_config.json", "config.json", "config.yaml"):
         candidate = checkpoint_path.parent / candidate_name
         if candidate.is_file():
-            return load_config(candidate)
+            return _load_checkpoint_config_file(candidate, extra_robot_sources=extra_robot_sources)
 
     raise ValueError(
         f"Checkpoint {checkpoint_path} has no embedded or sibling config; pass config_path explicitly."

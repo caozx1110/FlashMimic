@@ -6,7 +6,7 @@
 - **Python**: `>= 3.11, < 3.14`
 - **GPU**: NVIDIA GPU with a CUDA 13.x-compatible driver (`24–141 GB` VRAM):
   - `>= 96 GB` (e.g., H200 141 GB / RTX PRO 6000 96 GB): full GPU-resident BONES-SEED training (`configs/g1_default.yaml`: `44.63 GiB` FP16 replay + `42.49 GiB` motion table = `87.12 GiB` before simulation/learner buffers; `1.50 h` on 1×H200).
-  - `45–80 GB` (e.g., NVIDIA L40S 45 GB / RTX 4090 48 GB / A100-80GB / H100-80GB): host-pinned UVA presets (`configs/g1_l40s_45gb.yaml`, `configs/g1_rtx4090_48gb.yaml`, `41.18–41.29 GiB` VRAM, `4.32–4.62 h` for `267,840` updates).
+  - `45–95 GB` (e.g., NVIDIA L40S 45 GB / RTX 4090 48 GB / A100-80GB / H100-80GB; measured at `41.18–41.29 GiB` VRAM on 45–48 GB GPUs, and recommended up through 95 GB where full GPU-resident replay + motion table exceeds VRAM headroom): host-pinned UVA presets (`configs/g1_l40s_45gb.yaml`, `configs/g1_rtx4090_48gb.yaml`, `4.32–4.62 h` for `267,840` updates).
   - `24–44 GB` (e.g., RTX 4090 24 GB / RTX 3090 24 GB / RTX 5090 32 GB / A10 24 GB): host-pinned UVA preset (`configs/g1_rtx4090_24gb.yaml`, `17.54 GiB` VRAM, `5.27 h` for `267,840` updates; single-copy host-pinned UVA table requires `>= 64 GB` host RAM for the 42.49 GiB full BONES-SEED library).
 - **Package Manager**: [`uv`](https://docs.astral.sh/uv/) (`>= 0.5`) recommended.
 

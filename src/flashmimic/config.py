@@ -30,6 +30,7 @@ from flashmimic.config_schema import (
     CANONICAL_TASK_NAMES,
     VALID_TRITON_N_STEPS,
     check_explicit_motion_param_conflicts,
+    reconcile_robot_and_task_declarations,
     validate_dotted_targets,
 )
 from flashmimic.engine.schedule import TrainingScheduleConfig
@@ -182,13 +183,24 @@ def _check_unknown_keys(section: str, mapping: Mapping[str, Any], allowed: froze
         raise ValueError(f"Unknown configuration field(s) in {section}: {unknown}")
 
 
-def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
-    """Enforce unknown-field and canonical-identifier checks aligned with ``validate_training_config``."""
+def validate_config_structure(
+    cfg: Mapping[str, Any],
+    *,
+    outer_robot: Any = None,
+    extra_robot_sources: Mapping[str, Any] | None = None,
+    require_checkpoint_schema: bool = False,
+) -> str:
+    """Enforce unknown-field, conflict, canonical-identifier, and robot/task checks uniformly."""
     _check_unknown_keys("top-level", cfg, _ALLOWED_CONFIG_TOP_KEYS)
+    check_explicit_motion_param_conflicts(cfg)
     if isinstance(cfg.get("flashmimic"), Mapping):
         _check_unknown_keys("flashmimic", cfg["flashmimic"], ALLOWED_FLASHMIMIC_KEYS)
+    elif cfg.get("flashmimic") is not None:
+        raise ValueError(f"flashmimic must be a mapping, got {type(cfg['flashmimic']).__name__}")
     if isinstance(cfg.get("schedule"), Mapping):
         _check_unknown_keys("schedule", cfg["schedule"], _ALLOWED_SCHEDULE_KEYS)
+    elif cfg.get("schedule") is not None:
+        raise ValueError(f"schedule must be a mapping, got {type(cfg['schedule']).__name__}")
     if isinstance(cfg.get("runtime"), Mapping):
         _check_unknown_keys("runtime", cfg["runtime"], ALLOWED_RUNTIME_KEYS)
         for rk, rv in cfg["runtime"].items():
@@ -213,12 +225,56 @@ def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
             for sub_key, allowed_set in ALLOWED_SUB_KEYS.items():
                 if isinstance(ap.get(sub_key), Mapping):
                     _check_unknown_keys(f"algo.algo_params.{sub_key}", ap[sub_key], allowed_set)
+    elif cfg.get("algo") is not None:
+        raise ValueError(f"algo must be a mapping, got {type(cfg['algo']).__name__}")
     if isinstance(cfg.get("env"), Mapping):
         _check_unknown_keys("env", cfg["env"], ALLOWED_ENV_KEYS)
         acts = cfg["env"].get("actions")
         if isinstance(acts, Mapping) and isinstance(acts.get("joint_pos"), Mapping):
             _check_unknown_keys("env.actions.joint_pos", acts["joint_pos"], ALLOWED_ACTION_JOINT_POS_KEYS)
+    elif cfg.get("env") is not None:
+        raise ValueError(f"env must be a mapping, got {type(cfg['env']).__name__}")
+
     validate_canonical_identifiers(cfg)
+    robot_name = reconcile_robot_and_task_declarations(
+        cfg,
+        outer_robot=outer_robot,
+        extra_robot_sources=extra_robot_sources,
+        require_identifiable=require_checkpoint_schema,
+    )
+    if require_checkpoint_schema:
+        env_blk = cfg.get("env")
+        if not isinstance(env_blk, Mapping):
+            raise ValueError("Checkpoint config missing required 'env' mapping")
+        cmds = env_blk.get("commands")
+        mot = cmds.get("motion") if isinstance(cmds, Mapping) else None
+        mp = mot.get("params") if isinstance(mot, Mapping) else None
+        if not isinstance(mp, Mapping):
+            raise ValueError("Checkpoint config missing required 'env.commands.motion.params' mapping")
+        acts = env_blk.get("actions")
+        jp = acts.get("joint_pos") if isinstance(acts, Mapping) else None
+        if not isinstance(jp, Mapping) or "normalized_action_mode" not in jp:
+            raise ValueError(
+                "Checkpoint config missing required 'env.actions.joint_pos.normalized_action_mode'"
+            )
+        if not isinstance(cfg.get("algo"), Mapping):
+            raise ValueError("Checkpoint config missing required 'algo' mapping")
+    return robot_name
+
+
+def _validate_known_structure(
+    cfg: Mapping[str, Any],
+    *,
+    outer_robot: Any = None,
+    extra_robot_sources: Mapping[str, Any] | None = None,
+    require_checkpoint_schema: bool = False,
+) -> str:
+    return validate_config_structure(
+        cfg,
+        outer_robot=outer_robot,
+        extra_robot_sources=extra_robot_sources,
+        require_checkpoint_schema=require_checkpoint_schema,
+    )
 
 
 def _check_raw_flashmimic_nested_conflicts(raw: Mapping[str, Any]) -> None:
@@ -612,15 +668,17 @@ def load_config(
     raw = load_yaml_or_json(resolved_path)
 
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
-        # Full run_config.json document
+        # Full run_config.json document — preserve & reconcile wrapper 'robot' instead of dropping it.
         _check_raw_flashmimic_nested_conflicts(raw)
         validate_dotted_targets(raw)
         cfg = copy.deepcopy(raw["config"])
         for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in cfg:
                 cfg[k] = copy.deepcopy(raw[k])
-        _check_raw_flashmimic_nested_conflicts(cfg)
-        _validate_known_structure(cfg)
+        outer_robot = raw.get("robot")
+        reconciled_robot = _validate_known_structure(cfg, outer_robot=outer_robot)
+        if outer_robot is not None:
+            cfg.setdefault("flashmimic", {})["robot"] = reconciled_robot
     elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
         # Standalone full YAML/JSON config
         _check_raw_flashmimic_nested_conflicts(raw)

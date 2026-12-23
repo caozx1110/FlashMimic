@@ -392,8 +392,8 @@ def _parse_strict_yaml_bool(
     *,
     context: str,
 ) -> bool:
-    """Require a real YAML boolean (true/false), rejecting quoted strings such as 'false'."""
-    if key not in mapping or mapping[key] is None:
+    """Require a real YAML boolean (true/false); default ONLY when absent, rejecting explicit null."""
+    if key not in mapping:
         return default
     val = mapping[key]
     if not isinstance(val, bool):
@@ -402,6 +402,17 @@ def _parse_strict_yaml_bool(
             f"got {val!r} ({type(val).__name__})"
         )
     return val
+
+
+def _extract_safety_mapping(dec: Mapping[str, Any]) -> Mapping[str, Any]:
+    if "safety" not in dec:
+        return {}
+    raw_safe = dec["safety"]
+    if not isinstance(raw_safe, Mapping):
+        raise ValueError(
+            f"flashmimic_decoder.safety must be a mapping, got {raw_safe!r} ({type(raw_safe).__name__})"
+        )
+    return raw_safe
 
 
 def _load_decoder_from_deploy_yaml(
@@ -419,12 +430,7 @@ def _load_decoder_from_deploy_yaml(
     """
     doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
     dec = doc["flashmimic_decoder"]
-    raw_safe = dec.get("safety")
-    if raw_safe is not None and not isinstance(raw_safe, Mapping):
-        raise ValueError(
-            f"flashmimic_decoder.safety must be a mapping, got {type(raw_safe).__name__}"
-        )
-    safe = raw_safe or {}
+    safe = _extract_safety_mapping(dec)
     yaml_clamp = _parse_strict_yaml_bool(
         safe, "enable_joint_limit_clamp", False, context="flashmimic_decoder.safety"
     )
@@ -490,12 +496,8 @@ def make_guarded_decoder_config(
     ratio = raw_cfg.torque_guard_ratio
     if deploy_yaml is not None:
         doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
-        raw_safe = (doc.get("flashmimic_decoder") or {}).get("safety")
-        if raw_safe is not None and not isinstance(raw_safe, Mapping):
-            raise ValueError(
-                f"flashmimic_decoder.safety must be a mapping, got {type(raw_safe).__name__}"
-            )
-        safe = raw_safe or {}
+        dec = doc.get("flashmimic_decoder") or {}
+        safe = _extract_safety_mapping(dec)
         enable_clamp = _parse_strict_yaml_bool(
             safe, "enable_joint_limit_clamp", False, context="flashmimic_decoder.safety"
         )

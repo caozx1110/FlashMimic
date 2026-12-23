@@ -122,43 +122,65 @@ CANONICAL_ACTOR_BUILDERS = frozenset({
     "flashmimic.algorithms.actors:build_actor",
 })
 CANONICAL_MIRROR_BUILDER = "flashmimic.algorithms.mirror:ReplayMirrorTransform"
-CANONICAL_TASK_NAMES = frozenset({
-    "FlashMimicDirectG1Tracking",
-    "FlashMimicDirectT800Tracking",
-})
+CANONICAL_TASK_ROBOTS: dict[str, str] = {
+    "FlashMimicDirectG1Tracking": "g1_29dof",
+    "FlashMimicDirectT800Tracking": "engineai_t800_25dof",
+}
+CANONICAL_TASK_NAMES = frozenset(CANONICAL_TASK_ROBOTS.keys())
+CANONICAL_ROBOT_NAMES = frozenset(CANONICAL_TASK_ROBOTS.values())
 CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
 VALID_TRITON_N_STEPS = frozenset({3})
 
 _CANONICAL_TARGET_ROOTS = frozenset({"flashmimic", "unilab", "unisim", "torch"})
+_RETIRED_TARGET_PREFIXES: tuple[str, ...] = (
+    "unilab.managers.",
+    "unilab.tasks.motion_tracking.common.manager_terms.",
+)
 _DOTTED_TARGET_RE = re.compile(
-    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+(:[A-Za-z_][A-Za-z0-9_.]*)?$"
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+(:[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*)?$"
 )
 _TARGET_KEY_NAMES = frozenset({"_target_", "func", "target"})
 
 
-def _ast_module_defines_symbol(source_path: Path, symbol: str) -> bool:
+def _ast_body_find_symbol(body: list[ast.stmt], symbol: str) -> ast.AST | None:
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+            return node
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == symbol:
+                    return node
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
+            return node
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (alias.asname or alias.name) == symbol:
+                    return node
+    return None
+
+
+def _ast_module_defines_symbol_path(source_path: Path, attrs: list[str]) -> bool:
+    """Verify an attribute path statically in AST; fail closed on unverifiable nested attributes."""
+    if not attrs:
+        return False
     try:
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
     except (OSError, SyntaxError):
         return False
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
-            return True
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == symbol:
-                    return True
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
-            return True
-        elif isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                if (alias.asname or alias.name) == symbol:
-                    return True
-    return False
+    node = _ast_body_find_symbol(tree.body, attrs[0])
+    if node is None:
+        return False
+    for attr in attrs[1:]:
+        if not isinstance(node, ast.ClassDef):
+            return False
+        node = _ast_body_find_symbol(node.body, attr)
+        if node is None:
+            return False
+    return True
 
 
 def validate_dotted_target_value(value: str, path: str) -> None:
-    """Verify a dotted/colon target string references a real canonical symbol."""
+    """Verify a dotted/colon target string references a real, non-retired canonical symbol."""
     spec_str = value.strip()
     if not _DOTTED_TARGET_RE.match(spec_str):
         raise ValueError(f"Invalid dotted target syntax at {path}: {value!r}")
@@ -168,27 +190,34 @@ def validate_dotted_target_value(value: str, path: str) -> None:
             f"Non-canonical dotted target at {path}: {value!r} "
             f"(root package must be one of {sorted(_CANONICAL_TARGET_ROOTS)})"
         )
+    normalized = spec_str.replace(":", ".")
+    for retired_prefix in _RETIRED_TARGET_PREFIXES:
+        if normalized.startswith(retired_prefix):
+            raise ValueError(
+                f"Retired UniLab manager/noise target at {path}: {value!r} "
+                "(FlashMimic TorchEnv Direct uses canonical short term IDs only)"
+            )
     if ":" in spec_str:
         mod_name, attr_path = spec_str.split(":", 1)
     else:
         mod_name, attr_path = spec_str.rsplit(".", 1)
+    attrs = attr_path.split(".")
+    if not attrs or any(not part for part in attrs):
+        raise ValueError(f"Invalid empty segment in dotted target at {path}: {value!r}")
     try:
         mod_spec = importlib.util.find_spec(mod_name)
     except (ModuleNotFoundError, ValueError) as exc:
         raise ValueError(f"Unresolvable dotted target module at {path}: {value!r}") from exc
     if mod_spec is None:
         raise ValueError(f"Nonexistent dotted target module at {path}: {value!r}")
-    attrs = [part for part in attr_path.split(".") if part]
-    if not attrs:
-        raise ValueError(f"Missing target symbol name at {path}: {value!r}")
     try:
         mod = importlib.import_module(mod_name)
     except ImportError as exc:
         origin = getattr(mod_spec, "origin", None)
         if origin and origin.endswith(".py") and Path(origin).is_file():
-            if _ast_module_defines_symbol(Path(origin), attrs[0]):
+            if _ast_module_defines_symbol_path(Path(origin), attrs):
                 return
-        raise ValueError(f"Unimportable dotted target at {path}: {value!r} ({exc})") from exc
+        raise ValueError(f"Unimportable or unverifiable dotted target at {path}: {value!r} ({exc})") from exc
     obj: Any = mod
     for part in attrs:
         if not hasattr(obj, part):
@@ -295,3 +324,79 @@ def check_explicit_motion_param_conflicts(raw: Mapping[str, Any]) -> None:
             if conflict:
                 detail = ", ".join(f"{src}={val!r}" for src, val in delay_sources)
                 raise ValueError(f"Conflicting {dk} declarations: {detail}")
+
+
+def reconcile_robot_and_task_declarations(
+    cfg: Mapping[str, Any],
+    *,
+    outer_robot: Any = None,
+    extra_robot_sources: Mapping[str, Any] | None = None,
+    require_identifiable: bool = False,
+) -> str:
+    """Reconcile every explicit robot, task_name, and actuator-order declaration cleanly."""
+    from flashmimic.robots import REGISTERED_ROBOT_SPECS
+
+    sources: list[tuple[str, str]] = []
+
+    def _add_robot(label: str, raw_val: Any) -> None:
+        if raw_val is None:
+            return
+        if not isinstance(raw_val, str) or raw_val.strip() not in CANONICAL_ROBOT_NAMES:
+            raise ValueError(
+                f"Unsupported robot identifier at {label}: {raw_val!r}; "
+                f"expected one of {sorted(CANONICAL_ROBOT_NAMES)}"
+            )
+        sources.append((label, raw_val.strip()))
+
+    if outer_robot is not None:
+        _add_robot("wrapper.robot", outer_robot)
+    if extra_robot_sources:
+        for label, val in extra_robot_sources.items():
+            _add_robot(label, val)
+
+    if "robot" in cfg and cfg["robot"] is not None:
+        _add_robot("robot", cfg["robot"])
+    fm = cfg.get("flashmimic")
+    if isinstance(fm, Mapping) and fm.get("robot") is not None:
+        _add_robot("flashmimic.robot", fm["robot"])
+
+    training = cfg.get("training")
+    if isinstance(training, Mapping) and training.get("task_name") is not None:
+        tname = training["task_name"]
+        if not isinstance(tname, str) or tname not in CANONICAL_TASK_ROBOTS:
+            raise ValueError(
+                f"Unsupported training.task_name={tname!r}; expected one of {sorted(CANONICAL_TASK_NAMES)}"
+            )
+        sources.append((f"training.task_name({tname})", CANONICAL_TASK_ROBOTS[tname]))
+
+    env_blk = cfg.get("env")
+    if isinstance(env_blk, Mapping):
+        if env_blk.get("robot") is not None:
+            _add_robot("env.robot", env_blk["robot"])
+        acts = env_blk.get("actions")
+        jp = acts.get("joint_pos") if isinstance(acts, Mapping) else None
+        if isinstance(jp, Mapping):
+            if jp.get("robot") is not None:
+                _add_robot("env.actions.joint_pos.robot", jp["robot"])
+            act_names = jp.get("actuator_names")
+            if isinstance(act_names, (list, tuple)) and act_names:
+                matched = [spec.name for spec in REGISTERED_ROBOT_SPECS if tuple(act_names) == spec.joints]
+                if len(matched) == 1:
+                    sources.append(("env.actions.joint_pos.actuator_names", matched[0]))
+        cmds = env_blk.get("commands")
+        mot = cmds.get("motion") if isinstance(cmds, Mapping) else None
+        mp = mot.get("params") if isinstance(mot, Mapping) else None
+        if isinstance(mp, Mapping) and mp.get("robot") is not None:
+            _add_robot("env.commands.motion.params.robot", mp["robot"])
+
+    distinct = {robot for _, robot in sources}
+    if len(distinct) > 1:
+        detail = ", ".join(f"{lbl}={rob!r}" for lbl, rob in sources)
+        raise ValueError(f"Conflicting robot/task declarations: {detail}")
+    if not sources:
+        if require_identifiable:
+            raise ValueError(
+                "Configuration lacks identifiable robot, training.task_name, or env.actions.joint_pos.actuator_names"
+            )
+        return "g1_29dof"
+    return sources[0][1]

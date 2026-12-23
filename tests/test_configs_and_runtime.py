@@ -404,6 +404,51 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
             "retired_runtime_single_process_1g",
             lambda d: d.setdefault("runtime", {}).__setitem__("single_process_1g", True),
         ),
+        (
+            "trailing_dot_target",
+            lambda d: d.setdefault("reward_overrides", {}).__setitem__(
+                "reward.tracking_vr_5point.func", "flashmimic.algorithms.actors:build_actor."
+            ),
+        ),
+        (
+            "unverifiable_nested_triton_attr",
+            lambda d: d.setdefault("action_overrides", {}).__setitem__(
+                "env.actions.joint_pos._target_",
+                "flashmimic.algorithms.n_step_triton:pack_three.MissingSymbol",
+            ),
+        ),
+        (
+            "unverifiable_nested_mirror_attr",
+            lambda d: d.setdefault("reward_overrides", {}).__setitem__(
+                "reward.tracking_vr_5point.func",
+                "flashmimic.algorithms.mirror_cuda:masked_mirror.DoesNotExist",
+            ),
+        ),
+        (
+            "retired_unilab_noise_target",
+            lambda d: d.setdefault("env_overrides", {}).__setitem__(
+                "env.observations.actor.terms.base_ang_vel.noise",
+                {"_target_": "unilab.managers._noise.UniformNoiseCfg", "n_min": -0.2, "n_max": 0.2},
+            ),
+        ),
+        (
+            "retired_unilab_scene_entity_cfg",
+            lambda d: d.setdefault("reward_overrides", {}).__setitem__(
+                "reward.feet_acc.params.asset_cfg._target_",
+                "unilab.managers.SceneEntityCfg",
+            ),
+        ),
+        (
+            "retired_unilab_manager_terms_reward",
+            lambda d: d.setdefault("reward_overrides", {}).__setitem__(
+                "reward.motion_global_root_pos.func",
+                "unilab.tasks.motion_tracking.common.manager_terms.motion_global_anchor_position_error_exp",
+            ),
+        ),
+        (
+            "mismatched_t800_task_name_on_g1",
+            lambda d: d["training"].__setitem__("task_name", "FlashMimicDirectT800Tracking"),
+        ),
     ]
 
     for label, mutate in mutations:

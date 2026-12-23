@@ -53,6 +53,7 @@ from flashmimic.config_schema import (
     CANONICAL_TASK_NAMES,
     VALID_TRITON_N_STEPS,
     check_explicit_motion_param_conflicts,
+    reconcile_robot_and_task_declarations,
     validate_dotted_targets,
 )
 from flashmimic.robots import RobotSpec, from_cfg
@@ -859,7 +860,12 @@ def validate_training_config(
     """Validate and normalize a FlashMimic YAML/JSON config with fail-closed checks."""
     if not isinstance(raw, Mapping):
         raise ValueError(f"Expected config mapping, got {type(raw).__name__}")
-    _check_unknown("top-level", raw, ALLOWED_TOP_LEVEL_KEYS)
+    wrapper_allowed = (
+        ALLOWED_TOP_LEVEL_KEYS | frozenset({"schema", "robot"})
+        if isinstance(raw.get("config"), Mapping)
+        else ALLOWED_TOP_LEVEL_KEYS
+    )
+    _check_unknown("top-level", raw, wrapper_allowed)
     _req_strict_bool("require_core_index", require_core_index)
     _req_strict_bool("allow_uniform_fallback", allow_uniform_fallback)
     _req_strict_bool("verify_paths", verify_paths)
@@ -871,10 +877,12 @@ def validate_training_config(
     validate_dotted_targets(raw)
 
     # Optional explicit overlay merge onto base_config BEFORE validation.
+    outer_robot: Any = None
     if base_config is not None:
         base_doc = dict(base_config) if isinstance(base_config, Mapping) else _load_structured(base_config)
         doc = merge_overlay(base_doc, raw)
     elif isinstance(raw.get("config"), Mapping):
+        outer_robot = raw.get("robot")
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, ALLOWED_TOP_LEVEL_KEYS)
         for k in ("flashmimic", "schedule", "seeds"):
@@ -1022,8 +1030,11 @@ def validate_training_config(
     if algo.get("resume") is True or algo.get("load_run") is not None:
         raise ValueError("algo.resume / algo.load_run are not supported in TrainingRunner yet; pass resume=False, load_run=None.")
 
-    # Resolve RobotSpec & check goal_dim consistency.
-    spec = from_cfg(doc)
+    # Resolve & reconcile RobotSpec against outer robot, training.task_name, and actuator_names.
+    reconciled_robot = reconcile_robot_and_task_declarations(doc, outer_robot=outer_robot)
+    if outer_robot is not None:
+        fm["robot"] = reconciled_robot
+    spec = from_cfg(reconciled_robot)
     actor_cfg = ap.get("actor_config")
     if isinstance(actor_cfg, Mapping) and isinstance(actor_cfg.get("kwargs"), Mapping):
         goal_dim = actor_cfg["kwargs"].get("goal_dim")
@@ -1597,6 +1608,78 @@ class _EagerStepProxy:
         self._world.step()
 
 
+_SWA_RECEIPT_KEYS = frozenset({
+    "path", "checkpoint_path", "weights_path", "artifact_path",
+    "saved_path", "weight_id", "checkpoint_id", "sha256", "receipt", "state_dict",
+})
+
+
+def _parse_swa_receipt(extra: Any) -> dict[str, Any] | None:
+    """Validate an SWA callback receipt; reject None, False, or empty dicts without artifact metadata."""
+    if extra is None or extra is False:
+        return None
+    if isinstance(extra, Path):
+        return {"path": str(extra)}
+    if isinstance(extra, str):
+        return {"receipt": extra.strip()} if extra.strip() else None
+    if isinstance(extra, Mapping):
+        if len(extra) == 0 or extra.get("captured_weights") is False or extra.get("saved") is False:
+            return None
+        for rk in _SWA_RECEIPT_KEYS:
+            if rk not in extra or extra[rk] is None:
+                continue
+            rv = extra[rk]
+            if isinstance(rv, Path):
+                return dict(extra)
+            if isinstance(rv, str) and rv.strip():
+                return dict(extra)
+            if isinstance(rv, (Mapping, bytes, bytearray)) and len(rv) > 0:
+                return dict(extra)
+        return None
+    return None
+
+
+def _record_episode_step(done_tensor: Any, ep_counter: Any, ep_done_acc: Any, ep_len_acc: Any) -> None:
+    """Update device-side per-lane episode length accumulators for one environment sub-step."""
+    done_b = done_tensor.bool()
+    done_f = done_b.float()
+    ep_counter.add_(1.0)
+    ep_done_acc.add_(done_f.sum())
+    ep_len_acc.add_((ep_counter * done_f).sum())
+    ep_counter.masked_fill_(done_b, 0.0)
+
+
+def _compute_step_update_cap(budget_updates: int | None, win_updates: int, default_upes: int) -> int:
+    """Clamp the final step's updates_per_env_step so odd update budgets never overshoot."""
+    if budget_updates is not None and default_upes > 1:
+        remaining = budget_updates - win_updates
+        if 0 < remaining < default_upes:
+            return remaining
+    return default_upes
+
+
+def _check_zero_progress(
+    *,
+    du: int,
+    de: int,
+    stall_on_updates: bool,
+    stall_on_env: bool,
+    streak: int,
+    max_calls: int,
+) -> int:
+    """Advance or reset the zero-progress streak; raise RuntimeError on stall threshold."""
+    made_progress = (du > 0) if stall_on_updates else ((de > 0) if stall_on_env else (du > 0 or de > 0))
+    if not made_progress:
+        streak += 1
+        if streak >= max_calls:
+            raise RuntimeError(
+                f"Zero-progress guard triggered after {streak} consecutive calls "
+                "without active budget clock advancing (check learning_starts vs replay_buffer_n and clock)."
+            )
+        return streak
+    return 0
+
+
 class _EpisodeAccumulatingGraphProxy:
     """Zero-sync device-side episode accumulator invoked on every env sub-step (handles k > 1)."""
 
@@ -1613,12 +1696,7 @@ class _EpisodeAccumulatingGraphProxy:
         self._inner.replay()
         self.replay_calls += 1
         if self.tracking_enabled and self._ep_counter is not None:
-            done_b = self._world.done.bool()
-            done_f = done_b.float()
-            self._ep_counter.add_(1.0)
-            self._ep_done_acc.add_(done_f.sum())
-            self._ep_len_acc.add_((self._ep_counter * done_f).sum())
-            self._ep_counter.masked_fill_(done_b, 0.0)
+            _record_episode_step(self._world.done, self._ep_counter, self._ep_done_acc, self._ep_len_acc)
 
 
 def _extract_manifest_clip_names(manifest_path: Path | str | None) -> list[str] | None:
@@ -2391,34 +2469,6 @@ class TrainingRunner:
         last_swa_saved_update: int | None = None
         log_rows: list[dict[str, Any]] = []
 
-        _swa_receipt_keys = frozenset({
-            "path", "checkpoint_path", "weights_path", "artifact_path",
-            "saved_path", "weight_id", "checkpoint_id", "sha256", "receipt", "state_dict",
-        })
-
-        def _parse_swa_receipt(extra: Any) -> dict[str, Any] | None:
-            if extra is None or extra is False:
-                return None
-            if isinstance(extra, Path):
-                return {"path": str(extra)}
-            if isinstance(extra, str):
-                return {"receipt": extra.strip()} if extra.strip() else None
-            if isinstance(extra, Mapping):
-                if len(extra) == 0 or extra.get("captured_weights") is False or extra.get("saved") is False:
-                    return None
-                for rk in _swa_receipt_keys:
-                    if rk not in extra or extra[rk] is None:
-                        continue
-                    rv = extra[rk]
-                    if isinstance(rv, Path):
-                        return dict(extra)
-                    if isinstance(rv, str) and rv.strip():
-                        return dict(extra)
-                    if isinstance(rv, (Mapping, bytes, bytearray)) and len(rv) > 0:
-                        return dict(extra)
-                return None
-            return None
-
         next_log_env_step = self.log_interval_env_steps
         zero_progress_streak = 0
 
@@ -2457,9 +2507,9 @@ class TrainingRunner:
             clamped_u = False
             clamped_k = False
             if budget_u is not None and isinstance(orig_upes, int) and orig_upes > 1:
-                remaining_u = budget_u - win_updates
-                if 0 < remaining_u < orig_upes:
-                    agent.updates_per_env_step = remaining_u
+                capped_u = _compute_step_update_cap(budget_u, win_updates, orig_upes)
+                if capped_u != orig_upes:
+                    agent.updates_per_env_step = capped_u
                     clamped_u = True
             if (
                 max_env_steps is not None
@@ -2492,16 +2542,14 @@ class TrainingRunner:
                     "step execution must drive the bound environment graph."
                 )
 
-            made_progress = (du > 0) if stall_on_updates else ((de > 0) if stall_on_env else (du > 0 or de > 0))
-            if not made_progress:
-                zero_progress_streak += 1
-                if zero_progress_streak >= self.max_zero_progress_calls:
-                    raise RuntimeError(
-                        f"Zero-progress guard triggered after {zero_progress_streak} consecutive calls "
-                        "without active budget clock advancing (check learning_starts vs replay_buffer_n and clock)."
-                    )
-            else:
-                zero_progress_streak = 0
+            zero_progress_streak = _check_zero_progress(
+                du=du,
+                de=de,
+                stall_on_updates=stall_on_updates,
+                stall_on_env=stall_on_env,
+                streak=zero_progress_streak,
+                max_calls=self.max_zero_progress_calls,
+            )
 
             elapsed = max(0.0, float(self._clock_fn()) - t0)
             snap = self.scheduler.record_step(
