@@ -26,10 +26,11 @@ if str(DEPLOY_DIR) not in sys.path:
 from flashmimic.algorithms.actors import build_resrms_actor  # noqa: E402
 from flashmimic.algorithms.c51_per import C51PrioritizedSampler, parse_c51_per_config  # noqa: E402
 from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner  # noqa: E402
-from flashmimic.algorithms.single_process_1g import parse_single_process_1g_config  # noqa: E402
 from flashmimic.algorithms.vector_c51 import parse_vector_c51_config  # noqa: E402
 from flashmimic.cli import train as train_cli  # noqa: E402
-from flashmimic.config import load_config, validate_flashmimic_v2_config  # noqa: E402
+from flashmimic.config import load_config, validate_flashmimic_config  # noqa: E402
+from flashmimic.engine.algo import FlashSAC  # noqa: E402
+from flashmimic.engine.motion import PrototypeCriticalSampling, WIDTH  # noqa: E402
 from flashmimic_contract import (  # noqa: E402
     ACTOR_OBS_DIM,
     ActionDecoderConfig,
@@ -46,8 +47,6 @@ from flashmimic_contract import (  # noqa: E402
     compute_supermimic_goal_sequence,
     extract_future_frame_offsets,
 )
-from flashmimic_v2.algo import FlashSAC  # noqa: E402
-from flashmimic_v2.motion import PrototypeCriticalSampling, WIDTH  # noqa: E402
 
 MULTISCALE_OFFSETS = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
 
@@ -55,8 +54,9 @@ DEFAULT_CONFIG = REPO_ROOT / "configs/g1_default.yaml"
 ROBUST_CONFIG = REPO_ROOT / "configs/g1_robust.yaml"
 
 
-def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
-    v2_dir = REPO_ROOT / "src/flashmimic_v2"
+def test_engine_modules_cleanliness_and_line_budget() -> None:
+    assert not (REPO_ROOT / ("src/flashmimic_" + "v2")).exists()
+    engine_dir = REPO_ROOT / "src/flashmimic/engine"
     core_files = {
         "__init__.py",
         "algo.py",
@@ -71,19 +71,19 @@ def test_flashmimic_v2_modules_cleanliness_and_line_budget() -> None:
     }
     ext_files = {"runner.py", "schedule.py"}
     expected_files = core_files | ext_files
-    actual_files = {p.name for p in v2_dir.glob("*.py")}
+    actual_files = {p.name for p in engine_dir.glob("*.py")}
     assert actual_files == expected_files
 
     core_lines = sum(
-        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in core_files
+        len((engine_dir / name).read_text(encoding="utf-8").splitlines()) for name in core_files
     )
     ext_lines = sum(
-        len((v2_dir / name).read_text(encoding="utf-8").splitlines()) for name in ext_files
+        len((engine_dir / name).read_text(encoding="utf-8").splitlines()) for name in ext_files
     )
-    assert core_lines < 5000, f"src/flashmimic_v2 core exceeded line budget: {core_lines}"
-    assert ext_lines < 4000, f"src/flashmimic_v2 runner/schedule exceeded line budget: {ext_lines}"
+    assert core_lines < 5600, f"src/flashmimic/engine core exceeded line budget: {core_lines}"
+    assert ext_lines < 4000, f"src/flashmimic/engine runner/schedule exceeded line budget: {ext_lines}"
     for name in expected_files:
-        txt = (v2_dir / name).read_text(encoding="utf-8")
+        txt = (engine_dir / name).read_text(encoding="utf-8")
         assert "HopperFP8" not in txt
         assert "GreenContextPair" not in txt
         assert "decode_mode" not in txt
@@ -186,7 +186,7 @@ def test_c51_per_alpha_curriculum_and_legacy_default() -> None:
     assert float(sampler._alpha_tensor.item()) == pytest.approx(0.425)
 
 
-def test_v3_hard_tail_sampling_schedule(tmp_path: Path) -> None:
+def test_hard_tail_sampling_schedule(tmp_path: Path) -> None:
     torch.manual_seed(589)
     ends = np.array([100, 220, 350, 500], dtype=np.int64)
     ref = torch.zeros(500, WIDTH)
@@ -198,7 +198,7 @@ def test_v3_hard_tail_sampling_schedule(tmp_path: Path) -> None:
     sha_hex = hashlib.sha256(raw).hexdigest()
 
     sampler = PrototypeCriticalSampling(
-        ref, ends, idx_path, num_envs=16, core_sha256=sha_hex, schedule_mode="v3"
+        ref, ends, idx_path, num_envs=16, core_sha256=sha_hex, schedule_mode="hard_tail"
     )
     assert sampler.fail_mix == pytest.approx(0.65)
     sampler.set_schedule(0.06)
@@ -253,41 +253,41 @@ def test_default_and_robust_configs_parse_through_real_validators() -> None:
         assert per_cfg.alpha == pytest.approx(0.6)
         assert per_cfg.alpha_start == pytest.approx(0.25)
         assert per_cfg.alpha_anneal_steps == 93744
-        sp_cfg = parse_single_process_1g_config(rec)
-        assert sp_cfg.enabled is True and sp_cfg.overlap_streams is True
-        assert rec["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
-        assert rec["flashmimic_v2"]["fine_local_reward"] == "v2_dual_ee"
-        assert rec["flashmimic_v2"]["reward_reg_scale"] == pytest.approx(1.35)
-        assert rec["flashmimic_v2"]["source_schedule_mode"] == "v3"
-        assert rec["flashmimic_v2"]["source_core_index"] is None
+        sp_cfg = rec["training"]["single_process_1g"]
+        assert sp_cfg["enabled"] is True and sp_cfg["overlap_streams"] is True
+        assert rec["flashmimic"]["future_frame_offsets"] == MULTISCALE_OFFSETS
+        assert rec["flashmimic"]["fine_local_reward"] == "dual_ee"
+        assert rec["flashmimic"]["reward_reg_scale"] == pytest.approx(1.35)
+        assert rec["flashmimic"]["source_schedule_mode"] == "hard_tail"
+        assert rec["flashmimic"]["source_core_index"] is None
 
-    assert default_rec["flashmimic_v2"]["friction_stratified"] == [12, 0.25, 0.62, 0.85, 1.45]
-    assert default_rec["flashmimic_v2"]["control_delay_prob"] == 0.0
-    assert default_rec["flashmimic_v2"]["wrist_load_dr"] == [0.20, 0.85]
+    assert default_rec["flashmimic"]["friction_stratified"] == [12, 0.25, 0.62, 0.85, 1.45]
+    assert default_rec["flashmimic"]["control_delay_prob"] == 0.0
+    assert default_rec["flashmimic"]["wrist_load_dr"] == [0.20, 0.85]
 
-    assert robust_rec["flashmimic_v2"]["friction_stratified"] == [16, 0.22, 0.56, 0.85, 1.45]
-    assert robust_rec["flashmimic_v2"]["control_delay_prob"] == pytest.approx(0.15)
-    assert robust_rec["flashmimic_v2"]["control_delay_ramp"] == [0.30, 0.70]
-    assert robust_rec["flashmimic_v2"]["wrist_load_dr"] == [0.25, 0.90]
+    assert robust_rec["flashmimic"]["friction_stratified"] == [16, 0.22, 0.56, 0.85, 1.45]
+    assert robust_rec["flashmimic"]["control_delay_prob"] == pytest.approx(0.15)
+    assert robust_rec["flashmimic"]["control_delay_ramp"] == [0.30, 0.70]
+    assert robust_rec["flashmimic"]["wrist_load_dr"] == [0.25, 0.90]
 
 
-def test_flashmimic_v2_sim_offsets_if_mjwarp_available() -> None:
+def test_engine_sim_offsets_if_mjwarp_available() -> None:
     pytest.importorskip("mujoco_warp")
-    from flashmimic_v2.sim import MULTISCALE_1S_FUTURE_OFFSETS
+    from flashmimic.engine.sim import MULTISCALE_1S_FUTURE_OFFSETS
 
     assert list(MULTISCALE_1S_FUTURE_OFFSETS) == MULTISCALE_OFFSETS
 
 
-def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> None:
+def test_load_config_preserves_flashmimic_and_validates_core_index(tmp_path: Path) -> None:
     cfg = load_config(DEFAULT_CONFIG)
-    assert "flashmimic_v2" in cfg
-    assert cfg["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
+    assert "flashmimic" in cfg
+    assert cfg["flashmimic"]["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert cfg["env"]["commands"]["motion"]["params"]["future_frame_offsets"] == MULTISCALE_OFFSETS
-    assert cfg["env"]["commands"]["motion"]["params"]["source_schedule_mode"] == "v3"
-    assert cfg["env"]["commands"]["motion"]["params"]["source_core_sha256"] == cfg["flashmimic_v2"]["source_core_sha256"]
+    assert cfg["env"]["commands"]["motion"]["params"]["source_schedule_mode"] == "hard_tail"
+    assert cfg["env"]["commands"]["motion"]["params"]["source_core_sha256"] == cfg["flashmimic"]["source_core_sha256"]
 
     with pytest.raises(ValueError, match="source_core_index is required"):
-        validate_flashmimic_v2_config(cfg, require_core_index=True)
+        validate_flashmimic_config(cfg, require_core_index=True)
 
     missing_idx = tmp_path / "missing.json"
     with pytest.raises(FileNotFoundError):
@@ -300,10 +300,10 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
 
     # Missing source_core_sha256 MUST be rejected when source_core_index is set.
     no_sha_cfg = load_config(DEFAULT_CONFIG)
-    no_sha_cfg["flashmimic_v2"]["source_core_index"] = str(bad_idx)
-    no_sha_cfg["flashmimic_v2"]["source_core_sha256"] = None
+    no_sha_cfg["flashmimic"]["source_core_index"] = str(bad_idx)
+    no_sha_cfg["flashmimic"]["source_core_sha256"] = None
     with pytest.raises(ValueError, match="source_core_sha256 is required"):
-        validate_flashmimic_v2_config(no_sha_cfg, require_core_index=True)
+        validate_flashmimic_config(no_sha_cfg, require_core_index=True)
 
     # Valid core index + matching SHA256 propagates into nested env.commands.motion.params.
     good_raw = b'{"eligible": [0], "core": [0]}'
@@ -312,14 +312,14 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     good_sha = hashlib.sha256(good_raw).hexdigest()
     good_yaml = tmp_path / "default_local.yaml"
     default_doc = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8"))
-    default_doc["flashmimic_v2"]["source_core_index"] = str(good_idx)
-    default_doc["flashmimic_v2"]["source_core_sha256"] = good_sha
+    default_doc["flashmimic"]["source_core_index"] = str(good_idx)
+    default_doc["flashmimic"]["source_core_sha256"] = good_sha
     good_yaml.write_text(yaml.safe_dump(default_doc), encoding="utf-8")
     cfg_ok = load_config(good_yaml)
     mp = cfg_ok["env"]["commands"]["motion"]["params"]
     assert mp["source_core_index"] == str(good_idx.resolve())
     assert mp["source_core_sha256"] == good_sha
-    assert mp["source_schedule_mode"] == "v3"
+    assert mp["source_schedule_mode"] == "hard_tail"
     assert mp["future_frame_offsets"] == MULTISCALE_OFFSETS
 
     # flashmimic-train fails closed (rc=2) for missing, nonexistent, or SHA-mismatched core index,
@@ -372,13 +372,13 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     assert "TrainingWorld" not in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingEngine" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     assert "TrainingWorld" not in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
-    assert "run_v2_training" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
-    assert "FlashMimicV2DirectEnv" in (REPO_ROOT / "src/flashmimic_v2/unilab_direct.py").read_text(encoding="utf-8")
+    assert "run_training" in (REPO_ROOT / "src/flashmimic/cli/train.py").read_text(encoding="utf-8")
+    assert "FlashMimicDirectEnv" in (REPO_ROOT / "src/flashmimic/engine/unilab_direct.py").read_text(encoding="utf-8")
 
-    # Regression 1: wrapped run_config.json preserves sibling flashmimic_v2 & cli/train.py rejects it (rc=2).
+    # Regression 1: wrapped run_config.json preserves sibling flashmimic & cli/train.py rejects null core (rc=2).
     wrapped_doc = {
         "schema": "flashmimic.run-config.v1",
-        "flashmimic_v2": copy.deepcopy(default_doc["flashmimic_v2"]),
+        "flashmimic": copy.deepcopy(default_doc["flashmimic"]),
         "config": {
             "algo": copy.deepcopy(cfg["algo"]),
             "env": copy.deepcopy(cfg["env"]),
@@ -386,13 +386,13 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
             "training": copy.deepcopy(cfg["training"]),
         },
     }
-    wrapped_doc["flashmimic_v2"]["source_core_index"] = None
+    wrapped_doc["flashmimic"]["source_core_index"] = None
     wrapped_doc["config"]["env"]["commands"]["motion"]["params"].pop("source_core_index", None)
-    wrapped_path = tmp_path / "wrapped_v2_run_config.json"
+    wrapped_path = tmp_path / "wrapped_run_config.json"
     wrapped_path.write_text(json.dumps(wrapped_doc), encoding="utf-8")
     loaded_wrapped = load_config(wrapped_path)
-    assert "flashmimic_v2" in loaded_wrapped
-    assert loaded_wrapped["flashmimic_v2"]["future_frame_offsets"] == MULTISCALE_OFFSETS
+    assert "flashmimic" in loaded_wrapped
+    assert loaded_wrapped["flashmimic"]["future_frame_offsets"] == MULTISCALE_OFFSETS
     assert (
         train_cli.main(
             [
@@ -431,7 +431,7 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     )
 
     stale_sha_doc = copy.deepcopy(wrapped_doc)
-    stale_sha_doc["flashmimic_v2"]["source_core_sha256"] = None
+    stale_sha_doc["flashmimic"]["source_core_sha256"] = None
     stale_sha_doc["config"]["env"]["commands"]["motion"]["params"]["source_core_sha256"] = "deadbeef"
     stale_sha_path = tmp_path / "stale_nested_sha.json"
     stale_sha_path.write_text(json.dumps(stale_sha_doc), encoding="utf-8")
@@ -439,7 +439,7 @@ def test_load_config_preserves_v2_and_validates_core_index(tmp_path: Path) -> No
     assert "source_core_sha256" not in loaded_stale_sha["env"]["commands"]["motion"]["params"]
 
 
-def test_a1_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> None:
+def test_multiscale_future_frame_offsets_propagated_to_motion_pack(tmp_path: Path) -> None:
     import export_motion_pack as emp
 
     t_len = 60

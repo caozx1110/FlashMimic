@@ -1,7 +1,7 @@
-"""直接调用固定版本 SONIC 源码，把 Bones CSV 转为 motion store 的机器人字段。
+"""Convert Bones CSV files into motion-store robot fields using the pinned GEAR-SONIC source.
 
-调用者须将官方 checkout 放入 Python import path，并在独立环境安装其依赖。
-这里不复制插值、FK 或速度算法，也不修改官方源码或已安装框架。
+Callers must place the pinned upstream checkout on ``PYTHONPATH`` with its dependencies
+installed in an isolated environment. No interpolation, FK, or velocity code is duplicated here.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def file_sha256(path: Path) -> str:
 
 
 def validate_robot_fields(fields: dict[str, np.ndarray]) -> int:
-    """验证持久化 ABI，不改写数值或四元数符号。"""
+    """Validate persisted motion-store robot field ABI without modifying values or quaternion signs."""
     if set(fields) != set(ROBOT_FIELD_SHAPES):
         raise ValueError("Robot fields do not match the motion-store ABI")
     frames = len(fields["root_pos"])
@@ -75,7 +75,7 @@ def validate_robot_fields(fields: dict[str, np.ndarray]) -> int:
 
 
 class OfficialRobotAdapter:
-    """CPU 适配器；一个实例可顺序转换多个 motion，复用官方 mesh parser。"""
+    """CPU adapter converting motions sequentially while reusing the upstream mesh parser."""
 
     def __init__(self, official_root: str | Path, *, asset_root: str | Path | None = None):
         from omegaconf import OmegaConf
@@ -163,7 +163,7 @@ class OfficialRobotAdapter:
         return module
 
     def provenance(self) -> dict[str, Any]:
-        """记录实际算法源码、MJCF 和全部 mesh，避免仅凭目录名宣称版本一致。"""
+        """Record exact source, MJCF, and mesh SHA-256 hashes for full reproducibility."""
         module_names = (
             "gear_sonic.data_process.convert_soma_csv_to_motion_lib",
             "gear_sonic.utils.motion_lib.torch_humanoid_batch",
@@ -197,7 +197,7 @@ class OfficialRobotAdapter:
         }
 
     def convert_csv(self, csv_path: str | Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        """执行官方 CSV120→stride4 PKL30→官方 FK50，不从旧 store 读取数值。"""
+        """Run upstream 120 Hz CSV -> stride-4 30 Hz PKL -> 50 Hz FK directly from source."""
         sequence = self.converter.load_bones_csv(str(csv_path))
         entry = self.converter.convert_sequence(sequence, fps=120)
         entry = self.converter.downsample_sequence(entry, fps_source=120, fps_target=30)

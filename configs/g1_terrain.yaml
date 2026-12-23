@@ -9,13 +9,14 @@
 # terrain observation/mirror terms, and piecewise knots, e.g.:
 #   terrain_prob_knots: [[0.0, 0.15], [0.06, 0.15], [0.20, 0.30], [0.60, 0.30], [0.85, 0.08], [1.0, 0.08]]
 
-flashmimic_v2:
+flashmimic:
   variant: g1_terrain_default_off
   terrain_enabled: false        # Set to true (with sampler: FlatTerrainMixedSampling) to enable terrain co-training
   terrain_box_slots: 0          # Set to 12 to enable analytical 12-box terrain geoms
   terrain_prob_knots: null      # Optional piecewise flat-polish schedule knots
   checkpoint_selection: ema
-  engine: src/flashmimic_v2
+  engine: flashmimic.engine
+  motion_table_storage: cuda
   wall_clock_minutes: 90
   updates_per_minute: 2976
   schedule_steps: 267840
@@ -26,7 +27,7 @@ flashmimic_v2:
   fast_pipeline: true
   updates_per_env_step: 2
   future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
-  fine_local_reward: v2_dual_ee
+  fine_local_reward: dual_ee
   reward_reg_scale: 1.35
   friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   control_delay_prob: 0.0
@@ -35,7 +36,7 @@ flashmimic_v2:
   sampler: PrototypeCriticalSampling
   source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
   source_core_sha256: 4e8f77d856ec9d938d8de17ad374d9dec072cebac02ffaa5293af33c837f159c
-  source_schedule_mode: v3
+  source_schedule_mode: hard_tail
   mjwarp_njmax: 768
 
 algo:
@@ -153,7 +154,7 @@ env_overrides:
   env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
   env.mjwarp_nconmax: 64
   env.mjwarp_njmax: 768
-  env.fine_local_reward: v2_dual_ee
+  env.fine_local_reward: dual_ee
   env.reward_reg_scale: 1.35
   env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   env.control_delay_prob: 0.0

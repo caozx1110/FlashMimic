@@ -681,7 +681,7 @@ class AnalyticalTerrainTable:
 class AnalyticalTerrainManager:
     """Per-environment <=12-box analytical terrain owner for MJWarp and CPU MuJoCo.
 
-    Bound once during ``SonicTensorMotionCommand.__init__`` (cold path, before any
+    Bound once during environment initialization (cold path, before any
     ``ObsGraph`` / ``StepGraph`` / ``autoreset_cuda_graph`` capture). Every reset updates
     only pre-allocated fixed-address GPU buffers in-place with zero host synchronization.
     """

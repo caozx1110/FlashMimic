@@ -13,16 +13,16 @@ from typing import Any
 import yaml
 
 from flashmimic.tasks.constants import GROUND_GEOM_NAMES, GROUND_SUPPORT_BODY_NAMES
-from flashmimic_v2.runner import (
+from flashmimic.engine.runner import (
     ALLOWED_ACTION_JOINT_POS_KEYS,
     ALLOWED_ALGO_KEYS,
     ALLOWED_ALGO_PARAMS_KEYS,
     ALLOWED_ENV_KEYS,
+    ALLOWED_FLASHMIMIC_KEYS,
     ALLOWED_SUB_KEYS,
     ALLOWED_TOP_LEVEL_KEYS,
-    ALLOWED_V2_KEYS,
 )
-from flashmimic_v2.schedule import TrainingScheduleConfig
+from flashmimic.engine.schedule import TrainingScheduleConfig
 
 DEFAULT_RECIPE_NAME = "g1_default.yaml"
 
@@ -40,7 +40,6 @@ _MODULE_REMAP: dict[str, str] = {
     "tasks.tensor_observations": "flashmimic.tasks.tensor_observations",
     "tasks.tensor_terms": "flashmimic.tasks.tensor_terms",
     "tasks.tensor_actions": "flashmimic.tasks.tensor_actions",
-    "tasks.tensor_command": "flashmimic.tasks.tensor_command",
     "tasks.critic_support": "flashmimic.tasks.critic_support",
     "tasks.official_events": "flashmimic.tasks.domain_randomization",
     "tasks.official_physics": "flashmimic.tasks.domain_randomization",
@@ -52,8 +51,6 @@ _MODULE_REMAP: dict[str, str] = {
 
 _SYMBOL_ALIASES: dict[str, str] = {
     "SonicTensorJointPositionActionCfg": "FlashMimicJointPositionActionCfg",
-    "SonicTensorMotionCommandCfg": "FlashMimicMotionCommandCfg",
-    "SonicTensorMotionParamsCfg": "FlashMimicMotionParamsCfg",
 }
 
 _BUILDER_REMAP: dict[str, str] = {
@@ -122,7 +119,7 @@ def normalize_target_string(value: str) -> str:
     if value == "sonic://scene_sonic.xml":
         return "flashmimic://scene_flashmimic.xml"
     if value == "SonicTorchFlashSACG1Tracking":
-        return "FlashMimicV2DirectG1Tracking"
+        return "FlashMimicDirectG1Tracking"
 
     # Builder syntax: ``pkg.mod:fn``
     if ":" in value:
@@ -207,10 +204,10 @@ def _check_unknown_keys(section: str, mapping: Mapping[str, Any], allowed: froze
 
 
 def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
-    """Enforce unknown-field rejection aligned with ``flashmimic_v2.runner.validate_v2_config``."""
+    """Enforce unknown-field rejection aligned with ``flashmimic.engine.runner.validate_training_config``."""
     _check_unknown_keys("top-level", cfg, _ALLOWED_CONFIG_TOP_KEYS)
-    if isinstance(cfg.get("flashmimic_v2"), Mapping):
-        _check_unknown_keys("flashmimic_v2", cfg["flashmimic_v2"], ALLOWED_V2_KEYS)
+    if isinstance(cfg.get("flashmimic"), Mapping):
+        _check_unknown_keys("flashmimic", cfg["flashmimic"], ALLOWED_FLASHMIMIC_KEYS)
     if isinstance(cfg.get("schedule"), Mapping):
         _check_unknown_keys("schedule", cfg["schedule"], _ALLOWED_SCHEDULE_KEYS)
     if isinstance(cfg.get("algo"), Mapping):
@@ -244,7 +241,7 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
             if f"env.{dk}" in recipe["env_overrides"] and recipe["env_overrides"][f"env.{dk}"] is not None:
                 explicit_overlay_env_delay.add(dk)
 
-    for section in ("algo", "training", "env", "reward", "runtime", "flashmimic_v2", "schedule", "seeds"):
+    for section in ("algo", "training", "env", "reward", "runtime", "flashmimic", "schedule", "seeds"):
         if section in recipe:
             if not isinstance(recipe[section], Mapping):
                 raise ValueError(f"overlay.{section} must be a mapping")
@@ -284,18 +281,18 @@ def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> di
                     continue
             _set_dotted(cfg, key, value)
 
-    # Propagate overlay flashmimic_v2 delay keys over inherited base defaults; reject explicit conflicts.
-    ov_v2 = recipe.get("flashmimic_v2") if isinstance(recipe.get("flashmimic_v2"), Mapping) else {}
+    # Propagate overlay flashmimic delay keys over inherited base defaults; reject explicit conflicts.
+    ov_fm = recipe.get("flashmimic") if isinstance(recipe.get("flashmimic"), Mapping) else {}
     env_cfg = cfg.setdefault("env", {})
     for dk in _delay_keys:
-        if dk in ov_v2 and ov_v2[dk] is not None:
-            vv = ov_v2[dk]
+        if dk in ov_fm and ov_fm[dk] is not None:
+            vv = ov_fm[dk]
             if dk in explicit_overlay_env_delay:
                 ev = env_cfg.get(dk)
                 conflict = (ev != vv) if isinstance(vv, (list, tuple)) else (abs(float(ev) - float(vv)) > 1e-9)
                 if conflict:
                     raise ValueError(
-                        f"Conflicting explicit env.{dk}={ev!r} vs flashmimic_v2.{dk}={vv!r}; "
+                        f"Conflicting explicit env.{dk}={ev!r} vs flashmimic.{dk}={vv!r}; "
                         "update a single source of truth."
                     )
             else:
@@ -382,73 +379,79 @@ def load_yaml_or_json(path: Path | str) -> dict[str, Any]:
     return data
 
 
-def validate_flashmimic_v2_config(
+def validate_flashmimic_config(
     cfg: Mapping[str, Any],
     *,
     require_core_index: bool = False,
 ) -> dict[str, Any]:
-    """Validate ``flashmimic_v2`` section (schema + optional ``source_core_index`` existence & SHA256)."""
-    v2 = cfg.get("flashmimic_v2")
-    if not isinstance(v2, Mapping):
-        raise ValueError("Missing or non-mapping 'flashmimic_v2' section")
-    _check_unknown_keys("flashmimic_v2", v2, ALLOWED_V2_KEYS)
+    """Validate ``flashmimic`` section (schema + optional ``source_core_index`` existence & SHA256)."""
+    fm = cfg.get("flashmimic")
+    if not isinstance(fm, Mapping):
+        raise ValueError("Missing or non-mapping 'flashmimic' section")
+    _check_unknown_keys("flashmimic", fm, ALLOWED_FLASHMIMIC_KEYS)
 
-    offsets = v2.get("future_frame_offsets")
+    offsets = fm.get("future_frame_offsets")
     if not isinstance(offsets, (list, tuple)) or len(offsets) != 10:
         raise ValueError(
-            f"flashmimic_v2.future_frame_offsets must be a 10-element list of ints, got {offsets!r}"
+            f"flashmimic.future_frame_offsets must be a 10-element list of ints, got {offsets!r}"
         )
     if any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in offsets) or any(
         b <= a for a, b in zip(offsets, offsets[1:])
     ):
         raise ValueError(
-            f"flashmimic_v2.future_frame_offsets must be strictly increasing ints >= 1, got {offsets!r}"
+            f"flashmimic.future_frame_offsets must be strictly increasing ints >= 1, got {offsets!r}"
         )
 
-    fine_mode = v2.get("fine_local_reward")
-    if fine_mode not in ("off", "v2_dual", "v2_dual_ee"):
+    fine_mode = fm.get("fine_local_reward")
+    if fine_mode not in ("off", "dual", "dual_ee"):
         raise ValueError(
-            f"flashmimic_v2.fine_local_reward must be one of ('off', 'v2_dual', 'v2_dual_ee'), got {fine_mode!r}"
+            f"flashmimic.fine_local_reward must be one of ('off', 'dual', 'dual_ee'), got {fine_mode!r}"
         )
 
-    fric = v2.get("friction_stratified")
+    storage = fm.get("motion_table_storage")
+    if storage is not None and str(storage).strip().lower() not in ("cuda", "cpu_pinned"):
+        raise ValueError(
+            f"flashmimic.motion_table_storage must be 'cuda' or 'cpu_pinned', got {storage!r}"
+        )
+
+    fric = fm.get("friction_stratified")
     if fric is not None and (not isinstance(fric, (list, tuple)) or len(fric) != 5):
         raise ValueError(
-            f"flashmimic_v2.friction_stratified must be null or length-5 list, got {fric!r}"
+            f"flashmimic.friction_stratified must be null or length-5 list, got {fric!r}"
         )
 
-    delay_prob = float(v2.get("control_delay_prob", 0.0))
+    delay_prob = float(fm.get("control_delay_prob", 0.0))
     if not (0.0 <= delay_prob <= 1.0):
         raise ValueError(
-            f"flashmimic_v2.control_delay_prob must be in [0, 1], got {delay_prob!r}"
+            f"flashmimic.control_delay_prob must be in [0, 1], got {delay_prob!r}"
         )
 
-    wrist_dr = v2.get("wrist_load_dr")
+    wrist_dr = fm.get("wrist_load_dr")
     if wrist_dr is not None and (not isinstance(wrist_dr, (list, tuple)) or len(wrist_dr) != 2):
         raise ValueError(
-            f"flashmimic_v2.wrist_load_dr must be null or length-2 list, got {wrist_dr!r}"
+            f"flashmimic.wrist_load_dr must be null or length-2 list, got {wrist_dr!r}"
         )
 
     # Validate optional analytical terrain settings (default OFF).
-    terrain_enabled = v2.get("terrain_enabled")
+    terrain_enabled = fm.get("terrain_enabled")
     if terrain_enabled is not None and not isinstance(terrain_enabled, bool):
         raise ValueError(
-            f"flashmimic_v2.terrain_enabled must be a strict bool, got {terrain_enabled!r}"
+            f"flashmimic.terrain_enabled must be a strict bool, got {terrain_enabled!r}"
         )
-    terrain_slots = v2.get("terrain_box_slots", 0)
+    terrain_slots = fm.get("terrain_box_slots", 0)
     if (
         isinstance(terrain_slots, bool)
         or not isinstance(terrain_slots, int)
         or not (0 <= terrain_slots <= 12)
     ):
         raise ValueError(
-            f"flashmimic_v2.terrain_box_slots must be an integer in [0, 12], got {terrain_slots!r}"
+            f"flashmimic.terrain_box_slots must be an integer in [0, 12], got {terrain_slots!r}"
         )
-    terrain_knots = v2.get("terrain_prob_knots")
+    terrain_knots = fm.get("terrain_prob_knots")
     if terrain_knots is not None:
         if not isinstance(terrain_knots, (list, tuple)) or len(terrain_knots) < 1:
             raise ValueError(
-                f"flashmimic_v2.terrain_prob_knots must be null or non-empty list of [frac, prob], got {terrain_knots!r}"
+                f"flashmimic.terrain_prob_knots must be null or non-empty list of [frac, prob], got {terrain_knots!r}"
             )
         prev_frac = -1.0
         for knot in terrain_knots:
@@ -459,36 +462,36 @@ def validate_flashmimic_v2_config(
                 raise ValueError(f"Invalid terrain_prob_knots schedule point: {knot!r}")
             prev_frac = frac
 
-    core_index = v2.get("source_core_index")
-    core_sha = v2.get("source_core_sha256")
+    core_index = fm.get("source_core_index")
+    core_sha = fm.get("source_core_sha256")
     if core_index is None:
         if require_core_index:
             raise ValueError(
-                "flashmimic_v2.source_core_index is required for prototype-warmup training; "
+                "flashmimic.source_core_index is required for prototype-warmup training; "
                 "pass --core-index /path/to/core_index.json, set FLASHMIMIC_CORE_INDEX, "
                 "or explicitly pass --allow-uniform-fallback."
             )
     else:
         if not isinstance(core_index, str) or not core_index.strip():
             raise ValueError(
-                f"flashmimic_v2.source_core_index must be a non-empty path or null, got {core_index!r}"
+                f"flashmimic.source_core_index must be a non-empty path or null, got {core_index!r}"
             )
         idx_path = Path(core_index).expanduser().resolve()
         if not idx_path.is_file():
             raise FileNotFoundError(
-                f"flashmimic_v2.source_core_index file not found: {idx_path}"
+                f"flashmimic.source_core_index file not found: {idx_path}"
             )
         if not isinstance(core_sha, str) or not core_sha.strip():
             raise ValueError(
-                "flashmimic_v2.source_core_sha256 is required when source_core_index is set."
+                "flashmimic.source_core_sha256 is required when source_core_index is set."
             )
         actual_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
         if actual_sha != core_sha.strip().lower():
             raise ValueError(
-                f"flashmimic_v2.source_core_index SHA256 mismatch for {idx_path}: "
+                f"flashmimic.source_core_index SHA256 mismatch for {idx_path}: "
                 f"expected {core_sha}, got {actual_sha}"
             )
-    return dict(v2)
+    return dict(fm)
 
 
 def load_config(
@@ -517,7 +520,7 @@ def load_config(
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
         # Full run_config.json document
         cfg = normalize_config_targets(copy.deepcopy(raw["config"]))
-        for k in ("flashmimic_v2", "schedule", "seeds"):
+        for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in cfg:
                 cfg[k] = copy.deepcopy(raw[k])
         _validate_known_structure(cfg)
@@ -573,39 +576,41 @@ def load_config(
     if output_dir is not None:
         cfg["training"]["log_dir"] = str(Path(output_dir).expanduser().resolve())
 
-    if "flashmimic_v2" in cfg:
+    if "flashmimic" in cfg:
         sha_val = source_core_sha256 or os.environ.get("FLASHMIMIC_SOURCE_CORE_SHA256")
         if isinstance(sha_val, str) and sha_val.strip():
-            cfg["flashmimic_v2"]["source_core_sha256"] = sha_val.strip().lower()
+            cfg["flashmimic"]["source_core_sha256"] = sha_val.strip().lower()
         core_val = core_index or os.environ.get("FLASHMIMIC_CORE_INDEX")
         if isinstance(core_val, (str, Path)) and str(core_val).strip():
-            cfg["flashmimic_v2"]["source_core_index"] = str(Path(core_val).expanduser().resolve())
-        v2 = validate_flashmimic_v2_config(cfg, require_core_index=False)
+            cfg["flashmimic"]["source_core_index"] = str(Path(core_val).expanduser().resolve())
+        fm = validate_flashmimic_config(cfg, require_core_index=False)
         motion_params = (
             cfg.setdefault("env", {})
             .setdefault("commands", {})
             .setdefault("motion", {})
             .setdefault("params", {})
         )
-        motion_params["future_frame_offsets"] = list(v2["future_frame_offsets"])
-        if v2.get("source_core_index") is not None:
-            resolved_idx = str(Path(v2["source_core_index"]).expanduser().resolve())
-            cfg["flashmimic_v2"]["source_core_index"] = resolved_idx
+        motion_params["future_frame_offsets"] = list(fm["future_frame_offsets"])
+        if fm.get("motion_table_storage") is not None:
+            motion_params["motion_table_storage"] = str(fm["motion_table_storage"]).strip().lower()
+        if fm.get("source_core_index") is not None:
+            resolved_idx = str(Path(fm["source_core_index"]).expanduser().resolve())
+            cfg["flashmimic"]["source_core_index"] = resolved_idx
             motion_params["source_core_index"] = resolved_idx
-            motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+            motion_params["source_core_sha256"] = str(fm["source_core_sha256"]).strip().lower()
         else:
             if motion_params.get("source_core_index") is not None:
                 raise ValueError(
                     "Unverified nested env.commands.motion.params.source_core_index is not allowed "
-                    "when flashmimic_v2.source_core_index is null; pass --core-index or set "
-                    "flashmimic_v2.source_core_index with source_core_sha256."
+                    "when flashmimic.source_core_index is null; pass --core-index or set "
+                    "flashmimic.source_core_index with source_core_sha256."
                 )
             motion_params.pop("source_core_index", None)
-            if v2.get("source_core_sha256") is not None:
-                motion_params["source_core_sha256"] = str(v2["source_core_sha256"]).strip().lower()
+            if fm.get("source_core_sha256") is not None:
+                motion_params["source_core_sha256"] = str(fm["source_core_sha256"]).strip().lower()
             else:
                 motion_params.pop("source_core_sha256", None)
-        if v2.get("source_schedule_mode") is not None:
-            motion_params["source_schedule_mode"] = str(v2["source_schedule_mode"])
+        if fm.get("source_schedule_mode") is not None:
+            motion_params["source_schedule_mode"] = str(fm["source_schedule_mode"])
 
     return cfg

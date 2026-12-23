@@ -1,45 +1,27 @@
-"""Pausable FlashSAC replay pipeline with FP16 GPU ring storage and lifecycle hooks.
-
-Subclasses UniLab's ``AgeBiasedReplayPipeline`` (Apache-2.0) to support
-checkpoint lifecycle pause/retention audits and mixed-precision FP16 ring
-storage (keeping rewards/dones/truncated authoritative in FP32 and up-casting
-sampled batches back to FP32).
-"""
+"""In-process GPU replay ring buffer with FP16 storage, 3-step Triton gather, PER, and mirror transform."""
 
 from __future__ import annotations
 
-import inspect
-import threading
-import time
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from dataclasses import asdict
-from typing import Any, cast
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import torch
-from unilab.rl.algos.flash_sac.replay import (
-    AgeBiasedReplayPipeline,
-    sample_biased_replay_indices,
-)
-from unilab.rl.runtime.device import sync_device
-from unilab.rl.runtime.ipc.completion import wait_completion
-from unilab.rl.runtime.ipc.replay_pipelines.device import (
-    _ring_spans,
-    _validate_device_memory_budget,
+from unilab.rl.algos.flash_sac.replay import sample_biased_replay_indices
+from unilab.rl.runtime.ipc.replay_pipelines.device import _ring_spans
+
+from .c51_per import C51PERConfig, C51PrioritizedSampler
+from .n_step import (
+    N_STEP_KEYS,
+    TD_LAMBDA_KEYS,
+    gather_n_step,
+    n_step_columns,
 )
 
 _SCALAR_INDEX = {"rewards": 0, "dones": 1, "truncated": 2}
 
 
 def normalize_replay_storage_dtype(value: str | torch.dtype) -> torch.dtype:
-    """Resolve the packed device-ring storage dtype.
-
-    ``float16`` stores the bounded columns (obs/next_obs/actions and, when
-    present, critic/next_critic) as fp16 and keeps rewards/dones/truncated in
-    a separate fp32 column block; sampled batches are up-cast to fp32 during
-    the gather. ``float32`` keeps the entire ring in fp32. Unknown spellings
-    fail closed.
-    """
+    """Resolve the packed device-ring storage dtype (``float16`` or ``float32``)."""
     if isinstance(value, torch.dtype):
         dtype = value
     else:
@@ -79,79 +61,6 @@ def replay_storage_bytes(
     return ring_bytes, scalar_bytes
 
 
-def install_storage_dtype_preflight(*, storage_dtype: str | torch.dtype) -> None:
-    """Make UniLab's conservative CUDA pre-flight budget aware of ``storage_dtype``.
-
-    ``DoubleBufferOffPolicyRunner._learn_impl`` imports
-    ``estimate_cuda_tensor_runtime_bytes`` at call time and assumes full-FP32
-    replay storage (``capacity * row_width * 4``). When ``storage_dtype`` is
-    ``float16``, replace the storage term with the mixed FP16 ring + FP32 scalar
-    block (plus gather scratch) so 24 GB / 48 GB GPUs are not falsely rejected.
-    Calling with ``float32`` restores the original estimator.
-    """
-    from unilab.rl.runtime.ipc import memory_budget as mb
-
-    dtype = normalize_replay_storage_dtype(storage_dtype)
-    original = getattr(
-        mb.estimate_cuda_tensor_runtime_bytes,
-        "_storage_dtype_original",
-        mb.estimate_cuda_tensor_runtime_bytes,
-    )
-    if dtype == torch.float32:
-        mb.estimate_cuda_tensor_runtime_bytes = original
-        return
-
-    dtype_name = str(dtype).removeprefix("torch.")
-
-    def estimate(**kwargs: Any) -> dict[str, Any]:
-        out = dict(original(**kwargs))
-        rows = int(kwargs["replay_buffer_n"]) * int(kwargs["num_envs"])
-        row_width = int(out["replay_row_width"])
-        sample_count = int(kwargs["sample_count"])
-        ring_bytes, scalar_bytes = replay_storage_bytes(
-            capacity=rows, storage_width=row_width, storage_dtype=dtype
-        )
-        storage = ring_bytes + scalar_bytes
-        gather_scratch = sample_count * (row_width * dtype.itemsize + 3 * 4)
-        exact = storage + int(out["learner_batch_slots"]) + gather_scratch + int(out["replay_ingress"])
-        overhead = max(
-            int(exact * mb.CUDA_TENSOR_RUNTIME_OVERHEAD_FRACTION),
-            mb.CUDA_TENSOR_RUNTIME_MIN_OVERHEAD_BYTES,
-        )
-        packed = int(out["replay_storage"])
-        out.update(
-            replay_storage=storage,
-            replay_storage_dtype=dtype_name,
-            replay_storage_ring_bytes=ring_bytes,
-            replay_storage_scalar_bytes=scalar_bytes,
-            replay_gather_scratch_bytes=gather_scratch,
-            conservative_replay_overhead=overhead,
-            total=int(out["inference_total"]) + exact + overhead,
-        )
-        out["breakdown"] = (
-            f"[ReplayStorage] dtype={dtype_name} pre-flight replay storage {storage / 1024**2:.1f} MB "
-            f"(ring {ring_bytes / 1024**2:.1f} MB + fp32 scalars {scalar_bytes / 1024**2:.1f} MB; "
-            f"fp32 would be {packed / 1024**2:.1f} MB); gather scratch {gather_scratch / 1024**2:.1f} MB; "
-            f"slack {overhead / 1024**2:.1f} MB; total {out['total'] / 1024**2:.1f} MB\n"
-            + str(out["breakdown"])
-        )
-        return out
-
-    estimate._storage_dtype_original = original  # type: ignore[attr-defined]
-    mb.estimate_cuda_tensor_runtime_bytes = estimate
-
-
-class _CapacityShim:
-    """Lets UniLab 1.5.10's FP32 base constructor allocate a 1-row placeholder."""
-
-    def __init__(self, replay_buffer: Any, capacity: int) -> None:
-        object.__setattr__(self, "_rb", replay_buffer)
-        object.__setattr__(self, "capacity", int(capacity))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._rb, name)
-
-
 def build_replay_batch_transform(spec: Mapping[str, Any] | None) -> Callable | None:
     """Resolve ``{"builder": "pkg.module:callable", "kwargs": {...}}`` -> callable, or None."""
     if spec is None:
@@ -166,302 +75,389 @@ def build_replay_batch_transform(spec: Mapping[str, Any] | None) -> Callable | N
     return transform
 
 
-class PausableAgeBiasedReplayPipeline(AgeBiasedReplayPipeline):
-    """``AgeBiasedReplayPipeline`` whose daemon work can be suspended.
+class InProcessDeviceReplayBuffer:
+    """Direct single-process GPU replay ring + sampler preserving exact UniLab packed layout.
 
-    The daemon loop takes ``_work_lock`` around each work pass, so holding it
-    in :meth:`paused` parks the daemon between passes without losing any
-    pending prepare, slot, seed, pointer or metadata.
-
-    Also supports optional ``storage_dtype="float16"`` (default ``"float32"``):
-    bounded columns live in an FP16 ring while ``rewards``/``dones``/``truncated``
-    live in an authoritative FP32 ``_gpu_scalars`` tensor, and gathers up-cast to
-    the FP32 ``_gpu_packed`` slots.
+    Supports FP16 mixed-precision ring storage (with authoritative FP32 scalars),
+    age-biased sampling, prioritized replay (C51-PER), ``n_step=3`` 1-pass Triton
+    gather (with startup bitwise parity verification), and fused direct mirroring.
     """
 
     def __init__(
         self,
-        replay_buffer: Any,
-        *args: Any,
-        replay_batch_transform: Callable | None = None,
-        transform_batch_size: int | None = None,
+        *,
+        capacity: int,
+        num_envs: int,
+        obs_dim: int,
+        action_dim: int,
+        critic_dim: int,
+        sample_count: int,
+        batch_size: int,
+        device: str | torch.device,
         storage_dtype: str | torch.dtype = "float32",
-        triton_gather: bool = False,
-        _allocate_gather_scratch: bool = True,
-        **kwargs: Any,
+        n_step: int = 1,
+        triton_pack: bool = False,
+        all_horizons: bool = False,
+        decay_step: int = 0,
+        min_weight: float = 0.1,
+        num_buckets: int = 2000,
+        replay_batch_transform: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None,
+        c51_per_cfg: C51PERConfig | None = None,
+        seed: int = 0,
+        vec_reward_dim: int = 0,
     ) -> None:
-        # The daemon thread may start inside super().__init__.
-        self._work_lock = threading.RLock()
-        if replay_batch_transform is not None and not transform_batch_size:
-            raise ValueError("replay_batch_transform needs transform_batch_size")
-        self._replay_batch_transform = replay_batch_transform
-        self._transform_batch_size = int(transform_batch_size or 0)
-        self._transformed: tuple[int, dict[str, torch.Tensor]] | None = None
+        self.capacity = int(capacity)
+        self.num_envs = int(num_envs)
+        self._obs_dim = int(obs_dim)
+        self._action_dim = int(action_dim)
+        self._critic_dim = int(critic_dim)
+        self._sample_count = int(sample_count)
+        self._batch_size = int(batch_size)
+        self._device = torch.device(device)
         self._storage_dtype = normalize_replay_storage_dtype(storage_dtype)
-        rew_col = int(replay_buffer._rew_col)
-        done_col = int(replay_buffer._done_col)
-        trunc_col = int(replay_buffer._trunc_col)
-        if (done_col, trunc_col) != (rew_col + 1, rew_col + 2):
-            raise ValueError(
-                f"Expected contiguous (rewards, dones, truncated) columns; got {(rew_col, done_col, trunc_col)}"
-            )
-        self._scalar_sl = slice(rew_col, trunc_col + 1)
-        from unilab.rl.runtime.ipc.replay_pipelines.device import DeviceReplayPipeline
+        self.n_step = int(n_step)
+        self.all_horizons = bool(all_horizons)
+        self.decay_step = int(decay_step)
+        self.min_weight = float(min_weight)
+        self.num_buckets = int(num_buckets)
+        self._replay_batch_transform = replay_batch_transform
+        self._base_seed = int(seed)
+        self._vec_reward_dim = int(vec_reward_dim)
+        if self._vec_reward_dim < 0:
+            raise ValueError(f"vec_reward_dim must be >= 0, got {self._vec_reward_dim}")
 
-        self._upstream_mixed_storage = (
-            "storage_dtype" in inspect.signature(DeviceReplayPipeline.__init__).parameters
+        if self.n_step > 1 and (
+            self.num_envs <= 0
+            or self.capacity % self.num_envs != 0
+            or self.capacity < self.n_step * self.num_envs
+        ):
+            raise ValueError("n-step replay needs capacity = k * num_envs with k >= n_step")
+
+        self._storage_width = 2 * self._obs_dim + self._action_dim + 3 + 2 * self._critic_dim
+        c = 0
+        self._obs_sl = slice(c, c + self._obs_dim)
+        c += self._obs_dim
+        self._nobs_sl = slice(c, c + self._obs_dim)
+        c += self._obs_dim
+        self._act_sl = slice(c, c + self._action_dim)
+        c += self._action_dim
+        self._rew_col = c
+        c += 1
+        self._done_col = c
+        c += 1
+        self._trunc_col = c
+        c += 1
+        self._scalar_sl = slice(self._rew_col, self._trunc_col + 1)
+        if self._critic_dim > 0:
+            self._critic_sl = slice(c, c + self._critic_dim)
+            c += self._critic_dim
+            self._ncritic_sl = slice(c, c + self._critic_dim)
+            c += self._critic_dim
+        else:
+            self._critic_sl = None
+            self._ncritic_sl = None
+
+        self.ptr = torch.zeros(1, dtype=torch.int64)
+        self.size = torch.zeros(1, dtype=torch.int64)
+        self._ptr_int = 0
+        self._size_int = 0
+
+        self._gpu_storage = torch.empty(
+            (self.capacity, self._storage_width),
+            dtype=self._storage_dtype,
+            device=self._device,
         )
-        if self._upstream_mixed_storage:
-            super().__init__(replay_buffer, *args, storage_dtype=self._storage_dtype, **kwargs)
-            if self._storage_dtype != torch.float32:
-                ring_bytes, scalar_bytes = replay_storage_bytes(
-                    capacity=self._capacity,
-                    storage_width=self._storage_width,
-                    storage_dtype=self._storage_dtype,
-                )
-                fp32_bytes = self._capacity * self._storage_width * 4
-                total_bytes = ring_bytes + scalar_bytes
-                saved_gib = (fp32_bytes - total_bytes) / 2**30
-                pct = 100.0 * (1.0 - total_bytes / max(fp32_bytes, 1))
-                print(
-                    f"[ReplayStorage] dtype={str(self._storage_dtype).removeprefix('torch.')} "
-                    f"capacity={self._capacity} width={self._storage_width} "
-                    f"ring_bytes={ring_bytes} scalar_bytes={scalar_bytes} total_bytes={total_bytes} "
-                    f"fp32_bytes={fp32_bytes} saved={saved_gib:.2f}GiB (-{pct:.2f}%) "
-                    f"gather_impl={getattr(self, '_gather_impl', 'unknown')}",
-                    flush=True,
-                )
-            return
-
-        self._gpu_scalars: torch.Tensor | None = None
-        self._gather_scratch: torch.Tensor | None = None
-        self._scalar_scratch: torch.Tensor | None = None
-        self._triton_packed_gather: Callable[..., None] | None = None
-        self._triton_packed_verified = False
-        self._triton_packed_fallback_reason: str | None = None
-
-        if self._storage_dtype == torch.float32:
-            super().__init__(replay_buffer, *args, **kwargs)
-            return
-
-        if triton_gather:
-            from .n_step_triton import gather_packed_rows_triton
-
-            self._triton_packed_gather = gather_packed_rows_triton
-            _allocate_gather_scratch = False
-
-        # Hold _work_lock across base construction so the daemon thread cannot
-        # touch the 1-row placeholder before we install the real FP16 ring.
-        with self._work_lock:
-            super().__init__(_CapacityShim(replay_buffer, 1), *args, **kwargs)
-            self._replay_buffer = replay_buffer
-            if self._submitted_ptr or self._visible_ptr:
-                raise RuntimeError("replay ingress started before mixed-precision ring was installed")
-            self._capacity = int(replay_buffer.capacity)
-            del self._gpu_storage
-            if self._device.type == "cuda":
-                torch.cuda.empty_cache()
-            ring_bytes, scalar_bytes = replay_storage_bytes(
-                capacity=self._capacity,
-                storage_width=self._storage_width,
-                storage_dtype=self._storage_dtype,
+        if self._storage_dtype != torch.float32:
+            self._gpu_scalars: torch.Tensor | None = torch.empty(
+                (self.capacity, 3), dtype=torch.float32, device=self._device
             )
-            scratch_bytes = (
-                self._sample_count * (self._storage_width * self._storage_dtype.itemsize + 3 * 4)
-                if _allocate_gather_scratch
-                else 0
-            )
-            _validate_device_memory_budget(
-                self._device,
-                required_bytes=ring_bytes + scalar_bytes + scratch_bytes,
-                storage_bytes=ring_bytes + scalar_bytes,
-                batch_bytes=scratch_bytes,
-                headroom=self._MEMORY_HEADROOM,
-            )
-            self._gpu_storage = torch.empty(
-                (self._capacity, self._storage_width),
-                dtype=self._storage_dtype,
-                device=self._device,
-            )
-            self._gpu_scalars = torch.empty(
-                (self._capacity, 3),
+        else:
+            self._gpu_scalars = None
+
+        if self._vec_reward_dim > 0:
+            self._gpu_vec_rewards: torch.Tensor | None = torch.zeros(
+                (self.capacity, self._vec_reward_dim),
                 dtype=torch.float32,
                 device=self._device,
             )
-            if _allocate_gather_scratch:
-                self._gather_scratch = torch.empty(
-                    (self._sample_count, self._storage_width),
-                    dtype=self._storage_dtype,
-                    device=self._device,
-                )
-                self._scalar_scratch = torch.empty(
-                    (self._sample_count, 3),
+            self._vec_reward_slots: list[torch.Tensor] = [
+                torch.zeros(
+                    (self._sample_count, self.n_step, self._vec_reward_dim),
                     dtype=torch.float32,
                     device=self._device,
                 )
-        fp32_bytes = self._capacity * self._storage_width * 4
-        total_bytes = ring_bytes + scalar_bytes
-        saved_gib = (fp32_bytes - total_bytes) / 2**30
-        pct = 100.0 * (1.0 - total_bytes / max(fp32_bytes, 1))
-        print(
-            f"[ReplayStorage] dtype={str(self._storage_dtype).removeprefix('torch.')} "
-            f"capacity={self._capacity} width={self._storage_width} "
-            f"ring_bytes={ring_bytes} scalar_bytes={scalar_bytes} total_bytes={total_bytes} "
-            f"fp32_bytes={fp32_bytes} saved={saved_gib:.2f}GiB (-{pct:.2f}%)",
-            flush=True,
+                for _ in range(2)
+            ]
+            self._vec_step_offsets: torch.Tensor | None = (
+                torch.arange(self.n_step, device=self._device, dtype=torch.int64) * int(self.num_envs)
+            )
+        else:
+            self._gpu_vec_rewards = None
+            self._vec_reward_slots = []
+            self._vec_step_offsets = None
+
+        self._gpu_packed: list[torch.Tensor] = [
+            torch.zeros(
+                (self._sample_count, self._storage_width),
+                dtype=torch.float32,
+                device=self._device,
+            )
+            for _ in range(2)
+        ]
+
+        self._triton_gather: Callable[..., None] | None = None
+        self._triton_startup_verified = False
+        self._triton_fallback_reason: str | None = None
+        self._nstep_cols: dict[str, slice] | None = None
+        self._nstep_slots: list[torch.Tensor] = []
+        self._gather_scratch: torch.Tensor | None = None
+        self._scalar_scratch: torch.Tensor | None = None
+        self._nstep_scratch: torch.Tensor | None = None
+
+        if self.n_step > 1:
+            if triton_pack:
+                if self.all_horizons:
+                    raise ValueError("Triton replay packing does not support all_horizons")
+                if self.n_step != 3:
+                    raise ValueError("Triton replay packing requires n_step=3")
+                if self._device.type != "cuda":
+                    raise ValueError("Triton replay packing requires a CUDA device")
+                from .n_step_triton import gather_three_step_triton
+
+                self._triton_gather = gather_three_step_triton
+            self._nstep_cols = n_step_columns(
+                n_step=self.n_step,
+                obs_dim=self._obs_dim,
+                critic_dim=self._critic_dim,
+                all_horizons=self.all_horizons,
+            )
+            nstep_width = self._nstep_cols["_width"].stop
+            self._nstep_slots = [
+                torch.zeros(
+                    (self._sample_count, nstep_width),
+                    dtype=torch.float32,
+                    device=self._device,
+                )
+                for _ in range(2)
+            ]
+
+        need_scratch = self._triton_gather is None and (
+            self._gpu_scalars is not None or self.n_step > 1
         )
+        if need_scratch:
+            self._gather_scratch = torch.empty(
+                (self._sample_count, self._storage_width),
+                dtype=self._storage_dtype,
+                device=self._device,
+            )
+            if self._gpu_scalars is not None:
+                self._scalar_scratch = torch.empty(
+                    (self._sample_count, 3), dtype=torch.float32, device=self._device
+                )
+            self._nstep_scratch = self._gather_scratch
+
+        self._add_scalars_buf = torch.empty(
+            (self.num_envs, 3), dtype=torch.float32, device=self._device
+        )
+        self._rng = torch.Generator(device=self._device)
+        self._rng.manual_seed(self._base_seed)
+
+        ring_bytes, scalar_bytes = replay_storage_bytes(
+            capacity=self.capacity,
+            storage_width=self._storage_width,
+            storage_dtype=self._storage_dtype,
+        )
+        self._ring_bytes = ring_bytes
+        self._scalar_bytes = scalar_bytes
+        self._slot_cursor = 0
+        self._c51_per: C51PrioritizedSampler | None = None
+        if c51_per_cfg is not None and c51_per_cfg.enabled:
+            if self._sample_count % self._batch_size != 0:
+                raise ValueError(
+                    f"c51_per requires sample_count ({self._sample_count}) to be a multiple of "
+                    f"batch_size ({self._batch_size})"
+                )
+            self._c51_per = C51PrioritizedSampler(
+                capacity=self.capacity,
+                batch_size=self._batch_size,
+                updates_per_step=self._sample_count // self._batch_size,
+                cfg=c51_per_cfg,
+                device=self._device,
+                seed=self._base_seed + 475001,
+            )
 
     @property
-    def _uses_mixed_storage(self) -> bool:
-        if getattr(self, "_upstream_mixed_storage", False):
-            return bool(getattr(self, "_storage_dtype", torch.float32) != torch.float32)
-        return getattr(self, "_gpu_scalars", None) is not None
+    def c51_per(self) -> C51PrioritizedSampler | None:
+        return self._c51_per
 
     @property
-    def transfer_manifest(self) -> dict[str, object]:
-        manifest = super().transfer_manifest
-        dtype = getattr(self, "_storage_dtype", torch.float32)
-        ring_bytes = int(self._gpu_storage.numel() * self._gpu_storage.element_size())
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        scalar_bytes = (
-            int(gpu_scalars.numel() * gpu_scalars.element_size())
-            if gpu_scalars is not None
+    def published_ptr(self) -> int:
+        return self._ptr_int
+
+    @property
+    def storage_manifest(self) -> dict[str, Any]:
+        vec_bytes = (
+            int(self._gpu_vec_rewards.numel() * self._gpu_vec_rewards.element_size())
+            if self._gpu_vec_rewards is not None
             else 0
         )
-        manifest["storage_dtype"] = str(dtype).removeprefix("torch.")
-        manifest["storage_ring_bytes"] = ring_bytes
-        manifest["storage_scalar_bytes"] = scalar_bytes
-        manifest["storage_bytes"] = ring_bytes + scalar_bytes
-        return manifest
+        out: dict[str, Any] = {
+            "storage_dtype": str(self._storage_dtype).removeprefix("torch."),
+            "storage_ring_bytes": int(self._ring_bytes),
+            "storage_scalar_bytes": int(self._scalar_bytes),
+            "storage_bytes": int(self._ring_bytes + self._scalar_bytes + vec_bytes),
+            "storage_rows": int(self.capacity),
+            "storage_width": int(self._storage_width),
+            "in_process_direct": True,
+        }
+        if self._vec_reward_dim > 0:
+            out["vec_reward_dim"] = int(self._vec_reward_dim)
+            out["storage_vec_reward_bytes"] = vec_bytes
+        return out
 
-    def _submit_span_copy(
+    def field_view(self, packed: torch.Tensor, field_name: str) -> torch.Tensor:
+        field = {
+            "obs": self._obs_sl,
+            "next_obs": self._nobs_sl,
+            "actions": self._act_sl,
+            "rewards": self._rew_col,
+            "dones": self._done_col,
+            "truncated": self._trunc_col,
+            "critic": self._critic_sl,
+            "next_critic": self._ncritic_sl,
+        }.get(field_name)
+        if field is None:
+            raise KeyError(f"Replay field {field_name!r} is unavailable")
+        return packed[:, field]
+
+    @torch.no_grad()
+    def add_step(
         self,
+        obs: torch.Tensor,
+        actions: torch.Tensor,
+        rewards: torch.Tensor,
+        next_obs: torch.Tensor,
+        dones: torch.Tensor,
+        truncated: torch.Tensor,
         *,
-        start: int,
-        end: int,
-        source: torch.Tensor,
-        ingress_slot: int,
+        terminal_mask: torch.Tensor | None = None,
+        terminal_next_obs: torch.Tensor | None = None,
+        critic: torch.Tensor | None = None,
+        next_critic: torch.Tensor | None = None,
+        terminal_next_critic: torch.Tensor | None = None,
+        vec_rewards: torch.Tensor | None = None,
     ) -> None:
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        has_slot_tx_events = bool(getattr(self._replay_buffer, "has_slot_tx_events", False))
-        compact_fp16 = bool(getattr(self._replay_buffer, "is_compact_fp16_ingress", False))
-        if (gpu_scalars is None and not has_slot_tx_events) or getattr(
-            self, "_upstream_mixed_storage", False
-        ):
-            super()._submit_span_copy(
-                start=start, end=end, source=source, ingress_slot=ingress_slot
-            )
+        """Write one full env step directly into the GPU ring with zero host sync."""
+        count = int(obs.shape[0])
+        if count <= 0:
             return
-
-        h2d_begin_ns = time.perf_counter_ns()
-        start_event = None
-        end_event = None
-        record_cuda = self._trace_recorder is not None and self._trace_cuda_events
-
-        def copy_spans(*, non_blocking: bool) -> None:
-            source_offset = 0
-            scalar_source = (
-                self._replay_buffer.get_slot_scalars(ingress_slot, end - start)
-                if compact_fp16
-                else source[:, self._scalar_sl]
-            )
-            for offset, length in _ring_spans(start, end, self._capacity):
-                source_span = source[source_offset : source_offset + length]
-                self._gpu_storage[offset : offset + length].copy_(
-                    source_span,
-                    non_blocking=non_blocking,
+        if self._critic_dim > 0 and (critic is None or next_critic is None):
+            raise ValueError("Replay buffer with critic_dim > 0 requires critic and next_critic")
+        if self._gpu_vec_rewards is not None:
+            if vec_rewards is None or vec_rewards.shape != (count, self._vec_reward_dim):
+                raise ValueError(
+                    f"Replay buffer with vec_reward_dim={self._vec_reward_dim} requires "
+                    f"vec_rewards of shape ({count}, {self._vec_reward_dim})"
                 )
-                if gpu_scalars is not None:
-                    # Rewards/dones/truncated bypass the FP16 ring so TD targets
-                    # and n-step window masks keep full FP32 resolution.
-                    gpu_scalars[offset : offset + length].copy_(
-                        scalar_source[source_offset : source_offset + length],
-                        non_blocking=non_blocking,
-                    )
-                elif compact_fp16:
-                    self._gpu_storage[offset : offset + length, self._scalar_sl].copy_(
-                        scalar_source[source_offset : source_offset + length],
-                        non_blocking=non_blocking,
-                    )
-                source_offset += length
 
-        if self._device.type == "cuda":
-            with torch.cuda.device(self._device), torch.cuda.stream(self._sync_stream):
-                if has_slot_tx_events:
-                    self._replay_buffer.wait_slot_tx_done(ingress_slot, self._sync_stream)
-                else:
-                    completion = self._replay_buffer.last_completion
-                    wait_completion(
-                        completion,
-                        stream=self._sync_stream,
-                        operation=completion.operation if completion is not None else "step",
-                        producer_id=self._replay_buffer.completion_producer_id,
-                        last_sequence=self._replay_buffer.completion_sequence,
-                    )
-                if record_cuda:
-                    start_event = cast(Any, torch.cuda.Event(enable_timing=True))
-                    end_event = cast(Any, torch.cuda.Event(enable_timing=True))
-                    start_event.record()
-                copy_spans(non_blocking=True)
-                if end_event is not None:
-                    end_event.record()
-                done_event = cast(Any, torch.cuda.Event())
-                done_event.record(self._sync_stream)
+        if (
+            terminal_mask is not None
+            and terminal_next_obs is not None
+            and terminal_mask.ndim == 1
+            and terminal_mask.shape[0] == count
+        ):
+            expanded = terminal_mask[:, None]
+            eff_next_obs = torch.where(expanded, terminal_next_obs, next_obs)
+            if self._critic_dim > 0 and terminal_next_critic is not None:
+                assert next_critic is not None
+                eff_next_critic: torch.Tensor | None = torch.where(
+                    expanded, terminal_next_critic, next_critic
+                )
+            else:
+                eff_next_critic = next_critic
         else:
-            copy_spans(non_blocking=True)
-            done_event = cast(Any, torch.mps.Event())
-            done_event.record()
-        self._span_events.append((end, done_event, ingress_slot, start, end - start))
-        self._submitted_ptr = end
-        self.last_incremental_h2d_time_s = (time.perf_counter_ns() - h2d_begin_ns) / 1e9
-        if self._trace_recorder is not None and start_event is not None and end_event is not None:
-            self._trace_recorder.add_cuda_pending_span(
-                "gpu/replay_pipeline_storage_h2d",
-                category="gpu",
-                cpu_begin_ns=h2d_begin_ns,
-                start_event=start_event,
-                end_event=end_event,
-                args={
-                    "h2d_bytes": (end - start)
-                    * (self._storage_width * self._storage_dtype.itemsize + 3 * 4),
-                    "rows": end - start,
-                    "span_start": start,
-                    "span_end": end,
-                    "ingress_slot": ingress_slot,
-                    "pinned_memory": self._host_pinned,
-                    "pipeline": "device",
-                    "storage_owner": "device",
-                    "storage_dtype": str(self._storage_dtype).removeprefix("torch."),
-                },
-            )
+            eff_next_obs = next_obs
+            eff_next_critic = next_critic
+
+        if count == self.num_envs:
+            scalars_3 = self._add_scalars_buf
+        else:
+            scalars_3 = torch.empty((count, 3), dtype=torch.float32, device=self._device)
+        scalars_3[:, 0].copy_(rewards)
+        scalars_3[:, 1].copy_(dones)
+        scalars_3[:, 2].copy_(truncated)
+
+        start = self._ptr_int
+        end = start + count
+        src_off = 0
+        for dst_off, length in _ring_spans(start, end, self.capacity):
+            dst = self._gpu_storage[dst_off : dst_off + length]
+            s_sl = slice(src_off, src_off + length)
+            dst[:, self._obs_sl].copy_(obs[s_sl])
+            dst[:, self._nobs_sl].copy_(eff_next_obs[s_sl])
+            dst[:, self._act_sl].copy_(actions[s_sl])
+            if self._gpu_scalars is not None:
+                self._gpu_scalars[dst_off : dst_off + length].copy_(scalars_3[s_sl])
+            else:
+                dst[:, self._scalar_sl].copy_(scalars_3[s_sl])
+            if self._critic_dim > 0:
+                assert critic is not None and eff_next_critic is not None
+                assert self._critic_sl is not None and self._ncritic_sl is not None
+                dst[:, self._critic_sl].copy_(critic[s_sl])
+                dst[:, self._ncritic_sl].copy_(eff_next_critic[s_sl])
+            if self._gpu_vec_rewards is not None:
+                assert vec_rewards is not None
+                self._gpu_vec_rewards[dst_off : dst_off + length].copy_(vec_rewards[s_sl])
+            src_off += length
+
+        if self._c51_per is not None:
+            self._c51_per.initialize_ring_spans(start, end)
+
+        self._ptr_int = end
+        self._size_int = min(self.capacity, self._size_int + count)
+        self.ptr[0] = self._ptr_int
+        self.size[0] = self._size_int
+
+    def _device_field_view(self, field_name: str) -> torch.Tensor:
+        if self._gpu_scalars is not None and field_name in _SCALAR_INDEX:
+            return self._gpu_scalars[:, _SCALAR_INDEX[field_name]]
+        return self.field_view(self._gpu_storage, field_name)
+
+    @torch.no_grad()
+    def read_committed_fields(
+        self,
+        field_names: tuple[str, ...],
+        *,
+        start_ptr: int,
+    ) -> tuple[int, dict[str, torch.Tensor]]:
+        """Read committed ring rows from ``start_ptr`` to the current write pointer."""
+        end_ptr = self._ptr_int
+        count = min(max(end_ptr - int(start_ptr), 0), self.capacity)
+        field_start = end_ptr - count
+        index = field_start % self.capacity
+        fields: dict[str, torch.Tensor] = {}
+        for field_name in field_names:
+            source = self._device_field_view(field_name)
+            if count == 0:
+                fields[field_name] = source[:0]
+            elif index + count <= self.capacity:
+                fields[field_name] = source[index : index + count].clone()
+            else:
+                split = self.capacity - index
+                fields[field_name] = torch.cat(
+                    [source[index:], source[: count - split]], dim=0
+                ).clone()
+        return end_ptr, fields
 
     def _gather_packed_rows_reference(
-        self,
-        indices: torch.Tensor,
-        packed: torch.Tensor,
+        self, indices: torch.Tensor, packed: torch.Tensor
     ) -> None:
-        """Reference PyTorch gather into an FP32 packed batch buffer."""
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        if gpu_scalars is None:
+        if self._gpu_scalars is None:
             torch.index_select(self._gpu_storage, 0, indices, out=packed)
             return
-        fused = getattr(self, "_fused_gather", None)
-        if fused is not None:
-            fused(self._gpu_storage, gpu_scalars, indices, packed)
-            return
         rows = int(indices.numel())
-        raw_scratch = getattr(self, "_gather_scratch", None)
-        raw_scalar_scratch = getattr(self, "_scalar_scratch", None)
-        scratch = (
-            raw_scratch[0]
-            if isinstance(raw_scratch, list) and len(raw_scratch) > 0
-            else (raw_scratch if isinstance(raw_scratch, torch.Tensor) else None)
-        )
-        scalar_scratch = (
-            raw_scalar_scratch[0]
-            if isinstance(raw_scalar_scratch, list) and len(raw_scalar_scratch) > 0
-            else (raw_scalar_scratch if isinstance(raw_scalar_scratch, torch.Tensor) else None)
-        )
+        scratch = self._gather_scratch
+        scalar_scratch = self._scalar_scratch
         if scratch is None or scratch.shape[0] != rows:
             scratch = torch.empty(
                 (rows, self._storage_width),
@@ -472,228 +468,456 @@ class PausableAgeBiasedReplayPipeline(AgeBiasedReplayPipeline):
             scalar_scratch = torch.empty((rows, 3), dtype=torch.float32, device=self._device)
         torch.index_select(self._gpu_storage, 0, indices, out=scratch)
         packed.copy_(scratch)
-        torch.index_select(gpu_scalars, 0, indices, out=scalar_scratch)
+        torch.index_select(self._gpu_scalars, 0, indices, out=scalar_scratch)
         packed[:, self._scalar_sl].copy_(scalar_scratch)
 
-    def _gather_packed_rows(
+    def _verify_triton_startup(self, indices: torch.Tensor, slot: int) -> None:
+        check_n = min(256, int(indices.numel()))
+        if check_n == 0:
+            self._triton_startup_verified = True
+            return
+        sub_idx = indices[:check_n]
+        first_ref = torch.empty(
+            (check_n, self._storage_width), dtype=torch.float32, device=self._device
+        )
+        out_ref = torch.zeros(
+            (check_n, self._nstep_slots[slot].shape[1]),
+            dtype=torch.float32,
+            device=self._device,
+        )
+        scratch_ref = torch.empty(
+            (check_n, self._storage_width),
+            dtype=self._storage_dtype,
+            device=self._device,
+        )
+        scalar_ref = (
+            torch.empty((check_n, 3), dtype=torch.float32, device=self._device)
+            if self._gpu_scalars is not None
+            else None
+        )
+        self._gather_packed_rows_reference(sub_idx, first_ref)
+        gather_n_step(
+            self._gpu_storage,
+            sub_idx,
+            first_ref,
+            out_ref,
+            scratch_ref,
+            visible_ptr=self._ptr_int,
+            num_envs=self.num_envs,
+            n_step=self.n_step,
+            layout=self,
+            scalars=self._gpu_scalars,
+            scalar_scratch=scalar_ref,
+            all_horizons=self.all_horizons,
+        )
+        eq_first = bool(
+            torch.equal(
+                first_ref.view(torch.int32),
+                self._gpu_packed[slot][:check_n].view(torch.int32),
+            )
+        )
+        eq_out = bool(
+            torch.equal(
+                out_ref.view(torch.int32),
+                self._nstep_slots[slot][:check_n].view(torch.int32),
+            )
+        )
+        if not (eq_first and eq_out):
+            raise RuntimeError(
+                f"InProcess Triton startup bitwise mismatch "
+                f"(packed_bitwise={eq_first}, nstep_bitwise={eq_out})"
+            )
+        self._triton_startup_verified = True
+
+    def _slot_batch_view(self, slot: int) -> dict[str, torch.Tensor]:
+        packed = self._gpu_packed[slot]
+        batch: dict[str, torch.Tensor] = {
+            "obs": packed[:, self._obs_sl],
+            "next_obs": packed[:, self._nobs_sl],
+            "actions": packed[:, self._act_sl],
+            "rewards": packed[:, self._rew_col],
+            "dones": packed[:, self._done_col],
+            "truncated": packed[:, self._trunc_col],
+        }
+        if self._critic_dim > 0:
+            assert self._critic_sl is not None and self._ncritic_sl is not None
+            batch["critic"] = packed[:, self._critic_sl]
+            batch["next_critic"] = packed[:, self._ncritic_sl]
+        else:
+            batch["critic"] = batch["obs"]
+            batch["next_critic"] = batch["next_obs"]
+
+        if self.n_step > 1:
+            assert self._nstep_cols is not None
+            extra = self._nstep_slots[slot]
+            keys = N_STEP_KEYS + (TD_LAMBDA_KEYS if self.all_horizons else ())
+            for name in keys:
+                if (
+                    name in ("nstep_next_critic", "nstep_all_next_critic")
+                    and self._critic_dim <= 0
+                ):
+                    continue
+                sl = self._nstep_cols[name]
+                batch[name] = (
+                    extra[:, sl.start]
+                    if name in ("nstep_dones", "nstep_truncated")
+                    else extra[:, sl]
+                )
+        if self._vec_reward_slots:
+            batch["nstep_vec_rewards"] = self._vec_reward_slots[slot]
+        return batch
+
+    def warmup_batch(self) -> dict[str, torch.Tensor]:
+        """Zero-filled batch view matching exact shapes/keys for learner graph warmup."""
+        self._gpu_packed[0].zero_()
+        if self._nstep_slots:
+            self._nstep_slots[0].zero_()
+        if self._vec_reward_slots:
+            self._vec_reward_slots[0].zero_()
+        batch = self._slot_batch_view(0)
+        if self._c51_per is not None:
+            batch["c51_per_is_weights"] = self._c51_per.warmup_is_weights()
+        return batch
+
+    def _gather_vec_rewards(self, indices: torch.Tensor, slot: int) -> None:
+        if self._gpu_vec_rewards is None:
+            return
+        if self.n_step > 1:
+            assert self._nstep_cols is not None
+            from .vector_c51 import gather_n_step_vec_rewards
+
+            nstep_active = self._nstep_slots[slot][:, self._nstep_cols["nstep_active"]]
+            gather_n_step_vec_rewards(
+                self._gpu_vec_rewards,
+                indices,
+                nstep_active,
+                self._vec_reward_slots[slot],
+                num_envs=self.num_envs,
+                n_step=self.n_step,
+                step_offsets=self._vec_step_offsets,
+            )
+        else:
+            torch.index_select(
+                self._gpu_vec_rewards, 0, indices, out=self._vec_reward_slots[slot][:, 0, :]
+            )
+
+    _FUSED_MIRROR_KEYS = (
+        "obs",
+        "next_obs",
+        "critic",
+        "next_critic",
+        "actions",
+        "rewards",
+        "dones",
+        "truncated",
+        "nstep_rewards",
+        "nstep_active",
+        "nstep_dones",
+        "nstep_truncated",
+        "nstep_next_obs",
+        "nstep_next_critic",
+        "nstep_mid_obs",
+    )
+
+    def _sample_indices(
+        self, tick_id: int, vis_ptr: int, vis_size: int, use_override: bool
+    ) -> torch.Tensor:
+        self._rng.manual_seed(self._base_seed + int(tick_id) * 1000003)
+        draw_count = self._c51_per.candidate_count if self._c51_per is not None else self._sample_count
+        if self.decay_step == 0 and use_override:
+            logical = torch.randint(
+                0, vis_size, (draw_count,), generator=self._rng, device=self._device
+            )
+            indices = (
+                logical
+                if vis_ptr < self.capacity
+                else (vis_ptr - vis_size + logical) % self.capacity
+            )
+        else:
+            indices = sample_biased_replay_indices(
+                visible_size=vis_size,
+                capacity=self.capacity,
+                current_ptr=vis_ptr,
+                sample_count=draw_count,
+                decay_step=self.decay_step,
+                min_weight=self.min_weight,
+                num_buckets=self.num_buckets,
+                device=self._device,
+                generator=self._rng,
+            )
+        if self._c51_per is not None:
+            self._c51_per.update_beta_for_iteration(int(tick_id))
+            indices = self._c51_per.resample_candidates(indices)
+        return indices
+
+    def _filter_fused_mirror_mask(
         self,
         indices: torch.Tensor,
-        slot: int,
+        mask: torch.Tensor,
+        mirror: Any,
+        vis_ptr: int,
+    ) -> torch.Tensor:
+        """Pre-filter fused 3-step mirror mask against asymmetric joint symmetric sub-ranges."""
+        checks = getattr(mirror, "_sym_checks", None)
+        if not checks:
+            return mask
+        cap = self.capacity
+        envs = self.num_envs
+        frontier = (vis_ptr - 1) % cap
+        initialized = vis_ptr > 0
+        s1 = (indices + envs) % cap
+        s2 = (indices + 2 * envs) % cap
+        distance = (frontier - indices + cap) % cap
+        if self._gpu_scalars is not None:
+            done0 = self._gpu_scalars.index_select(0, indices)[:, 1]
+            active1 = (distance >= envs) & ~(done0 > 0.5) if initialized else torch.zeros_like(mask)
+            done1 = torch.where(active1, self._gpu_scalars.index_select(0, s1)[:, 1], 0.0)
+            active2 = active1 & (distance >= 2 * envs) & ~(done1 > 0.5)
+        else:
+            done0 = self._gpu_storage.index_select(0, indices)[:, self._done_col].to(torch.float32)
+            active1 = (distance >= envs) & ~(done0 > 0.5) if initialized else torch.zeros_like(mask)
+            done1 = torch.where(
+                active1,
+                self._gpu_storage.index_select(0, s1)[:, self._done_col].to(torch.float32),
+                0.0,
+            )
+            active2 = active1 & (distance >= 2 * envs) & ~(done1 > 0.5)
+        tail_idx = torch.where(active2, s2, torch.where(active1, s1, indices))
+
+        valid = torch.ones_like(mask, dtype=torch.bool)
+        storage = self._gpu_storage
+        if "actor" in checks:
+            cols, lows, highs, _ = checks["actor"]
+            obs_cols = self._obs_sl.start + cols
+            nobs_cols = self._nobs_sl.start + cols
+            for row_idx, col_idx in (
+                (indices, obs_cols),
+                (indices, nobs_cols),
+                (tail_idx, nobs_cols),
+            ):
+                vals = storage[row_idx.unsqueeze(1), col_idx.unsqueeze(0)].to(torch.float32)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+            for mid_idx, mid_active in ((s1, active1), (s2, active2)):
+                raw_vals = storage[mid_idx.unsqueeze(1), obs_cols.unsqueeze(0)].to(torch.float32)
+                vals = torch.where(mid_active.unsqueeze(1), raw_vals, 0.0)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+        if "critic" in checks and self._critic_dim > 0:
+            assert self._critic_sl is not None and self._ncritic_sl is not None
+            cols, lows, highs, _ = checks["critic"]
+            crit_cols = self._critic_sl.start + cols
+            ncrit_cols = self._ncritic_sl.start + cols
+            for row_idx, col_idx in (
+                (indices, crit_cols),
+                (indices, ncrit_cols),
+                (tail_idx, ncrit_cols),
+            ):
+                vals = storage[row_idx.unsqueeze(1), col_idx.unsqueeze(0)].to(torch.float32)
+                valid &= ((vals >= lows) & (vals <= highs)).all(dim=-1)
+        return mask & valid
+
+    @torch.no_grad()
+    def try_sample_mirror_into_static(
+        self,
+        tick_id: int,
+        sample_count: int,
+        target: dict[str, torch.Tensor] | None,
         *,
-        out: torch.Tensor | None = None,
-    ) -> None:
-        """Gather ring rows into an FP32 packed batch slot."""
-        if out is None and getattr(self, "_upstream_mixed_storage", False):
-            super()._gather_packed_rows(indices, slot)
-            return
-        packed = self._gpu_packed[slot] if out is None else out
-        triton_fn = getattr(self, "_triton_packed_gather", None)
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        if triton_fn is not None and gpu_scalars is not None and self._device.type == "cuda":
-            try:
-                triton_fn(
+        visible_ptr_override: int | None = None,
+        visible_size_override: int | None = None,
+    ) -> dict[str, torch.Tensor] | None:
+        """1-pass Triton gather + mirror directly into the learner's static CUDA-graph batch."""
+        from flashmimic.algorithms.mirror import ReplayMirrorTransform
+
+        from .n_step_triton import gather_three_step_mirror_direct
+
+        mirror = self._replay_batch_transform
+        if (
+            target is None
+            or self.n_step != 3
+            or self.all_horizons
+            or self._critic_dim <= 0
+            or self._action_dim > 64
+            or self._triton_gather is None
+            or not isinstance(mirror, ReplayMirrorTransform)
+            or "row_extra" in target
+            or int(sample_count) != self._sample_count
+            or not all(
+                k in target and target[k].is_contiguous() and target[k].shape[0] == self._sample_count
+                for k in self._FUSED_MIRROR_KEYS
+            )
+        ):
+            return None
+        vis_ptr = self._ptr_int if visible_ptr_override is None else int(visible_ptr_override)
+        vis_size = self._size_int if visible_size_override is None else int(visible_size_override)
+        indices = self._sample_indices(tick_id, vis_ptr, vis_size, visible_ptr_override is not None)
+        if mirror._device != self._device:
+            mirror._bind(self._device)
+        b = self._batch_size
+        n_slices = self._sample_count // b
+        if n_slices == 1:
+            mask = (
+                torch.rand((b, 1), device=self._device, generator=mirror._generator)
+                < mirror.probability
+            ).squeeze(-1)
+        else:
+            mask = torch.cat(
+                [
+                    torch.rand((b, 1), device=self._device, generator=mirror._generator)
+                    < mirror.probability
+                    for _ in range(n_slices)
+                ],
+                dim=0,
+            ).squeeze(-1)
+        if mirror.has_asymmetric_joint_bounds:
+            mask = self._filter_fused_mirror_mask(indices, mask, mirror, vis_ptr)
+        gather_three_step_mirror_direct(
+            self._gpu_storage,
+            indices,
+            mask,
+            mirror._tables,
+            target,
+            pointer=vis_ptr,
+            envs=self.num_envs,
+            rb=self,
+            scalars=self._gpu_scalars,
+        )
+        if self._gpu_vec_rewards is not None and "nstep_vec_rewards" in target:
+            from .vector_c51 import gather_n_step_vec_rewards
+
+            gather_n_step_vec_rewards(
+                self._gpu_vec_rewards,
+                indices,
+                target["nstep_active"],
+                target["nstep_vec_rewards"],
+                num_envs=self.num_envs,
+                n_step=self.n_step,
+                step_offsets=self._vec_step_offsets,
+            )
+        if self._c51_per is not None and "c51_per_is_weights" in target:
+            target["c51_per_is_weights"].copy_(self._c51_per.last_is_weights)
+        mirror.calls += n_slices
+        mirror.fused_fields += 8 * n_slices
+        return target
+
+    @torch.no_grad()
+    def sample_raw_batch(
+        self,
+        tick_id: int,
+        sample_count: int,
+        *,
+        slot: int = 0,
+        visible_ptr_override: int | None = None,
+        visible_size_override: int | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Sample and gather a batch into ``slot`` prior to optional ``replay_batch_transform``."""
+        if int(sample_count) != self._sample_count:
+            raise ValueError(f"Expected sample_count={self._sample_count}, got {sample_count}")
+        vis_ptr = self._ptr_int if visible_ptr_override is None else int(visible_ptr_override)
+        vis_size = self._size_int if visible_size_override is None else int(visible_size_override)
+        indices = self._sample_indices(tick_id, vis_ptr, vis_size, visible_ptr_override is not None)
+        if self.n_step > 1:
+            if self._triton_gather is not None:
+                self._triton_gather(
                     self._gpu_storage,
                     indices,
-                    packed,
-                    rew_col=self._replay_buffer._rew_col,
-                    done_col=self._replay_buffer._done_col,
-                    trunc_col=self._replay_buffer._trunc_col,
-                    scalars=gpu_scalars,
+                    self._gpu_packed[slot],
+                    self._nstep_slots[slot],
+                    pointer=vis_ptr,
+                    envs=self.num_envs,
+                    rb=self,
+                    scalars=self._gpu_scalars,
                 )
-                if not getattr(self, "_triton_packed_verified", False):
-                    check_n = min(256, int(indices.numel()))
-                    ref = torch.empty(
-                        (check_n, self._storage_width), dtype=torch.float32, device=self._device
-                    )
-                    self._gather_packed_rows_reference(indices[:check_n], ref)
-                    if not torch.equal(ref.view(torch.int32), packed[:check_n].view(torch.int32)):
-                        raise RuntimeError("startup bitwise mismatch")
-                    self._triton_packed_verified = True
-                    print(
-                        f"[ReplayStorage] Triton 1-pass wide-row gather startup bitwise check PASSED "
-                        f"(sw={self._storage_width} dtype={str(self._storage_dtype).removeprefix('torch.')} "
-                        f"rows_checked={check_n})",
-                        flush=True,
-                    )
-                return
-            except Exception as exc:
-                self._triton_packed_fallback_reason = f"{type(exc).__name__}: {exc}"
-                self._triton_packed_gather = None
-                print(
-                    f"[ReplayStorage] Triton 1-pass gather fallback to PyTorch: "
-                    f"{self._triton_packed_fallback_reason}",
-                    flush=True,
+                if not self._triton_startup_verified:
+                    self._verify_triton_startup(indices, slot)
+                self._gather_vec_rewards(indices, slot)
+                return self._slot_batch_view(slot)
+            self._gather_packed_rows_reference(indices, self._gpu_packed[slot])
+            if self._nstep_scratch is None:
+                self._nstep_scratch = torch.empty(
+                    (self._sample_count, self._storage_width),
+                    dtype=self._storage_dtype,
+                    device=self._device,
                 )
-        self._gather_packed_rows_reference(indices, packed)
+            gather_n_step(
+                self._gpu_storage,
+                indices,
+                self._gpu_packed[slot],
+                self._nstep_slots[slot],
+                self._nstep_scratch,
+                visible_ptr=vis_ptr,
+                num_envs=self.num_envs,
+                n_step=self.n_step,
+                layout=self,
+                scalars=self._gpu_scalars,
+                scalar_scratch=self._scalar_scratch,
+                all_horizons=self.all_horizons,
+            )
+        else:
+            self._gather_packed_rows_reference(indices, self._gpu_packed[slot])
+        self._gather_vec_rewards(indices, slot)
+        return self._slot_batch_view(slot)
 
-    def _gather_rows(self, *, visible_size: int, slot: int, gen: torch.Generator) -> None:
-        indices = sample_biased_replay_indices(
-            visible_size=visible_size,
-            capacity=self._capacity,
-            current_ptr=int(self._visible_ptr),
-            sample_count=self._sample_count,
-            decay_step=self.decay_step,
-            min_weight=self.min_weight,
-            num_buckets=self.num_buckets,
-            device=self._device,
-            generator=gen,
-        )
-        self._gather_packed_rows(indices, slot)
-
-    def _device_field_view(self, field_name: str) -> torch.Tensor:
-        """Return the authoritative device column view for a replay field."""
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        if gpu_scalars is not None and field_name in _SCALAR_INDEX:
-            return gpu_scalars[:, _SCALAR_INDEX[field_name]]
-        return self._replay_buffer.field_view(self._gpu_storage, field_name)
-
-    def read_committed_fields(
-        self,
-        field_names: tuple[str, ...],
-        *,
-        start_ptr: int,
-    ) -> tuple[int, dict[str, torch.Tensor]]:
-        if getattr(self, "_gpu_scalars", None) is None or getattr(self, "_upstream_mixed_storage", False):
-            return super().read_committed_fields(field_names, start_ptr=start_ptr)
-
-        published_snapshot = self._replay_buffer.published_ptr
-        while self._submitted_ptr < published_snapshot:
-            if not self._submit_new_spans():
-                time.sleep(self._POLL_INTERVAL_S)
-
-        with self._submission_lock:
-            for _, event, _, _, _ in self._span_events:
-                event.synchronize()
-            self._drain_completed_spans_locked()
-            end_ptr = self._visible_ptr
-            count = min(max(end_ptr - start_ptr, 0), self._capacity)
-            field_start = end_ptr - count
-            index = field_start % self._capacity
-            fields: dict[str, torch.Tensor] = {}
-            for field_name in field_names:
-                source = self._device_field_view(field_name)
-                if index + count <= self._capacity:
-                    fields[field_name] = source[index : index + count].clone()
-                    continue
-                split = self._capacity - index
-                fields[field_name] = torch.cat(
-                    [source[index:], source[: count - split]],
-                    dim=0,
-                ).clone()
-            if self._device.type == "cuda":
-                snapshot_event = cast(Any, torch.cuda.Event())
-                snapshot_event.record(torch.cuda.current_stream(self._device))
-                assert self._sync_stream is not None
-                self._sync_stream.wait_event(snapshot_event)
-            return end_ptr, fields
-
-    def sample_large_batch(self, tick_id: int, sample_count: int) -> dict[str, torch.Tensor]:
-        """Apply the owner transform to each per-update slice, in update order.
-
-        The fork applied it inside the runner loop to ``{k: v[s:e]}`` for each
-        update; doing it here per slice in the same order keeps the transform's
-        RNG stream and output identical without copying the runner loop. A
-        repeated call for the same tick returns the cached result.
-        """
-        large = super().sample_large_batch(tick_id, sample_count)
+    @torch.no_grad()
+    def apply_transform(self, raw_batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Apply optional ``replay_batch_transform`` per minibatch slice."""
         if self._replay_batch_transform is None:
-            return large
-        if self._transformed is not None and self._transformed[0] == int(tick_id):
-            return self._transformed[1]
-        b = self._transform_batch_size
-        rows = next(iter(large.values())).shape[0]
-        if rows % b:
+            return raw_batch
+        b = self._batch_size
+        rows = next(iter(raw_batch.values())).shape[0]
+        if rows % b != 0:
             raise ValueError(f"large batch rows {rows} not a multiple of batch_size {b}")
         if rows == b:
-            out = self._replay_batch_transform(large)
-        else:
-            parts = [
-                self._replay_batch_transform({k: v[s : s + b] for k, v in large.items()})
-                for s in range(0, rows, b)
-            ]
-            out = {k: torch.cat([p[k] for p in parts], 0) for k in parts[0]}
-        self._transformed = (int(tick_id), out)
-        return out
+            return self._replay_batch_transform(raw_batch)
+        parts = [
+            self._replay_batch_transform({k: v[s : s + b] for k, v in raw_batch.items()})
+            for s in range(0, rows, b)
+        ]
+        return {k: torch.cat([p[k] for p in parts], dim=0) for k in parts[0]}
 
-    def _sync_worker(self) -> None:
-        while True:
-            with self._work_lock:
-                if self._closed:
-                    return
-                try:
-                    did_work = self._drain_completed_spans()
-                    did_work |= self._service_pending_prepare()
-                    did_work |= self._submit_new_spans()
-                except BaseException as exc:
-                    with self._prepare_condition:
-                        self._prepare_error = exc
-                        self._prepare_condition.notify_all()
-                    return
-            if not did_work:
-                time.sleep(self._POLL_INTERVAL_S)
+    @torch.no_grad()
+    def sample_batch(
+        self, tick_id: int, sample_count: int, *, slot: int = 0
+    ) -> dict[str, torch.Tensor]:
+        raw = self.sample_raw_batch(tick_id, sample_count, slot=slot)
+        return self.apply_transform(raw)
 
     def retained_state(self) -> dict[str, Any]:
-        """Read pause-audit metadata without advancing replay or copying data.
-
-        Call only while the collector is parked and :meth:`paused` is held.
-        Addresses identify retained allocations within this process, not data
-        checksums or portable checkpoint identities.
-        """
         state: dict[str, Any] = {
-            "pipeline_id": id(self),
-            "replay_buffer_id": id(self._replay_buffer),
-            "storage_dtype": str(getattr(self, "_storage_dtype", torch.float32)).removeprefix("torch."),
-            "storage_data_ptr": self._gpu_storage.data_ptr(),
-            "batch_data_ptrs": [slot.data_ptr() for slot in self._gpu_packed],
-            "published_ptr": self._replay_buffer.published_ptr,
-            "committed_ptr": int(self._replay_buffer.ptr[0]),
-            "committed_size": int(self._replay_buffer.size[0]),
-            "submitted_ptr": self._submitted_ptr,
-            "visible_ptr": self._visible_ptr,
-            "pending_spans": [
-                [end, id(event), slot, start, count]
-                for end, event, slot, start, count in self._span_events
-            ],
-            "prepare_tick_id": self._prepare_tick_id,
-            "prepare_required_ptr": self._prepare_required_ptr,
-            "prepare_state": self._prepare_state,
-            "prepared_metadata": (
-                asdict(self._prepared_metadata) if self._prepared_metadata is not None else None
-            ),
-            "hot_metadata": asdict(self._hot_metadata) if self._hot_metadata is not None else None,
-            "hot_slot": self._hot,
-            "cold_slot": self._cold,
-            "has_hot_batch": self._has_hot_batch,
-            "base_seed": self._base_seed,
+            "replay_buffer_id": id(self),
+            "storage_dtype": str(self._storage_dtype).removeprefix("torch."),
+            "storage_data_ptr": int(self._gpu_storage.data_ptr()),
+            "batch_data_ptrs": [int(s.data_ptr()) for s in self._gpu_packed],
+            "published_ptr": int(self._ptr_int),
+            "committed_ptr": int(self._ptr_int),
+            "committed_size": int(self._size_int),
+            "n_step": int(self.n_step),
+            "base_seed": int(self._base_seed),
         }
-        gpu_scalars = getattr(self, "_gpu_scalars", None)
-        if gpu_scalars is not None:
-            state["scalars_data_ptr"] = gpu_scalars.data_ptr()
+        if self._gpu_scalars is not None:
+            state["scalars_data_ptr"] = int(self._gpu_scalars.data_ptr())
+        if self._nstep_slots:
+            state["nstep_data_ptrs"] = [int(s.data_ptr()) for s in self._nstep_slots]
+        if self._gpu_vec_rewards is not None:
+            state["vec_rewards_data_ptr"] = int(self._gpu_vec_rewards.data_ptr())
+            state["vec_reward_slot_ptrs"] = [int(s.data_ptr()) for s in self._vec_reward_slots]
         return state
 
-    @contextmanager
-    def paused(self) -> Iterator[None]:
-        """Suspend daemon submissions and retain all ingress/prepare state.
-
-        The caller must first park the collector at its next inference request.
-        Already-submitted device work finishes before entry. The learner thread
-        must not drive replay while in this scope.
-        """
-        with self._work_lock:
-            if self._closed:
-                raise RuntimeError("Cannot pause a closed replay pipeline")
-            if self._prepare_error is not None:
-                raise self._prepare_error
-            if self._sync_stream is not None:
-                self._sync_stream.synchronize()
-            else:
-                sync_device(self._device)
-            yield
-
     def close(self) -> None:
-        super().close()
-        if not getattr(self, "_upstream_mixed_storage", False):
-            self._gather_scratch = None
-            self._scalar_scratch = None
-            if getattr(self, "_gpu_scalars", None) is not None:
-                self._gpu_scalars = None
+        self._gpu_packed.clear()
+        self._nstep_slots.clear()
+        self._vec_reward_slots.clear()
+        self._gather_scratch = None
+        self._scalar_scratch = None
+        self._nstep_scratch = None
+        self._gpu_scalars = None
+        if self._c51_per is not None:
+            self._c51_per.close()
+        self._gpu_vec_rewards = None
+
+
+__all__ = [
+    "InProcessDeviceReplayBuffer",
+    "build_replay_batch_transform",
+    "normalize_replay_storage_dtype",
+    "replay_storage_bytes",
+]

@@ -1,8 +1,8 @@
-"""Explicit, serializable curriculum scheduler and 4-clock tracker for FlashMimic v2.
+"""Explicit, serializable curriculum scheduler and 4-clock tracker for FlashMimic.
 
 Single source of truth for progress-driven curricula on a declared clock
 (``"wall_clock"`` or ``"updates"`` — never silently mixed):
-- Motion sampling (``v1`` / ``v2`` / ``v3`` prototype + critical rewind, and
+- Motion sampling (``standard`` / ``fast_decay`` / ``hard_tail`` prototype + critical rewind, and
   piecewise-linear terrain mixture knots).
 - Control-delay domain randomization ramp.
 - Late-window second-order action smoothness ``acc_weight`` (shape ``(1,)``).
@@ -25,7 +25,7 @@ SwaClock = Literal["wall_clock", "updates", "none"]
 
 _VALID_PROGRESS_CLOCKS = frozenset({"wall_clock", "updates"})
 _VALID_SWA_CLOCKS = frozenset({"wall_clock", "updates", "none"})
-_VALID_SAMPLER_MODES = frozenset({"v1", "v2", "v3"})
+_VALID_SAMPLER_MODES = frozenset({"standard", "fast_decay", "hard_tail"})
 
 
 def _is_real(value: Any) -> bool:
@@ -91,7 +91,7 @@ def eval_sampler_probs(mode: str, progress: float) -> tuple[float, float]:
     if mode not in _VALID_SAMPLER_MODES:
         raise ValueError(f"unsupported sampler schedule mode: {mode!r}")
     f = min(1.0, max(0.0, _req_finite("progress", progress)))
-    if mode == "v3":
+    if mode == "hard_tail":
         if f <= 0.06:
             return 1.0, 0.0
         if f <= 0.22:
@@ -100,7 +100,7 @@ def eval_sampler_probs(mode: str, progress: float) -> tuple[float, float]:
         if f <= 0.72:
             return 0.0, 0.40 - 0.22 * (f - 0.22) / 0.50
         return 0.0, 0.18
-    if mode == "v2":
+    if mode == "fast_decay":
         if f <= 0.06:
             return 1.0, 0.0
         if f <= 0.22:
@@ -208,7 +208,7 @@ class CurriculumState:
 
 @dataclass(frozen=True)
 class TrainingScheduleConfig:
-    """Serializable, fail-closed curriculum and clock specification for FlashMimic v2."""
+    """Serializable, fail-closed curriculum and clock specification for FlashMimic."""
 
     progress_clock: ProgressClock = "updates"
     horizon_seconds: float | None = None
@@ -395,14 +395,14 @@ class TrainingScheduleConfig:
         return cls(**kw)
 
     @classmethod
-    def from_v2_config(
+    def from_config(
         cls,
         cfg: Mapping[str, Any],
         *,
         progress_clock: ProgressClock | None = None,
     ) -> "TrainingScheduleConfig":
         """Build a ``TrainingScheduleConfig`` synchronized with ``algo`` / ``env`` / ``schedule``."""
-        v2 = cfg.get("flashmimic_v2") if isinstance(cfg.get("flashmimic_v2"), Mapping) else {}
+        fm = cfg.get("flashmimic") if isinstance(cfg.get("flashmimic"), Mapping) else {}
         sched = cfg.get("schedule") if isinstance(cfg.get("schedule"), Mapping) else {}
         algo = cfg.get("algo") if isinstance(cfg.get("algo"), Mapping) else {}
         ap = algo.get("algo_params") if isinstance(algo.get("algo_params"), Mapping) else {}
@@ -413,15 +413,15 @@ class TrainingScheduleConfig:
             else {}
         )
 
-        declared_clock = progress_clock or sched.get("progress_clock") or v2.get("progress_clock")
-        wall_mins = v2.get("wall_clock_minutes")
+        declared_clock = progress_clock or sched.get("progress_clock") or fm.get("progress_clock")
+        wall_mins = fm.get("wall_clock_minutes")
         horizon_s = sched.get("horizon_seconds")
         if horizon_s is None and wall_mins is not None:
-            horizon_s = _req_finite("flashmimic_v2.wall_clock_minutes", wall_mins) * 60.0
+            horizon_s = _req_finite("flashmimic.wall_clock_minutes", wall_mins) * 60.0
         total_updates = (
             sched.get("total_updates")
-            or v2.get("total_updates")
-            or v2.get("schedule_steps")
+            or fm.get("total_updates")
+            or fm.get("schedule_steps")
             or algo.get("max_iterations")
         )
         if declared_clock is None:
@@ -434,47 +434,47 @@ class TrainingScheduleConfig:
 
         sampler_mode = (
             sched.get("sampler_schedule_mode")
-            or v2.get("source_schedule_mode")
+            or fm.get("source_schedule_mode")
             or mp.get("source_schedule_mode")
         )
-        if v2.get("sampler") == "Sampling" and sampler_mode is not None:
+        if fm.get("sampler") == "Sampling" and sampler_mode is not None:
             raise ValueError(
                 f"sampler='Sampling' conflicts with sampler_schedule_mode={sampler_mode!r}; "
                 "clear sampler_schedule_mode or use PrototypeCriticalSampling."
             )
-        terrain_knots = sched.get("terrain_prob_knots", v2.get("terrain_prob_knots"))
+        terrain_knots = sched.get("terrain_prob_knots", fm.get("terrain_prob_knots"))
         has_ramp_keys = any(
-            v2.get(k) is not None for k in ("terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac")
+            fm.get(k) is not None for k in ("terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac")
         )
         if terrain_knots is not None and has_ramp_keys:
             raise ValueError("Specify either terrain_prob_knots or terrain_prob_start/end/ramp_frac, not both")
         if terrain_knots is None and has_ramp_keys:
             terrain_knots = terrain_ramp_to_knots(
-                v2.get("terrain_prob_start", 0.5),
-                v2.get("terrain_prob_end"),
-                v2.get("terrain_ramp_frac"),
+                fm.get("terrain_prob_start", 0.5),
+                fm.get("terrain_prob_end"),
+                fm.get("terrain_ramp_frac"),
             )
 
         delay_end = _req_unit(
             "control_delay_prob",
-            sched.get("control_delay_prob_end", v2.get("control_delay_prob", env.get("control_delay_prob", 0.0))),
+            sched.get("control_delay_prob_end", fm.get("control_delay_prob", env.get("control_delay_prob", 0.0))),
         )
-        delay_ramp = sched.get("control_delay_ramp", v2.get("control_delay_ramp", env.get("control_delay_ramp")))
+        delay_ramp = sched.get("control_delay_ramp", fm.get("control_delay_ramp", env.get("control_delay_ramp")))
         default_d0 = 0.0 if delay_ramp is not None else delay_end
         delay_start = _req_unit(
             "control_delay_prob_start",
-            sched.get("control_delay_prob_start", v2.get("control_delay_prob_start", env.get("control_delay_prob_start", default_d0))),
+            sched.get("control_delay_prob_start", fm.get("control_delay_prob_start", env.get("control_delay_prob_start", default_d0))),
         )
 
         acc_ramp = ap.get("residual_action_acc_ramp") if isinstance(ap.get("residual_action_acc_ramp"), Mapping) else {}
-        acc_start_frac = sched.get("acc_weight_start_frac", v2.get("acc_weight_start_frac"))
-        acc_end_frac = sched.get("acc_weight_end_frac", v2.get("acc_weight_end_frac"))
+        acc_start_frac = sched.get("acc_weight_start_frac", fm.get("acc_weight_start_frac"))
+        acc_end_frac = sched.get("acc_weight_end_frac", fm.get("acc_weight_end_frac"))
         if acc_start_frac is None:
             acc_start_frac = float(acc_ramp["start"]) / float(total_updates) if ("start" in acc_ramp and total_updates) else 0.75
         if acc_end_frac is None:
             acc_end_frac = float(acc_ramp["end"]) / float(total_updates) if ("end" in acc_ramp and total_updates) else 1.0
-        acc_initial = _req_finite("acc_weight_initial", sched.get("acc_weight_initial", v2.get("acc_weight_initial", 0.0)))
-        acc_target = sched.get("acc_weight_target", v2.get("acc_weight_target"))
+        acc_initial = _req_finite("acc_weight_initial", sched.get("acc_weight_initial", fm.get("acc_weight_initial", 0.0)))
+        acc_target = sched.get("acc_weight_target", fm.get("acc_weight_target"))
         if acc_target is None:
             terms = acc_ramp.get("terms") if isinstance(acc_ramp.get("terms"), Mapping) else {}
             acc_term = terms.get("residual_action_acc_l2") if isinstance(terms.get("residual_action_acc_l2"), Mapping) else {}
@@ -495,18 +495,18 @@ class TrainingScheduleConfig:
         ent_end_frac = sched.get("entropy_anneal_end_frac")
         min_ent_start = _req_unit(
             "min_entropy_start_frac",
-            sched.get("min_entropy_start_frac", v2.get("min_entropy_start_frac", 0.20)),
+            sched.get("min_entropy_start_frac", fm.get("min_entropy_start_frac", 0.20)),
         )
         allow_early = _req_strict_bool(
             "allow_early_entropy_anneal",
-            sched.get("allow_early_entropy_anneal", v2.get("allow_early_entropy_anneal", False)),
+            sched.get("allow_early_entropy_anneal", fm.get("allow_early_entropy_anneal", False)),
         )
 
-        swa_clock = sched.get("swa_clock", v2.get("swa_clock"))
-        swa_wm = tuple(sched.get("swa_wall_clock_minutes", v2.get("swa_wall_clock_minutes", ())))
-        swa_us = tuple(sched.get("swa_update_steps", v2.get("swa_update_steps", ())))
+        swa_clock = sched.get("swa_clock", fm.get("swa_clock"))
+        swa_wm = tuple(sched.get("swa_wall_clock_minutes", fm.get("swa_wall_clock_minutes", ())))
+        swa_us = tuple(sched.get("swa_update_steps", fm.get("swa_update_steps", ())))
         swa_include_final = _req_strict_bool(
-            "swa_include_final", sched.get("swa_include_final", v2.get("swa_include_final", True))
+            "swa_include_final", sched.get("swa_include_final", fm.get("swa_include_final", True))
         )
         if swa_clock is None:
             if swa_wm:
@@ -553,7 +553,7 @@ class TrainingScheduleConfig:
         )
 
 
-class V2CurriculumScheduler:
+class CurriculumScheduler:
     """Unified progress-driven curriculum controller and device-state verifier."""
 
     def __init__(self, config: TrainingScheduleConfig) -> None:

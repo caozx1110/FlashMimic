@@ -1,4 +1,4 @@
-"""Self-contained CPU unit tests for RobotSpec (G1 29-DoF & EngineAI T800 25-DoF) in FlashMimic v2."""
+"""Self-contained CPU unit tests for RobotSpec (G1 29-DoF & EngineAI T800 25-DoF)."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from flashmimic.config import load_config  # noqa: E402
+from flashmimic.engine import motion  # noqa: E402
 from flashmimic.robots import G1, REGISTERED_ROBOT_SPECS, T800, from_cfg, robot_spec  # noqa: E402
-from flashmimic_v2 import motion  # noqa: E402
 
 
 def test_robotspec_dimensions_and_config_resolution() -> None:
@@ -26,7 +26,7 @@ def test_robotspec_dimensions_and_config_resolution() -> None:
     assert robot_spec("engineai_t800_25dof") is T800
     assert from_cfg({}) is G1
     assert from_cfg({"robot": "engineai_t800_25dof"}) is T800
-    assert from_cfg({"flashmimic_v2": {"robot": "engineai_t800_25dof"}}) is T800
+    assert from_cfg({"flashmimic": {"robot": "engineai_t800_25dof"}}) is T800
 
     assert G1.dof == 29
     assert G1.goal_dim == 730
@@ -47,8 +47,8 @@ def test_t800_recipe_config_and_vff_bounds() -> None:
 
     assert from_cfg(g1_cfg) is G1
     assert from_cfg(t800_cfg) is T800
-    assert t800_cfg["flashmimic_v2"]["source_core_index"] is None
-    assert t800_cfg["flashmimic_v2"]["future_frame_offsets"] == [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+    assert t800_cfg["flashmimic"]["source_core_index"] is None
+    assert t800_cfg["flashmimic"]["future_frame_offsets"] == [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
 
     vff_cfg = t800_cfg["env"]["actions"]["joint_pos"]["reference_velocity_feedforward"]
     assert len(vff_cfg) == T800.dof
@@ -78,7 +78,7 @@ def test_t800_and_g1_reference_width_and_blacklist(tmp_path: Path) -> None:
             idx_path,
             num_envs=8,
             core_sha256=sha_hex,
-            schedule_mode="v3",
+            schedule_mode="hard_tail",
             excluded_clips={1},
         )
         assert sampler.ref_width == spec.ref_width if hasattr(sampler, "ref_width") else True
@@ -94,6 +94,6 @@ def test_mdp_mirror_involution_for_g1_and_t800() -> None:
         assert [perm[perm[i]] for i in range(spec.dof)] == list(range(spec.dof))
         assert [sign[i] * sign[perm[i]] for i in range(spec.dof)] == [1] * spec.dof
     pytest.importorskip("warp")
-    from flashmimic_v2 import mdp
+    from flashmimic.engine import mdp
 
     assert mdp is not None

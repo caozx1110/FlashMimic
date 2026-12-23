@@ -1,8 +1,10 @@
 """Direct MJWarp engine (fused FastFlatEngine with DR and dual-channel EE rewards)."""
 
 from importlib.metadata import version
+import os
 from pathlib import Path
 import re
+import threading
 from xml.etree import ElementTree as ET
 
 import mujoco as mj
@@ -17,7 +19,7 @@ from . import mdp
 
 DEFAULT_FUTURE_OFFSETS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 MULTISCALE_1S_FUTURE_OFFSETS = (1, 2, 3, 5, 8, 12, 18, 26, 37, 50)
-FINE_REWARD_MODES = {"off": 0, "v2_dual": 1, "v2_dual_ee": 2}
+FINE_REWARD_MODES = {"off": 0, "dual": 1, "dual_ee": 2}
 MIN_MUJOCO_VERSION = (4, 1, 0)
 
 
@@ -94,7 +96,7 @@ def _inline_mjcf_includes(root: ET.Element, base_dir: Path) -> None:
 
 
 def prepare_mjcf_xml(xml, action, trim=False, terrain_box_slots=0, spec=None):
-    """Apply FlashMimic v2 sole contact priority and optional trim/terrain slots to an MJCF XML."""
+    """Apply FlashMimic sole contact priority and optional trim/terrain slots to an MJCF XML."""
     if (
         isinstance(terrain_box_slots, bool)
         or not isinstance(terrain_box_slots, int)
@@ -152,7 +154,7 @@ def prepare_mjcf_xml(xml, action, trim=False, terrain_box_slots=0, spec=None):
 
 
 def extract_drive(m, action, spec=None):
-    """Validate an already-compiled MjModel against the FlashMimic v2 plant & decoder contract."""
+    """Validate an already-compiled MjModel against the FlashMimic plant & decoder contract."""
     spec = from_cfg(action if spec is None else spec)
     dof = spec.dof
     names = [m.joint(int(j)).name for j in m.actuator_trnid[:, 0]]
@@ -194,19 +196,142 @@ def model(xml, action, trim=False, noslip=False, terrain_box_slots=0, spec=None)
     return m, extract_drive(m, action, spec=spec)
 
 
+_UNEXPANDED_ENV_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _normalize_device_like(raw_dev) -> torch.device:
+    if isinstance(raw_dev, torch.device):
+        dev = raw_dev
+    else:
+        dev = torch.device(str(raw_dev))
+    if dev.type == "cuda" and dev.index is None:
+        idx = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        dev = torch.device("cuda", idx)
+    return dev
+
+
+def _inspect_container_device(obj, probe_attrs: tuple[str, ...]) -> torch.device | None:
+    """Extract the resident torch.device from a Warp/MuJoCo model or data container."""
+    if obj is None:
+        return None
+    direct_dev = getattr(obj, "device", None)
+    if direct_dev is not None and not callable(direct_dev):
+        return _normalize_device_like(direct_dev)
+    for attr in probe_attrs:
+        val = getattr(obj, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, torch.Tensor):
+            return _normalize_device_like(val.device)
+        val_dev = getattr(val, "device", None)
+        if val_dev is not None and not callable(val_dev):
+            return _normalize_device_like(val_dev)
+        try:
+            return _normalize_device_like(wp.to_torch(val).device)
+        except Exception:
+            continue
+    if hasattr(obj, "__dict__"):
+        for val in vars(obj).values():
+            if isinstance(val, torch.Tensor):
+                return _normalize_device_like(val.device)
+            val_dev = getattr(val, "device", None)
+            if val_dev is not None and not callable(val_dev):
+                try:
+                    return _normalize_device_like(val_dev)
+                except Exception:
+                    continue
+    return None
+
+
+def _resolve_curriculum_sampler_args(motion_params: dict, fm_meta: dict) -> tuple[str, str, str] | None:
+    """Resolve and validate PrototypeCriticalSampling arguments; refuse silent downgrade."""
+    sampler_name = motion_params.get("sampler") or fm_meta.get("sampler")
+    core_index_raw = motion_params.get("source_core_index") or fm_meta.get("source_core_index")
+    core_sha256 = motion_params.get("source_core_sha256") or fm_meta.get("source_core_sha256")
+    schedule_mode = motion_params.get("source_schedule_mode") or fm_meta.get("source_schedule_mode")
+    curriculum_requested = bool(
+        core_index_raw
+        or core_sha256
+        or schedule_mode
+        or sampler_name == "PrototypeCriticalSampling"
+    )
+    if not curriculum_requested:
+        return None
+    if not core_index_raw:
+        raise ValueError(
+            "Curriculum sampling requested (source_schedule_mode / source_core_sha256 / "
+            "PrototypeCriticalSampling), but source_core_index is missing; refusing silent "
+            "downgrade to plain Sampling"
+        )
+    expanded = os.path.expandvars(str(core_index_raw))
+    if _UNEXPANDED_ENV_RE.search(expanded):
+        raise ValueError(
+            f"Unexpanded environment placeholder in source_core_index={core_index_raw!r}; "
+            "export the referenced variable to a valid core index JSON path (refusing silent downgrade)"
+        )
+    if not core_sha256:
+        raise ValueError(
+            f"Curriculum sampling requires source_core_sha256 to verify source_core_index={expanded!r}; "
+            "refusing unverified core index or silent downgrade"
+        )
+    return expanded, str(core_sha256), str(schedule_mode or "standard")
+
+
+def _resolve_target_device(ref: torch.Tensor, device) -> torch.device:
+    if device is None:
+        return ref.device
+    return _normalize_device_like(device)
+
+
+class _GuardedCUDAGraph:
+    """CUDA graph wrapper holding a strong Engine reference and blocking replay after close()."""
+
+    def __init__(self, engine: "Engine", graph: torch.cuda.CUDAGraph) -> None:
+        self._engine = engine
+        self._graph = graph
+
+    def replay(self) -> None:
+        with self._engine._lock():
+            self._engine._ensure_open()
+            self._graph.replay()
+
+    def __getattr__(self, name: str):
+        return getattr(self._graph, name)
+
+
 class Engine:
     def __init__(
         self, m, drive, ref, ends, n, train=False, seed=7, njmax=384, future_offsets=None,
         friction_stratified=None, delay_prob=0.0, delay_prob_start=None, wrist_load_dr=None,
         nconmax=64, terrain_pack=None, height_noise_max=0.0, blind_mode="none",
         actor_blind_terrain=False, spec=None, vff=None,
-        device_model=None, device_data=None,
+        device_model=None, device_data=None, device=None,
     ):
+        self._lifecycle_lock = threading.RLock()
+        self._ref_uva_handle = None
+        self._wp_ref = None
+        self.args = None
+        self._closed = False
         self.spec = from_cfg(spec)
         dof = self.spec.dof
         if len(self.spec.bodies) != 14:
             raise ValueError("Engine requires 14 tracked bodies")
-        self.n, self.train, self.seed, self.device = n, train, seed, ref.device
+        target_device = _resolve_target_device(ref, device)
+        if ref.device.type != "cpu" and ref.device != target_device:
+            raise ValueError(
+                f"reference tensor device {ref.device} does not match target device {target_device}"
+            )
+        if ref.device.type == "cpu" and target_device.type not in ("cpu", "cuda"):
+            raise ValueError(
+                f"unsupported target device {target_device} for CPU reference tensor"
+            )
+        use_uva = ref.device.type == "cpu" and target_device.type == "cuda"
+        if use_uva and terrain_pack is not None:
+            raise ValueError(
+                "CPU-pinned UVA motion table is not supported with terrain_pack; "
+                "place ref on the target CUDA device when terrain_pack is enabled"
+            )
+        self.n, self.train, self.seed, self.device = n, train, seed, target_device
         self.delay_prob = float(delay_prob)
         if not (0.0 <= self.delay_prob <= 1.0) or (self.delay_prob > 0.0 and not train):
             raise ValueError(f"invalid delay_prob: {delay_prob!r}")
@@ -220,125 +345,217 @@ class Engine:
             raise ValueError("reference")
         if not (np.diff(np.r_[0, ends]) >= 2).all():
             raise ValueError("short clip")
-        self.ref = ref
-        fields = list(("body_mass", "body_inertia", "body_ipos", "geom_friction") if train else ())
-        if terrain_pack is not None:
-            for k in ("geom_pos", "geom_quat", "geom_size", "geom_rbound", "geom_aabb"):
-                if k not in fields:
-                    fields.append(k)
-        self.njmax = njmax
-        self.nconmax = int(nconmax)
         if (device_model is None) != (device_data is None):
             raise ValueError("device_model and device_data must either both be provided or both be None")
         if device_model is not None:
-            self.m = device_model
-            self.d = device_data
-        else:
-            self.m = mw.put_model(m, batch_sizes={k: n for k in fields} if fields else None)
-            self.d = mw.make_data(m, nworld=n, nconmax=self.nconmax, njmax=njmax)
-        if hasattr(self.m, "kinematics_lanes"):
-            self.m.kinematics_lanes = ()
-
-        def tensor(data, dtype=torch.float32):
-            return torch.as_tensor(data, dtype=dtype, device=self.device)
-
-        def zeros(cols, dtype=torch.float32):
-            return torch.zeros(n, cols, device=self.device, dtype=dtype)
-
-        self.q, self.v, self.pos, self.rot, self.ctrl = map(
-            wp.to_torch, (self.d.qpos, self.d.qvel, self.d.xpos, self.d.xquat, self.d.ctrl)
-        )
-        self.default = tensor(drive[-1]).expand(n, -1).clone()
-        self.wrist_load_extra = None
-        if train:
-            parts = [m.body(name).id for name in self.spec.mass_bodies]
-            factor = zeros(len(parts)).uniform_(0.8, 2.5)
-            if self.spec is not G1:
-                factor[:, 0].uniform_(*self.spec.torso_scale)
-            wp.to_torch(self.m.body_mass)[:, parts] *= factor
-            wp.to_torch(self.m.body_inertia)[:, parts] *= factor[:, :, None]
-            if wrist_load_dr is not None:
-                prob, max_kg = float(wrist_load_dr[0]), float(wrist_load_dr[1])
-                if not (0.0 <= prob <= 1.0 and 0.0 <= max_kg <= 2.0):
-                    raise ValueError(f"invalid wrist_load_dr: {wrist_load_dr!r}")
-                if prob > 0.0 and max_kg > 0.0:
-                    wrists = parts[1:]
-                    mass = wp.to_torch(self.m.body_mass)
-                    inertia = wp.to_torch(self.m.body_inertia)
-                    has_load = (torch.rand((n, 1), device=self.device) < prob).float()
-                    extra = has_load * zeros(2).uniform_(0.0, max_kg)
-                    old_m = mass[:, wrists].clone()
-                    ratio = (old_m + extra) / old_m
-                    mass[:, wrists] = old_m + extra
-                    inertia[:, wrists] *= ratio[:, :, None]
-                    self.wrist_load_extra = extra
-            wp.to_torch(self.m.body_ipos)[:, parts[0]] += zeros(3).uniform_(-1, 1) * tensor(
-                [0.025, 0.05, 0.05]
+            model_dev = _inspect_container_device(
+                device_model,
+                ("body_mass", "geom_pos", "qpos0", "jnt_range", "dof_armature", "body_pos"),
             )
-            self.default.add_(zeros(dof).uniform_(-0.01, 0.01))
-            friction = wp.to_torch(self.m.geom_friction)
-            if friction_stratified is not None:
-                n_low, lo_a, lo_b, hi_a, hi_b = friction_stratified
-                n_low = int(n_low)
-                if not (1 <= n_low < 64 and 0.1 <= lo_a <= lo_b <= hi_a <= hi_b <= 3.0):
-                    raise ValueError(f"invalid friction_stratified: {friction_stratified!r}")
-                low = torch.linspace(float(lo_a), float(lo_b), n_low, device=self.device)
-                high = torch.linspace(float(hi_a), float(hi_b), 64 - n_low, device=self.device)
-                buckets = torch.cat((low, high), dim=0)
+            if model_dev is not None and model_dev != target_device:
+                raise ValueError(
+                    f"device_model device {model_dev} does not match target device {target_device}"
+                )
+        if device_data is not None:
+            data_dev = _inspect_container_device(device_data, ("qpos", "qvel", "xpos", "xquat", "ctrl"))
+            if data_dev is not None and data_dev != target_device:
+                raise ValueError(
+                    f"device_data device {data_dev} does not match target device {target_device}"
+                )
+        if train and wrist_load_dr is not None:
+            prob, max_kg = float(wrist_load_dr[0]), float(wrist_load_dr[1])
+            if not (0.0 <= prob <= 1.0 and 0.0 <= max_kg <= 2.0):
+                raise ValueError(f"invalid wrist_load_dr: {wrist_load_dr!r}")
+        if train and friction_stratified is not None:
+            n_low, lo_a, lo_b, hi_a, hi_b = friction_stratified
+            n_low = int(n_low)
+            if not (1 <= n_low < 64 and 0.1 <= lo_a <= lo_b <= hi_a <= hi_b <= 3.0):
+                raise ValueError(f"invalid friction_stratified: {friction_stratified!r}")
+        if target_device.type == "cuda":
+            if getattr(getattr(getattr(wp, "_src", None), "context", None), "runtime", None) is None:
+                wp.init()
+            wp_target = wp.device_from_torch(self.device)
+            if wp.get_device() != wp_target:
+                raise ValueError(
+                    f"Warp active device {wp.get_device()} does not match target CUDA device {wp_target}"
+                )
+        self.ref = ref
+        if use_uva:
+            from flashmimic.tasks.pinned_motion_table import register_cuda_mapped
+
+            self._ref_uva_handle = register_cuda_mapped(ref, device=self.device)
+        try:
+            if self._ref_uva_handle is not None:
+                self._wp_ref = wp.array(
+                    ptr=self._ref_uva_handle.data_ptr(),
+                    dtype=wp.float32,
+                    shape=tuple(ref.shape),
+                    device=wp.device_from_torch(self.device),
+                )
             else:
-                buckets = zeros(1).new_empty(64).uniform_(0.3, 1.6)
-            friction[:, :, 0] = buckets[torch.randint(64, (n, 1), device=self.device)]
-            mw.set_const(self.m, self.d)
-        self.delay_prob_t = torch.tensor(self.delay_prob_start, dtype=torch.float32, device=self.device) if self.delay_prob > 0.0 else None
-        self.delay_mask = torch.zeros((n, 1), dtype=torch.bool, device=self.device) if self.delay_prob > 0.0 else None
-        self.prev_ctrl = self.default.clone() if self.delay_prob > 0.0 else None
-        self.ids = tensor([m.body(b).id for b in self.spec.bodies], torch.int32)
-        self.ends = tensor(ends, torch.int32)
-        self.clip = torch.arange(n, device=self.device, dtype=torch.int32) % len(ends)
-        self.frame = torch.cat((self.ends.new_zeros(1), self.ends[:-1]))[self.clip.long()]
-        self.actor_blind_terrain = bool(actor_blind_terrain)
-        if terrain_pack is not None:
-            from .terrain import V2TerrainAdapter, terrain_actor_obs_dim
+                self._wp_ref = wp.from_torch(ref)
+            fields = list(("body_mass", "body_inertia", "body_ipos", "geom_friction") if train else ())
+            if terrain_pack is not None:
+                for k in ("geom_pos", "geom_quat", "geom_size", "geom_rbound", "geom_aabb"):
+                    if k not in fields:
+                        fields.append(k)
+            self.njmax = njmax
+            self.nconmax = int(nconmax)
+            if device_model is not None:
+                self.m = device_model
+                self.d = device_data
+            else:
+                self.m = mw.put_model(m, batch_sizes={k: n for k in fields} if fields else None)
+                self.d = mw.make_data(m, nworld=n, nconmax=self.nconmax, njmax=njmax)
+            if hasattr(self.m, "kinematics_lanes"):
+                self.m.kinematics_lanes = ()
 
-            self.obs_dim = terrain_actor_obs_dim(self.spec, actor_blind_terrain=self.actor_blind_terrain)
-        else:
-            self.obs_dim = self.spec.actor_dim
-        self.obs, self.mirror, self.units, self.act = (
-            zeros(self.obs_dim), zeros(self.obs_dim), zeros(dof), zeros(dof)
-        )
-        self.terrain = None
-        if terrain_pack is not None:
-            self.terrain = V2TerrainAdapter(
-                self, m, terrain_pack, height_noise_max=height_noise_max, blind_mode=blind_mode
+            def tensor(data, dtype=torch.float32):
+                return torch.as_tensor(data, dtype=dtype, device=self.device)
+
+            def zeros(cols, dtype=torch.float32):
+                return torch.zeros(n, cols, device=self.device, dtype=dtype)
+
+            self.q, self.v, self.pos, self.rot, self.ctrl = map(
+                wp.to_torch, (self.d.qpos, self.d.qvel, self.d.xpos, self.d.xquat, self.d.ctrl)
             )
-        self.score, self.flags, self.stats = zeros(4), zeros(3, torch.int32), zeros(4)
-        self.health = zeros(3, torch.int32)[0]
-        self._wp_health = wp.from_torch(self.health)
-        perm, sign = layout([m.joint(i + 1).name for i in range(dof)], spec=self.spec)
-        order = tensor(self.spec.policy_to_joint, torch.int32)
-        self.limits = tensor(m.jnt_range[1:])
-        self.command_root = zeros(7)
-        self.future_offsets = tensor(offsets, torch.int32)
-        self.obs_rng = torch.zeros(n, dtype=torch.int32, device=self.device)
-        self.residual_history = zeros(2 * dof)
-        self._foot_idxs = tuple(self.spec.bodies.index(b) for b in self.spec.foot_bodies)
-        self._wrist_idxs = tuple(self.spec.bodies.index(b) for b in self.spec.wrist_bodies)
-        self._yaw_args = self.spec.yaw_limit if self.spec.yaw_limit is not None else (-1, 0.0, 0.0)
-        self.vff = tensor(self.spec.resolve_vff(vff))
-        self.inputs = [
-            ref, self.ends, self.clip, self.frame, self.ids, order,
-            self.q, self.v, self.pos, self.rot, wp.to_torch(self.d.qacc_warmstart),
-            self.default, self.act, self.units, self.residual_history,
-            self.obs, self.mirror, tensor(perm, torch.int32), tensor(sign),
-            self.stats, self.score, self.flags, self.limits, self.command_root,
-            self.future_offsets, self.obs_rng,
-        ]
-        self.control = [
-            self.obs, self.units, self.default, tensor(drive[-2]), self.vff, order, self.act, self.ctrl,
-        ]
-        self.args = list(map(wp.from_torch, self.inputs))
-        self.decoder = list(map(wp.from_torch, self.control))
-        self.reset()
+            if self.q.device != self.device:
+                raise ValueError(
+                    f"simulation data device {self.q.device} does not match target device {self.device}"
+                )
+            self.default = tensor(drive[-1]).expand(n, -1).clone()
+            self.wrist_load_extra = None
+            if train:
+                parts = [m.body(name).id for name in self.spec.mass_bodies]
+                factor = zeros(len(parts)).uniform_(0.8, 2.5)
+                if self.spec is not G1:
+                    factor[:, 0].uniform_(*self.spec.torso_scale)
+                wp.to_torch(self.m.body_mass)[:, parts] *= factor
+                wp.to_torch(self.m.body_inertia)[:, parts] *= factor[:, :, None]
+                if wrist_load_dr is not None:
+                    prob, max_kg = float(wrist_load_dr[0]), float(wrist_load_dr[1])
+                    if prob > 0.0 and max_kg > 0.0:
+                        wrists = parts[1:]
+                        mass = wp.to_torch(self.m.body_mass)
+                        inertia = wp.to_torch(self.m.body_inertia)
+                        has_load = (torch.rand((n, 1), device=self.device) < prob).float()
+                        extra = has_load * zeros(2).uniform_(0.0, max_kg)
+                        old_m = mass[:, wrists].clone()
+                        ratio = (old_m + extra) / old_m
+                        mass[:, wrists] = old_m + extra
+                        inertia[:, wrists] *= ratio[:, :, None]
+                        self.wrist_load_extra = extra
+                wp.to_torch(self.m.body_ipos)[:, parts[0]] += zeros(3).uniform_(-1, 1) * tensor(
+                    [0.025, 0.05, 0.05]
+                )
+                self.default.add_(zeros(dof).uniform_(-0.01, 0.01))
+                friction = wp.to_torch(self.m.geom_friction)
+                if friction_stratified is not None:
+                    n_low, lo_a, lo_b, hi_a, hi_b = friction_stratified
+                    n_low = int(n_low)
+                    low = torch.linspace(float(lo_a), float(lo_b), n_low, device=self.device)
+                    high = torch.linspace(float(hi_a), float(hi_b), 64 - n_low, device=self.device)
+                    buckets = torch.cat((low, high), dim=0)
+                else:
+                    buckets = zeros(1).new_empty(64).uniform_(0.3, 1.6)
+                friction[:, :, 0] = buckets[torch.randint(64, (n, 1), device=self.device)]
+                mw.set_const(self.m, self.d)
+            self.delay_prob_t = torch.tensor(self.delay_prob_start, dtype=torch.float32, device=self.device) if self.delay_prob > 0.0 else None
+            self.delay_mask = torch.zeros((n, 1), dtype=torch.bool, device=self.device) if self.delay_prob > 0.0 else None
+            self.prev_ctrl = self.default.clone() if self.delay_prob > 0.0 else None
+            self.ids = tensor([m.body(b).id for b in self.spec.bodies], torch.int32)
+            self.ends = tensor(ends, torch.int32)
+            self.clip = torch.arange(n, device=self.device, dtype=torch.int32) % len(ends)
+            self.frame = torch.cat((self.ends.new_zeros(1), self.ends[:-1]))[self.clip.long()]
+            self.actor_blind_terrain = bool(actor_blind_terrain)
+            if terrain_pack is not None:
+                from .terrain import TerrainAdapter, terrain_actor_obs_dim
+
+                self.obs_dim = terrain_actor_obs_dim(self.spec, actor_blind_terrain=self.actor_blind_terrain)
+            else:
+                self.obs_dim = self.spec.actor_dim
+            self.obs, self.mirror, self.units, self.act = (
+                zeros(self.obs_dim), zeros(self.obs_dim), zeros(dof), zeros(dof)
+            )
+            self.terrain = None
+            if terrain_pack is not None:
+                self.terrain = TerrainAdapter(
+                    self, m, terrain_pack, height_noise_max=height_noise_max, blind_mode=blind_mode
+                )
+            self.score, self.flags, self.stats = zeros(4), zeros(3, torch.int32), zeros(4)
+            self.health = zeros(3, torch.int32)[0]
+            self._wp_health = wp.from_torch(self.health)
+            perm, sign = layout([m.joint(i + 1).name for i in range(dof)], spec=self.spec)
+            order = tensor(self.spec.policy_to_joint, torch.int32)
+            self.limits = tensor(m.jnt_range[1:])
+            self.command_root = zeros(7)
+            self.future_offsets = tensor(offsets, torch.int32)
+            self.obs_rng = torch.zeros(n, dtype=torch.int32, device=self.device)
+            self.residual_history = zeros(2 * dof)
+            self._foot_idxs = tuple(self.spec.bodies.index(b) for b in self.spec.foot_bodies)
+            self._wrist_idxs = tuple(self.spec.bodies.index(b) for b in self.spec.wrist_bodies)
+            self._yaw_args = self.spec.yaw_limit if self.spec.yaw_limit is not None else (-1, 0.0, 0.0)
+            self.vff = tensor(self.spec.resolve_vff(vff))
+            self.inputs = [
+                ref, self.ends, self.clip, self.frame, self.ids, order,
+                self.q, self.v, self.pos, self.rot, wp.to_torch(self.d.qacc_warmstart),
+                self.default, self.act, self.units, self.residual_history,
+                self.obs, self.mirror, tensor(perm, torch.int32), tensor(sign),
+                self.stats, self.score, self.flags, self.limits, self.command_root,
+                self.future_offsets, self.obs_rng,
+            ]
+            self.control = [
+                self.obs, self.units, self.default, tensor(drive[-2]), self.vff, order, self.act, self.ctrl,
+            ]
+            self.args = [self._wp_ref, *map(wp.from_torch, self.inputs[1:])]
+            self.decoder = list(map(wp.from_torch, self.control))
+            self.reset()
+        except Exception:
+            self.close()
+            raise
+
+    def _lock(self) -> threading.RLock:
+        lock = getattr(self, "_lifecycle_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._lifecycle_lock = lock
+        return lock
+
+    def _ensure_open(self) -> None:
+        if getattr(self, "_closed", False):
+            raise RuntimeError("Engine has been closed and can no longer execute or replay graphs")
+
+    def close(self) -> None:
+        with self._lock():
+            self._closed = True
+            self._wp_ref = None
+            self.args = None
+            if hasattr(self, "_fe_obs_args"):
+                self._fe_obs_args = None
+            if hasattr(self, "_fe_rew_args"):
+                self._fe_rew_args = None
+            if hasattr(self, "_fe_critic_args"):
+                self._fe_critic_args = None
+            handle = getattr(self, "_ref_uva_handle", None)
+            if handle is not None:
+                if (
+                    getattr(self, "device", None) is not None
+                    and self.device.type == "cuda"
+                    and torch.cuda.is_available()
+                    and torch.cuda.is_initialized()
+                ):
+                    torch.cuda.synchronize(self.device)
+                handle.unregister()
+                self._ref_uva_handle = None
+
+    def _gather_ref(self, idx: torch.Tensor) -> torch.Tensor:
+        with self._lock():
+            self._ensure_open()
+            if self._ref_uva_handle is None:
+                return self.ref.index_select(0, idx)
+            from flashmimic.tasks.pinned_motion_table import gather_pinned_rows
+
+            return gather_pinned_rows(self.ref, self._ref_uva_handle, idx, device=self.device)
 
     def set_delay_prob(self, p: float) -> None:
         if self.delay_prob_t is not None:
@@ -363,35 +580,41 @@ class Engine:
             self.prev_ctrl.copy_(torch.where(m, self.default, self.prev_ctrl))
 
     def reset(self):
-        self.clip.copy_(
-            torch.arange(self.n, device=self.device, dtype=torch.int32) % len(self.ends)
-        )
-        self.frame.copy_(torch.cat((self.ends.new_zeros(1), self.ends[:-1]))[self.clip.long()])
-        self.stats.zero_()
-        self.flags.zero_()
-        self.health.zero_()
-        if self.terrain is not None:
-            self.terrain.apply_for_clips(self.clip, None)
-        self.transition(1)
-        self.ctrl.copy_(self.q[:, 7:])
-        self._reset_delay(None)
-        mw.kinematics(self.m, self.d)
-        if self.terrain is not None:
-            self.terrain.update_height_scan(
-                self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=1,
-                write_to_actor_obs=not self.actor_blind_terrain,
+        with self._lock():
+            self._ensure_open()
+            self.clip.copy_(
+                torch.arange(self.n, device=self.device, dtype=torch.int32) % len(self.ends)
             )
+            self.frame.copy_(torch.cat((self.ends.new_zeros(1), self.ends[:-1]))[self.clip.long()])
+            self.stats.zero_()
+            self.flags.zero_()
+            self.health.zero_()
+            if self.terrain is not None:
+                self.terrain.apply_for_clips(self.clip, None)
+            self.transition(1)
+            self.ctrl.copy_(self.q[:, 7:])
+            self._reset_delay(None)
+            mw.kinematics(self.m, self.d)
+            if self.terrain is not None:
+                self.terrain.update_height_scan(
+                    self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=1,
+                    write_to_actor_obs=not self.actor_blind_terrain,
+                )
 
     def transition(self, initial, skip_obs=0):
-        fl, fr, wl, wr = *self._foot_idxs, *self._wrist_idxs
-        wp.launch(
-            mdp.transition, self.n,
-            inputs=self.args + [self.spec.dof, float(self.spec.root_z_error), fl, fr, wl, wr, int(self.train), initial, self.seed, int(skip_obs)],
-        )
+        with self._lock():
+            self._ensure_open()
+            fl, fr, wl, wr = *self._foot_idxs, *self._wrist_idxs
+            wp.launch(
+                mdp.transition, self.n,
+                inputs=self.args + [self.spec.dof, float(self.spec.root_z_error), fl, fr, wl, wr, int(self.train), initial, self.seed, int(skip_obs)],
+            )
 
     def _decode(self):
-        yi, ylo, yhi = self._yaw_args
-        wp.launch(mdp.decode, (self.n, self.spec.dof), inputs=self.decoder + [self.spec.dof, int(yi), float(ylo), float(yhi)])
+        with self._lock():
+            self._ensure_open()
+            yi, ylo, yhi = self._yaw_args
+            wp.launch(mdp.decode, (self.n, self.spec.dof), inputs=self.decoder + [self.spec.dof, int(yi), float(ylo), float(yhi)])
 
     def _substep(self):
         mw.step(self.m, self.d)
@@ -414,47 +637,55 @@ class Engine:
         self.health[2].add_((wp.to_torch(self.d.nefc).amax() > self.njmax).int())
 
     def physics(self):
-        for _ in range(4):
-            self._substep()
+        with self._lock():
+            self._ensure_open()
+            for _ in range(4):
+                self._substep()
 
     def step(self):
-        self._decode()
-        self._apply_delay()
-        self.physics()
-        mw.kinematics(self.m, self.d)
-        self.transition(0)
-        if self.terrain is not None:
-            if int(self.train) == 1:
-                self.terrain.apply_for_clips(self.clip, None)
-            self.terrain.update_height_scan(
-                self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=0,
-                write_to_actor_obs=not self.actor_blind_terrain,
-            )
+        with self._lock():
+            self._ensure_open()
+            self._decode()
+            self._apply_delay()
+            self.physics()
+            mw.kinematics(self.m, self.d)
+            self.transition(0)
+            if self.terrain is not None:
+                if int(self.train) == 1:
+                    self.terrain.apply_for_clips(self.clip, None)
+                self.terrain.update_height_scan(
+                    self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=0,
+                    write_to_actor_obs=not self.actor_blind_terrain,
+                )
 
     def capture(self, physics_only=False, capture_scope=None):
-        return self._capture(self.physics if physics_only else self.step, capture_scope=capture_scope)
+        with self._lock():
+            self._ensure_open()
+            return self._capture(self.physics if physics_only else self.step, capture_scope=capture_scope)
 
     def _capture(self, fn, *, capture_scope=None):
-        for _ in range(3):
-            fn()
-        self.check()
-        graph = torch.cuda.CUDAGraph()
-        stream = torch.cuda.current_stream()
-        ext_cap = None
-        if capture_scope is not None:
-            with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                with capture_scope(stream, capture_error_mode="thread_local") as ext_cap:
-                    fn()
-        else:
-            with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                with wp.ScopedCapture(stream=wp.get_stream(), external=True, force_module_load=False):
-                    fn()
-        if ext_cap is not None:
-            # Keep Warp's external capture handle (and its deferred frees) alive alongside the graph.
-            self._ext_captures = getattr(self, "_ext_captures", [])
-            self._ext_captures.append(ext_cap)
-        self.reset()
-        return graph
+        with self._lock():
+            self._ensure_open()
+            for _ in range(3):
+                fn()
+            self.check()
+            graph = torch.cuda.CUDAGraph()
+            stream = torch.cuda.current_stream()
+            ext_cap = None
+            if capture_scope is not None:
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    with capture_scope(stream, capture_error_mode="thread_local") as ext_cap:
+                        fn()
+            else:
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    with wp.ScopedCapture(stream=wp.get_stream(), external=True, force_module_load=False):
+                        fn()
+            if ext_cap is not None:
+                # Keep Warp's external capture handle (and its deferred frees) alive alongside the graph.
+                self._ext_captures = getattr(self, "_ext_captures", [])
+                self._ext_captures.append(ext_cap)
+            self.reset()
+            return _GuardedCUDAGraph(self, graph)
 
     def check(self):
         # Distinguish soft MJWarp LS_ITERATIONS (1024) from hard overflow during training.
@@ -516,16 +747,21 @@ def rotation(q):
 
 
 class TrainingGraphs:
-    """Select between the regular step graph and the sampler-refresh step graph."""
+    """Static two-variant training step graphs with strong Engine lifetime ownership."""
 
     def __init__(self, engine, *, capture_scope=None):
-        self.sampler = engine.sampler
-        self.normal = engine._capture(lambda: engine._training_step(False), capture_scope=capture_scope)
-        self.refresh = engine._capture(lambda: engine._training_step(True), capture_scope=capture_scope)
+        with engine._lock():
+            engine._ensure_open()
+            self._engine = engine
+            self.sampler = engine.sampler
+            self.normal = engine._capture(lambda: engine._training_step(False), capture_scope=capture_scope)
+            self.refresh = engine._capture(lambda: engine._training_step(True), capture_scope=capture_scope)
 
     def replay(self):
-        graph = self.refresh if self.sampler.advance() else self.normal
-        graph.replay()
+        with self._engine._lock():
+            self._engine._ensure_open()
+            graph = self.refresh if self.sampler.advance() else self.normal
+            graph.replay()
 
 
 class TrainingEngine(Engine):
@@ -533,7 +769,7 @@ class TrainingEngine(Engine):
 
     def __init__(
         self, m, drive, ref, ends, cfg, fast_env=False, terrain_pack=None, sampler=None, spec=None,
-        device_model=None, device_data=None,
+        device_model=None, device_data=None, device=None,
     ):
         from .motion import PrototypeCriticalSampling, Sampling
 
@@ -559,124 +795,131 @@ class TrainingEngine(Engine):
             vff=action_cfg.get("reference_velocity_feedforward"),
             device_model=device_model,
             device_data=device_data,
+            device=device,
         )
-        self.train = 2
-        self.use_terrain_ground_z = bool(env_cfg.get("use_terrain_ground_z", terrain_pack is not None))
-        if self.use_terrain_ground_z and self.terrain is None:
-            raise ValueError("use_terrain_ground_z requires terrain_pack")
-        self.terrain_termination = bool(env_cfg.get("terrain_termination", False))
-        if self.terrain_termination and self.terrain is None:
-            raise ValueError("terrain_termination requires terrain_pack")
-        self.terrain_slip_force_n = float(env_cfg.get("terrain_slip_force_n", 20.0))
-        self.terrain_slip_vel_mps = float(env_cfg.get("terrain_slip_vel_mps", 0.4))
-        self.terrain_slip_streak_steps = int(env_cfg.get("terrain_slip_streak_steps", 3))
-        self.terrain_dz_limit = float(env_cfg.get("terrain_dz_limit", 0.35))
-        self.terrain_min_pelvis_height = float(env_cfg.get("terrain_min_pelvis_height", 0.30))
-        self._ground_z_5pt = (
-            self.terrain.ground_z_5pt if self.terrain is not None else self.q.new_zeros(n, 5)
-        )
-        raw_fine = env_cfg.get("fine_local_reward", False)
-        self.fine_reward_mode = str(raw_fine) if raw_fine else "off"
-        if self.fine_reward_mode not in FINE_REWARD_MODES:
-            raise ValueError(f"invalid fine_local_reward mode: {raw_fine!r}")
-        self.fine_mode_id = FINE_REWARD_MODES[self.fine_reward_mode]
-        self.fine_local_reward = self.fine_mode_id > 0
-        self.reg_scale = float(env_cfg.get("reward_reg_scale", 1.0))
-        if not (0.5 <= self.reg_scale <= 3.0):
-            raise ValueError(f"invalid reward_reg_scale: {self.reg_scale!r}")
-        if sampler is not None:
-            self.sampler = sampler
-        else:
-            from .motion import load_clip_blacklist
+        try:
+            self.train = 2
+            self.use_terrain_ground_z = bool(env_cfg.get("use_terrain_ground_z", terrain_pack is not None))
+            if self.use_terrain_ground_z and self.terrain is None:
+                raise ValueError("use_terrain_ground_z requires terrain_pack")
+            self.terrain_termination = bool(env_cfg.get("terrain_termination", False))
+            if self.terrain_termination and self.terrain is None:
+                raise ValueError("terrain_termination requires terrain_pack")
+            self.terrain_slip_force_n = float(env_cfg.get("terrain_slip_force_n", 20.0))
+            self.terrain_slip_vel_mps = float(env_cfg.get("terrain_slip_vel_mps", 0.4))
+            self.terrain_slip_streak_steps = int(env_cfg.get("terrain_slip_streak_steps", 3))
+            self.terrain_dz_limit = float(env_cfg.get("terrain_dz_limit", 0.35))
+            self.terrain_min_pelvis_height = float(env_cfg.get("terrain_min_pelvis_height", 0.30))
+            self._ground_z_5pt = (
+                self.terrain.ground_z_5pt if self.terrain is not None else self.q.new_zeros(n, 5)
+            )
+            raw_fine = env_cfg.get("fine_local_reward", False)
+            self.fine_reward_mode = str(raw_fine) if raw_fine else "off"
+            if self.fine_reward_mode not in FINE_REWARD_MODES:
+                raise ValueError(f"invalid fine_local_reward mode: {raw_fine!r}")
+            self.fine_mode_id = FINE_REWARD_MODES[self.fine_reward_mode]
+            self.fine_local_reward = self.fine_mode_id > 0
+            self.reg_scale = float(env_cfg.get("reward_reg_scale", 1.0))
+            if not (0.5 <= self.reg_scale <= 3.0):
+                raise ValueError(f"invalid reward_reg_scale: {self.reg_scale!r}")
+            if sampler is not None:
+                self.sampler = sampler
+            else:
+                from .motion import load_clip_blacklist
 
-            fm_meta = cfg.get("flashmimic_v2") or {}
-            excl = set(int(c) for c in (motion_params.get("exclude_clip_ids") or fm_meta.get("exclude_clip_ids") or ()))
-            bl_path = motion_params.get("clip_blacklist_path") or fm_meta.get("clip_blacklist_path")
-            if bl_path:
-                excl |= load_clip_blacklist(
-                    bl_path,
-                    expected_sha256=motion_params.get("clip_blacklist_sha256") or fm_meta.get("clip_blacklist_sha256"),
-                )
-            excl_arg = excl if excl else None
-            core_index = motion_params.get("source_core_index") or fm_meta.get("source_core_index")
-            if core_index:
-                self.sampler = PrototypeCriticalSampling(
-                    ref, ends, core_index,
-                    n,
-                    core_sha256=motion_params.get("source_core_sha256") or fm_meta.get("source_core_sha256"),
-                    schedule_mode=motion_params.get("source_schedule_mode") or fm_meta.get("source_schedule_mode", "v1"),
-                    excluded_clips=excl_arg,
+                fm_meta = cfg.get("flashmimic") or {}
+                excl = set(int(c) for c in (motion_params.get("exclude_clip_ids") or fm_meta.get("exclude_clip_ids") or ()))
+                bl_path = motion_params.get("clip_blacklist_path") or fm_meta.get("clip_blacklist_path")
+                if bl_path:
+                    excl |= load_clip_blacklist(
+                        bl_path,
+                        expected_sha256=motion_params.get("clip_blacklist_sha256") or fm_meta.get("clip_blacklist_sha256"),
+                    )
+                excl_arg = excl if excl else None
+                curriculum_args = _resolve_curriculum_sampler_args(motion_params, fm_meta)
+                if curriculum_args is not None:
+                    core_index, core_sha256, schedule_mode = curriculum_args
+                    self.sampler = PrototypeCriticalSampling(
+                        ref, ends, core_index,
+                        n,
+                        core_sha256=core_sha256,
+                        schedule_mode=schedule_mode,
+                        excluded_clips=excl_arg,
+                        device=self.device,
+                    )
+                else:
+                    self.sampler = Sampling(ref, ends, excluded_clips=excl_arg, device=self.device)
+            sup_names = env_cfg["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
+            terr_range = (self.terrain.geom_start, self.terrain.geom_end) if self.terrain is not None else (-1, -1)
+            if self.fast_env:
+                from . import fast_env as fe
+
+                self.contacts = fe.FusedContactHistory(self, m, sup_names, terrain_geom_range=terr_range, spec=spec)
+            else:
+                self.contacts = ContactHistory(self, m, sup_names, terrain_geom_range=terr_range, spec=spec)
+            dof = spec.dof
+            if dof > 32 or self.contacts.num_support > 32:
+                raise ValueError("fast_env 32-lane kernel requires dof <= 32 and num_support <= 32")
+            roles = spec.body_role_indices
+            head_idx, kl, kr, fl, fr, el, er, wl, wr = roles
+            self.joints, self.bodies = self.control[5].long(), self.ids.long()
+            self.channels, self.acc_weight = self.q.new_zeros(n, 4), self.q.new_zeros(1)
+            self.done = torch.zeros(n, dtype=torch.bool, device=self.device)
+            self.timeout, self.delta, self.error = self.done.clone(), self.q.new_zeros(n, 25, 2), self.q.new_zeros(n, 2)
+            self.hist = self.q.new_zeros(n, 10, 9 + 3 * dof)
+            self.support = self.q.new_zeros(n, 4, 3 * self.contacts.num_support)
+            head_off = spec.head_spec[1]
+            self.offset = self.q.new_zeros(1, 14, 3)
+            self.offset[:, head_idx] = self.q.new_tensor(head_off)
+            self._head_off_vec = wp.vec3(float(head_off[0]), float(head_off[1]), float(head_off[2]))
+            self.upright_anchor_z = float(spec.upright_anchor_z)
+            self.narrow = self.q.new_tensor([0.1, 0.075, 0.075, 0.1, 0.1, 0.075, 0.075]).square()
+            self.ankle = torch.tensor(spec.ankle_joint_indices, device=self.device)
+            self.ankle_i32 = self.ankle.to(torch.int32)
+            self.body_roles = torch.tensor(roles, dtype=torch.int32, device=self.device)
+            self.points = torch.tensor([head_idx, wl, wr, kl, kr, fl, fr], device=self.device)
+            self.distal = torch.tensor([fl, fr, wl, wr], device=self.device)
+            self.proximal = torch.tensor([kl, kr, el, er], device=self.device)
+            self.feet = self.distal[:2]
+            self.cv, self.com = wp.to_torch(self.d.cvel), wp.to_torch(self.d.subtree_com)
+            self.ankle_before = self.q.new_zeros(n, 4)
+            self.old_frame = torch.zeros(n, dtype=torch.int32, device=self.device)
+            self.prev_obs, self.terminal_obs = torch.zeros_like(self.obs), torch.empty_like(self.obs)
+            if self.terrain is not None:
+                from .terrain import terrain_critic_obs_dim
+
+                self.critic_dim = terrain_critic_obs_dim(
+                    spec, self.contacts.num_support, num_slots=self.terrain.num_slots
                 )
             else:
-                self.sampler = Sampling(ref, ends, excluded_clips=excl_arg)
-        sup_names = env_cfg["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
-        terr_range = (self.terrain.geom_start, self.terrain.geom_end) if self.terrain is not None else (-1, -1)
-        if self.fast_env:
-            from . import fast_env as fe
-
-            self.contacts = fe.FusedContactHistory(self, m, sup_names, terrain_geom_range=terr_range, spec=spec)
-        else:
-            self.contacts = ContactHistory(self, m, sup_names, terrain_geom_range=terr_range, spec=spec)
-        dof = spec.dof
-        if dof > 32 or self.contacts.num_support > 32:
-            raise ValueError("fast_env 32-lane kernel requires dof <= 32 and num_support <= 32")
-        roles = spec.body_role_indices
-        head_idx, kl, kr, fl, fr, el, er, wl, wr = roles
-        self.joints, self.bodies = self.control[5].long(), self.ids.long()
-        self.channels, self.acc_weight = self.q.new_zeros(n, 4), self.q.new_zeros(1)
-        self.done = torch.zeros(n, dtype=torch.bool, device=self.device)
-        self.timeout, self.delta, self.error = self.done.clone(), self.q.new_zeros(n, 25, 2), self.q.new_zeros(n, 2)
-        self.hist = self.q.new_zeros(n, 10, 9 + 3 * dof)
-        self.support = self.q.new_zeros(n, 4, 3 * self.contacts.num_support)
-        head_off = spec.head_spec[1]
-        self.offset = self.q.new_zeros(1, 14, 3)
-        self.offset[:, head_idx] = self.q.new_tensor(head_off)
-        self._head_off_vec = wp.vec3(float(head_off[0]), float(head_off[1]), float(head_off[2]))
-        self.upright_anchor_z = float(spec.upright_anchor_z)
-        self.narrow = self.q.new_tensor([0.1, 0.075, 0.075, 0.1, 0.1, 0.075, 0.075]).square()
-        self.ankle = torch.tensor(spec.ankle_joint_indices, device=self.device)
-        self.ankle_i32 = self.ankle.to(torch.int32)
-        self.body_roles = torch.tensor(roles, dtype=torch.int32, device=self.device)
-        self.points = torch.tensor([head_idx, wl, wr, kl, kr, fl, fr], device=self.device)
-        self.distal = torch.tensor([fl, fr, wl, wr], device=self.device)
-        self.proximal = torch.tensor([kl, kr, el, er], device=self.device)
-        self.feet = self.distal[:2]
-        self.cv, self.com = wp.to_torch(self.d.cvel), wp.to_torch(self.d.subtree_com)
-        self.ankle_before = self.q.new_zeros(n, 4)
-        self.old_frame = torch.zeros(n, dtype=torch.int32, device=self.device)
-        self.prev_obs, self.terminal_obs = torch.zeros_like(self.obs), torch.empty_like(self.obs)
-        if self.terrain is not None:
-            from .terrain import terrain_critic_obs_dim
-
-            self.critic_dim = terrain_critic_obs_dim(
-                spec, self.contacts.num_support, num_slots=self.terrain.num_slots
-            )
-        else:
-            self.critic_dim = spec.critic_dim(self.contacts.num_support)
-        self.critic = self.q.new_zeros(n, self.critic_dim)
-        self.prev_critic, self.terminal_critic = torch.zeros_like(self.critic), torch.empty_like(self.critic)
-        if self.fast_env:
-            self._init_fast_args()
-        self.reset()
+                self.critic_dim = spec.critic_dim(self.contacts.num_support)
+            self.critic = self.q.new_zeros(n, self.critic_dim)
+            self.prev_critic, self.terminal_critic = torch.zeros_like(self.critic), torch.empty_like(self.critic)
+            if self.fast_env:
+                self._init_fast_args()
+            self.reset()
+        except Exception:
+            self.close()
+            raise
 
     def _init_fast_args(self):
         order = self.control[5]
-        self._fe_obs_args = list(map(wp.from_torch, [
-            self.ref, self.ends, self.clip, self.frame, order, self.q, self.v,
+        self._fe_obs_args = [self._wp_ref, *map(wp.from_torch, [
+            self.ends, self.clip, self.frame, order, self.q, self.v,
             self.default, self.act, self.obs, self.flags, self.future_offsets, self.obs_rng,
-        ]))
-        self._fe_rew_args = list(map(wp.from_torch, [
-            self.ref, self.old_frame, self.ids, self.pos, self.rot, self.cv, self.com,
+        ])]
+        self._fe_rew_args = [self._wp_ref, *map(wp.from_torch, [
+            self.old_frame, self.ids, self.pos, self.rot, self.cv, self.com,
             self.q, self.v, self.ankle_before, self.contacts.peak, self.stats,
             self.score, self.limits, self.delta, self.error, self.acc_weight, self.channels,
             self._ground_z_5pt, self.ankle_i32, self.body_roles,
-        ]))
-        self._fe_critic_args = list(map(wp.from_torch, [
-            self.ref, self.frame, self.ids, self.contacts.ids_i32, order,
+        ])]
+        self._fe_critic_args = [self._wp_ref, *map(wp.from_torch, [
+            self.frame, self.ids, self.contacts.ids_i32, order,
             self.q, self.v, self.pos, self.rot, self.default, self.act, self.contacts.peak,
             self.error, self.obs, self.critic, self.terminal_obs, self.terminal_critic,
             self.done.view(torch.uint8),
-        ]))
+        ])]
 
     def _fast_transition(self, initial):
         from . import fast_env
@@ -685,27 +928,45 @@ class TrainingEngine(Engine):
         wp.launch(fast_env.build_obs_2d, (self.n, 32), inputs=self._fe_obs_args + [self.spec.dof, int(self.train), initial, self.seed])
 
     def reset(self):
-        if not hasattr(self, "sampler"):
-            return super().reset()
-        self.flags.zero_()
-        self.stats.zero_()
-        self.health.zero_()
-        self.contacts.peak.zero_()
-        self.contacts.net.zero_()
-        self.done.zero_()
-        self.timeout.zero_()
-        self.error.zero_()
-        self.sampler.reset()
-        c, f = self.sampler.sample(self.n)
-        self.clip.copy_(c)
-        self.frame.copy_(f)
-        if self.terrain is not None:
-            self.terrain.reset_slip_streak(None)
-            self.terrain.apply_for_clips(self.clip, None)
-        if self.fast_env:
-            from . import fast_env
+        with self._lock():
+            self._ensure_open()
+            if not hasattr(self, "sampler"):
+                return super().reset()
+            self.flags.zero_()
+            self.stats.zero_()
+            self.health.zero_()
+            self.contacts.peak.zero_()
+            self.contacts.net.zero_()
+            self.done.zero_()
+            self.timeout.zero_()
+            self.error.zero_()
+            self.sampler.reset()
+            c, f = self.sampler.sample(self.n)
+            self.clip.copy_(c)
+            self.frame.copy_(f)
+            if self.terrain is not None:
+                self.terrain.reset_slip_streak(None)
+                self.terrain.apply_for_clips(self.clip, None)
+            if self.fast_env:
+                from . import fast_env
 
-            self._fast_transition(1)
+                self._fast_transition(1)
+                self.ctrl.copy_(self.q[:, 7:])
+                self._reset_delay(None)
+                mw.kinematics(self.m, self.d)
+                if self.terrain is not None:
+                    self.terrain.update_height_scan(
+                        self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=1,
+                        write_to_actor_obs=not self.actor_blind_terrain,
+                    )
+                wp.launch(fast_env.fused_critic_2d, (self.n, 32), inputs=self._fe_critic_args + [self.spec.dof, self.contacts.num_support, 0])
+                if self.terrain is not None:
+                    self.terrain.write_critic_terrain(
+                        self.q, self.obs, self.critic, self.terminal_obs, self.terminal_critic, self.done, 0,
+                        copy_actor_height=not self.actor_blind_terrain,
+                    )
+                return
+            self.transition(1)
             self.ctrl.copy_(self.q[:, 7:])
             self._reset_delay(None)
             mw.kinematics(self.m, self.d)
@@ -714,34 +975,25 @@ class TrainingEngine(Engine):
                     self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=1,
                     write_to_actor_obs=not self.actor_blind_terrain,
                 )
-            wp.launch(fast_env.fused_critic_2d, (self.n, 32), inputs=self._fe_critic_args + [self.spec.dof, self.contacts.num_support, 0])
-            if self.terrain is not None:
-                self.terrain.write_critic_terrain(
-                    self.q, self.obs, self.critic, self.terminal_obs, self.terminal_critic, self.done, 0,
-                    copy_actor_height=not self.actor_blind_terrain,
-                )
-            return
-        self.transition(1)
-        self.ctrl.copy_(self.q[:, 7:])
-        self._reset_delay(None)
-        mw.kinematics(self.m, self.d)
-        if self.terrain is not None:
-            self.terrain.update_height_scan(
-                self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=1,
-                write_to_actor_obs=not self.actor_blind_terrain,
-            )
-        first = self.critic_state(torch.ones_like(self.done))
-        self.critic.copy_(first)
+            first = self.critic_state(torch.ones_like(self.done))
+            self.critic.copy_(first)
 
     def physics(self):
-        for _ in range(3):
+        with self._lock():
+            self._ensure_open()
+            for _ in range(3):
+                self._substep()
+            self.ankle_before.copy_(self.v[:, 6:].index_select(1, self.ankle))
             self._substep()
-        self.ankle_before.copy_(self.v[:, 6:].index_select(1, self.ankle))
-        self._substep()
 
     def critic_state(self, reset):
+        with self._lock():
+            return self._critic_state_unlocked(reset)
+
+    def _critic_state_unlocked(self, reset):
+        self._ensure_open()
         root = rotation(self.q[:, 3:7])
-        ref = self.ref.index_select(0, self.frame)
+        ref = self._gather_ref(self.frame)
 
         def local(v):
             return (v - self.q[:, None, :3]) @ root
@@ -791,8 +1043,13 @@ class TrainingEngine(Engine):
         return torch.cat(parts, dim=1)
 
     def rewards(self, frame):
+        with self._lock():
+            return self._rewards_unlocked(frame)
+
+    def _rewards_unlocked(self, frame):
+        self._ensure_open()
         dof, ns = self.spec.dof, self.contacts.num_support
-        ref = self.ref.index_select(0, frame)
+        ref = self._gather_ref(frame)
         target = ref[:, :182].view(self.n, 14, 13)
         p = self.pos.index_select(1, self.bodies)
         q = self.rot.index_select(1, self.bodies)
@@ -911,7 +1168,7 @@ class TrainingEngine(Engine):
         rob_z = p.index_select(1, self.feet)[:, :, 2]
         anchor_z = ref[:, 2]
         if self.use_terrain_ground_z and self.terrain is not None:
-            self.terrain.update_ground_z_5pt(self.ref, frame, self.ids, self.pos)
+            self.terrain.update_ground_z_5pt(self._wp_ref, frame, self.ids, self.pos)
             gz = self._ground_z_5pt
             anchor_z = anchor_z - gz[:, 0]
             z = z - gz[:, 1:3]
@@ -947,14 +1204,23 @@ class TrainingEngine(Engine):
         return groups
 
     def capture(self, physics_only=False, capture_scope=None):
-        if physics_only:
-            return super().capture(True, capture_scope=capture_scope)
-        return TrainingGraphs(self, capture_scope=capture_scope)
+        with self._lock():
+            self._ensure_open()
+            if physics_only:
+                return super().capture(True, capture_scope=capture_scope)
+            return TrainingGraphs(self, capture_scope=capture_scope)
 
     def step(self):
-        self._training_step(self.sampler.advance())
+        with self._lock():
+            self._ensure_open()
+            self._training_step(self.sampler.advance())
 
     def _training_step(self, refresh):
+        with self._lock():
+            self._training_step_unlocked(refresh)
+
+    def _training_step_unlocked(self, refresh):
+        self._ensure_open()
         if self.fast_env:
             from . import fast_env
 
@@ -972,7 +1238,7 @@ class TrainingEngine(Engine):
                 mw.com_pos(self.m, self.d)
                 mw.com_vel(self.m, self.d)
                 self.terrain.apply_terrain_termination(
-                    self.ref, self.ends, self.clip, self.old_frame, self.frame, self.ids,
+                    self._wp_ref, self.ends, self.clip, self.old_frame, self.frame, self.ids,
                     self.q, self.pos, self.cv, self.com, self.contacts.peak, self.flags,
                     slip_force_n=self.terrain_slip_force_n,
                     slip_vel_mps=self.terrain_slip_vel_mps,
@@ -999,7 +1265,7 @@ class TrainingEngine(Engine):
                 mw.com_pos(self.m, self.d)
                 mw.com_vel(self.m, self.d)
             if self.use_terrain_ground_z and self.terrain is not None:
-                self.terrain.update_ground_z_5pt(self.ref, self.old_frame, self.ids, self.pos)
+                self.terrain.update_ground_z_5pt(self._wp_ref, self.old_frame, self.ids, self.pos)
             wp.launch(
                 fast_env.fused_rewards_kernel, self.n,
                 inputs=self._fe_rew_args + [
@@ -1055,7 +1321,7 @@ class TrainingEngine(Engine):
             mw.com_pos(self.m, self.d)
             mw.com_vel(self.m, self.d)
             self.terrain.apply_terrain_termination(
-                self.ref, self.ends, self.clip, old_frame, self.frame, self.ids,
+                self._wp_ref, self.ends, self.clip, old_frame, self.frame, self.ids,
                 self.q, self.pos, self.cv, self.com, self.contacts.peak, self.flags,
                 slip_force_n=self.terrain_slip_force_n,
                 slip_vel_mps=self.terrain_slip_vel_mps,
@@ -1067,10 +1333,10 @@ class TrainingEngine(Engine):
             wp.launch(
                 fast_env.build_obs_2d,
                 (self.n, 32),
-                inputs=list(map(wp.from_torch, [
-                    self.ref, self.ends, self.clip, self.frame, order, self.q, self.v,
+                inputs=[self._wp_ref, *map(wp.from_torch, [
+                    self.ends, self.clip, self.frame, order, self.q, self.v,
                     self.default, self.act, self.obs, self.flags, self.future_offsets, self.obs_rng,
-                ])) + [self.spec.dof, int(self.train), 0, self.seed],
+                ])] + [self.spec.dof, int(self.train), 0, self.seed],
             )
             self.terrain.update_height_scan(
                 self.q, self.obs, self.obs_rng, seed=self.seed, training=int(self.train), initial=0,

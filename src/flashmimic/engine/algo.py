@@ -116,12 +116,13 @@ class FlashSAC:
         env_steps_per_update=1,
         updates_per_env_step=1,
     ):
-        from flashmimic.algorithms.single_process_1g import (
+        from unilab.rl.runtime.offpolicy.warmup import OffPolicyWarmupContext
+
+        from flashmimic.algorithms.c51_per import parse_c51_per_config
+        from flashmimic.algorithms.inference import SingleProcessInferenceEngine
+        from flashmimic.algorithms.replay import (
             InProcessDeviceReplayBuffer,
-            OffPolicyWarmupContext,
-            SingleProcessInferenceEngine,
             build_replay_batch_transform,
-            parse_c51_per_config,
         )
 
         self.spec = from_cfg(cfg if spec is None else spec)
@@ -205,7 +206,7 @@ class FlashSAC:
                 raise RuntimeError("missing C51 PER losses")
             per.update_priorities(per.last_chosen_indices, losses)
         self.learner.discard_deferred_cycle_metrics()
-        # As in single_process_1g, the runner owns this counter, not update_cycle.
+        # The runner owns this counter, not update_cycle.
         self.learner.update_count += 1
         self.updates = step
         if self.learner.update_count != step:

@@ -1,7 +1,7 @@
 """Public config loader, overlay merger, asset/world factories, and training runner for FlashMimic.
 
 Provides:
-- Concrete default factories for native ``TrainingEngine`` and ``FlashMimicV2DirectEnv``
+- Concrete default factories for native ``TrainingEngine`` and ``FlashMimicDirectEnv``
   (retaining Direct lifecycle & passing ``(env.world, env.as_step_graph_proxy())``), plus
   immediate fail-closed error if ``world`` is provided without ``graph``.
 - Clean separation of overlay YAML vs runnable resolved config, base-overlay merger
@@ -40,27 +40,27 @@ from flashmimic.robots import RobotSpec, from_cfg
 
 from .schedule import (
     ClockSnapshot,
+    CurriculumScheduler,
     CurriculumState,
     ProgressClock,
     TrainingScheduleConfig,
-    V2CurriculumScheduler,
     terrain_ramp_to_knots,
 )
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 ALLOWED_TOP_LEVEL_KEYS = frozenset({
-    "flashmimic_v2", "algo", "env", "training", "reward", "action_overrides",
+    "flashmimic", "algo", "env", "training", "reward", "action_overrides",
     "env_overrides", "critic_observations", "reward_overrides", "seeds",
     "schedule", "run", "config", "runtime", "contract_snapshot", "interactive", "viser",
 })
 
-ALLOWED_V2_KEYS = frozenset({
+ALLOWED_FLASHMIMIC_KEYS = frozenset({
     "robot", "arm", "variant", "checkpoint_selection", "engine", "progress_clock",
     "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
     "lr_scale", "fast_env", "direct_mirror", "fused_add_step", "fast_pipeline",
     "updates_per_env_step", "updates_per_step", "env_steps_per_update", "overlap_streams",
-    "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
+    "motion_table_storage", "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
     "friction_stratified", "control_delay_prob", "control_delay_prob_start",
     "control_delay_ramp", "wrist_load_dr", "sampler", "source_core_index",
     "source_core_sha256", "source_schedule_mode", "allow_uniform_fallback",
@@ -149,7 +149,8 @@ ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({
 })
 
 _VALID_CHECKPOINT_SELECTIONS = frozenset({"ema", "swa"})
-_FINE_REWARD_MODES = frozenset({"off", "v2_dual", "v2_dual_ee"})
+_FINE_REWARD_MODES = frozenset({"off", "dual", "dual_ee"})
+_MOTION_TABLE_STORAGES = frozenset({"cuda", "cpu_pinned"})
 _ALLOWED_SAMPLERS = frozenset({
     "Sampling",
     "PrototypeCriticalSampling",
@@ -361,7 +362,7 @@ def validate_core_index_file(
     }
 
 
-def merge_v2_overlay(
+def merge_overlay(
     base_raw: Mapping[str, Any],
     overlay_raw: Mapping[str, Any],
 ) -> dict[str, Any]:
@@ -370,7 +371,7 @@ def merge_v2_overlay(
     overlay = deepcopy(dict(overlay_raw["config"] if isinstance(overlay_raw.get("config"), Mapping) else overlay_raw))
     _check_unknown("overlay top-level", overlay, ALLOWED_TOP_LEVEL_KEYS)
 
-    # Track delay keys explicitly authored in the overlay vs inherited base defaults (P1-6).
+    # Track delay keys explicitly authored in the overlay vs inherited base defaults.
     _delay_keys = ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp")
     explicit_overlay_env_delay: set[str] = set()
     if isinstance(overlay.get("env"), Mapping):
@@ -382,7 +383,7 @@ def merge_v2_overlay(
             if f"env.{dk}" in overlay["env_overrides"] and overlay["env_overrides"][f"env.{dk}"] is not None:
                 explicit_overlay_env_delay.add(dk)
 
-    for section in ("algo", "training", "env", "reward", "runtime", "flashmimic_v2", "schedule", "seeds"):
+    for section in ("algo", "training", "env", "reward", "runtime", "flashmimic", "schedule", "seeds"):
         if section in overlay:
             if not isinstance(overlay[section], Mapping):
                 raise ValueError(f"overlay.{section} must be a mapping")
@@ -421,24 +422,24 @@ def merge_v2_overlay(
                     continue
             _set_dotted(base, key, val)
 
-    # Propagate overlay.flashmimic_v2 delay keys over inherited base defaults; fail-closed on explicit overlay conflict.
-    ov_v2 = overlay.get("flashmimic_v2") if isinstance(overlay.get("flashmimic_v2"), Mapping) else {}
+    # Propagate overlay.flashmimic delay keys over inherited base defaults; fail-closed on explicit overlay conflict.
+    ov_fm = overlay.get("flashmimic") if isinstance(overlay.get("flashmimic"), Mapping) else {}
     base_env = base.setdefault("env", {})
     for dk in _delay_keys:
-        if dk in ov_v2 and ov_v2[dk] is not None:
-            vv = ov_v2[dk]
+        if dk in ov_fm and ov_fm[dk] is not None:
+            vv = ov_fm[dk]
             if dk in explicit_overlay_env_delay:
                 ev = base_env.get(dk)
                 conflict = (ev != vv) if isinstance(vv, (list, tuple)) else (abs(float(ev) - float(vv)) > 1e-9)
                 if conflict:
                     raise ValueError(
-                        f"Conflicting explicit env.{dk}={ev!r} vs flashmimic_v2.{dk}={vv!r}; "
+                        f"Conflicting explicit env.{dk}={ev!r} vs flashmimic.{dk}={vv!r}; "
                         "update a single source of truth."
                     )
             else:
                 base_env[dk] = deepcopy(vv)
 
-    # Derive critic body_support & mirror support metadata while preserving base func & params (P0-2).
+    # Derive critic body_support & mirror support metadata while preserving base func & params.
     critic_obs = overlay.get("critic_observations")
     if isinstance(critic_obs, Mapping) and "robot_body_support" in critic_obs:
         spec_entry = critic_obs["robot_body_support"]
@@ -473,7 +474,7 @@ def merge_v2_overlay(
             kwargs.setdefault("support_include_log_force", bool(bp.get("include_log_force", True)))
 
     # Preserve non-nested top-level metadata from overlay if absent.
-    for k in ("flashmimic_v2", "schedule"):
+    for k in ("flashmimic", "schedule"):
         if k in overlay_raw and k not in base:
             base[k] = deepcopy(overlay_raw[k])
     return base
@@ -503,7 +504,7 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
         if k not in ap or ap[k] is None:
             missing.append(f"algo.algo_params.{k}")
 
-    # Deep checks matching real make_learner / SonicFlashSACLearner requirements (P0-2 -> P1).
+    # Deep checks matching real make_learner / SonicFlashSACLearner requirements.
     gr = ap.get("gamma_ramp")
     if isinstance(gr, Mapping):
         fg = gr.get("final_gamma")
@@ -576,11 +577,11 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
     if not isinstance(bs, Mapping) or not isinstance(bs.get("body_names"), list) or len(bs["body_names"]) == 0:
         missing.append("env.observations.critic.terms.body_support.params.body_names")
 
-    # Deep terrain Actor / Critic / ReplayMirrorTransform layout validation (P1-4).
-    v2 = cfg.get("flashmimic_v2") if isinstance(cfg.get("flashmimic_v2"), Mapping) else {}
-    terr_on = v2.get("terrain_enabled") is True
-    actor_blind = bool(v2.get("actor_blind_terrain", env.get("actor_blind_terrain", False)))
-    raw_slots = v2.get("terrain_box_slots", 12)
+    # Deep terrain Actor / Critic / ReplayMirrorTransform layout validation.
+    fm = cfg.get("flashmimic") if isinstance(cfg.get("flashmimic"), Mapping) else {}
+    terr_on = fm.get("terrain_enabled") is True
+    actor_blind = bool(fm.get("actor_blind_terrain", env.get("actor_blind_terrain", False)))
+    raw_slots = fm.get("terrain_box_slots", 12)
     slots = int(raw_slots) if (not isinstance(raw_slots, bool) and isinstance(raw_slots, int) and raw_slots > 0) else 12
     if terr_on:
         if isinstance(ac, Mapping) and isinstance(ac.get("kwargs"), Mapping):
@@ -728,7 +729,7 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
 
 def _sync_schedule_into_doc(doc: dict[str, Any], sched: Mapping[str, Any]) -> None:
     """Keep single source of truth: reject conflicting overrides, propagate unambiguous schedule keys."""
-    v2 = doc["flashmimic_v2"]
+    fm = doc["flashmimic"]
     algo = doc["algo"]
     ap = algo["algo_params"]
     env = doc.setdefault("env", {})
@@ -758,23 +759,23 @@ def _sync_schedule_into_doc(doc: dict[str, Any], sched: Mapping[str, Any]) -> No
         _sync_val("entropy_anneal_start_step", ent, "start", "algo.algo_params.temp_target_entropy_anneal.start")
         _sync_val("entropy_anneal_end_step", ent, "end", "algo.algo_params.temp_target_entropy_anneal.end")
 
-    _sync_val("control_delay_prob_end", v2, "control_delay_prob", "flashmimic_v2.control_delay_prob")
-    _sync_val("control_delay_prob_start", v2, "control_delay_prob_start", "flashmimic_v2.control_delay_prob_start")
-    _sync_val("control_delay_ramp", v2, "control_delay_ramp", "flashmimic_v2.control_delay_ramp")
+    _sync_val("control_delay_prob_end", fm, "control_delay_prob", "flashmimic.control_delay_prob")
+    _sync_val("control_delay_prob_start", fm, "control_delay_prob_start", "flashmimic.control_delay_prob_start")
+    _sync_val("control_delay_ramp", fm, "control_delay_ramp", "flashmimic.control_delay_ramp")
     _sync_val("control_delay_prob_end", env, "control_delay_prob", "env.control_delay_prob")
     _sync_val("control_delay_prob_start", env, "control_delay_prob_start", "env.control_delay_prob_start")
     _sync_val("control_delay_ramp", env, "control_delay_ramp", "env.control_delay_ramp")
-    _sync_val("terrain_prob_knots", v2, "terrain_prob_knots", "flashmimic_v2.terrain_prob_knots")
+    _sync_val("terrain_prob_knots", fm, "terrain_prob_knots", "flashmimic.terrain_prob_knots")
     _sync_val("actor_update_every", ap, "actor_update_every", "algo.algo_params.actor_update_every")
-    _sync_val("sampler_schedule_mode", v2, "source_schedule_mode", "flashmimic_v2.source_schedule_mode")
+    _sync_val("sampler_schedule_mode", fm, "source_schedule_mode", "flashmimic.source_schedule_mode")
     mp = env.get("commands", {}).get("motion", {}).get("params") if isinstance(env.get("commands"), Mapping) else None
     if isinstance(mp, dict):
         _sync_val("sampler_schedule_mode", mp, "source_schedule_mode", "env.commands.motion.params.source_schedule_mode")
 
 
 @dataclass(frozen=True)
-class V2ResolvedConfig:
-    """Validated FlashMimic v2 configuration distinguishing schema-only vs runnable states."""
+class ResolvedConfig:
+    """Validated FlashMimic configuration distinguishing schema-only vs runnable states."""
 
     raw_config: dict[str, Any]
     robot_spec: RobotSpec
@@ -796,6 +797,7 @@ class V2ResolvedConfig:
     fused_add_step: bool
     fast_pipeline: bool
     overlap: bool
+    motion_table_storage: Literal["cuda", "cpu_pinned"]
     terrain_enabled: bool
     terrain_box_slots: int
     actor_blind_terrain: bool
@@ -853,6 +855,7 @@ class V2ResolvedConfig:
             "fused_add_step": self.fused_add_step,
             "fast_pipeline": self.fast_pipeline,
             "overlap": self.overlap,
+            "motion_table_storage": self.motion_table_storage,
             "terrain_enabled": self.terrain_enabled,
             "terrain_box_slots": self.terrain_box_slots,
             "requested_sampler": self.requested_sampler,
@@ -870,7 +873,7 @@ class V2ResolvedConfig:
         }
 
 
-def validate_v2_config(
+def validate_training_config(
     raw: Mapping[str, Any],
     *,
     base_config: Path | str | Mapping[str, Any] | None = None,
@@ -883,8 +886,8 @@ def validate_v2_config(
     require_core_sha256: bool = True,
     require_runnable: bool = False,
     allow_env_overrides: bool = False,
-) -> V2ResolvedConfig:
-    """Validate and normalize a FlashMimic v2 YAML/JSON config with fail-closed checks."""
+) -> ResolvedConfig:
+    """Validate and normalize a FlashMimic YAML/JSON config with fail-closed checks."""
     if not isinstance(raw, Mapping):
         raise ValueError(f"Expected config mapping, got {type(raw).__name__}")
     _check_unknown("top-level", raw, ALLOWED_TOP_LEVEL_KEYS)
@@ -897,11 +900,11 @@ def validate_v2_config(
     # Optional explicit overlay merge onto base_config BEFORE validation.
     if base_config is not None:
         base_doc = dict(base_config) if isinstance(base_config, Mapping) else _load_structured(base_config)
-        doc = merge_v2_overlay(base_doc, raw)
+        doc = merge_overlay(base_doc, raw)
     elif isinstance(raw.get("config"), Mapping):
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, ALLOWED_TOP_LEVEL_KEYS)
-        for k in ("flashmimic_v2", "schedule", "seeds"):
+        for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in doc:
                 doc[k] = deepcopy(raw[k])
     else:
@@ -918,7 +921,7 @@ def validate_v2_config(
                     raise ValueError(f"Key {dotted_k!r} in {block_name} must start with {prefix!r}")
                 _set_dotted(doc, dotted_k, val)
 
-    # Re-validate ALL top-level and nested sections AFTER override expansion (P1-6 leaf checks!).
+    # Re-validate ALL top-level and nested sections AFTER override expansion.
     _check_unknown("resolved top-level", doc, ALLOWED_TOP_LEVEL_KEYS)
     if isinstance(doc.get("env"), Mapping):
         _check_unknown("env", doc["env"], ALLOWED_ENV_KEYS)
@@ -926,15 +929,15 @@ def validate_v2_config(
         if isinstance(acts_blk, Mapping) and isinstance(acts_blk.get("joint_pos"), Mapping):
             _check_unknown("env.actions.joint_pos", acts_blk["joint_pos"], ALLOWED_ACTION_JOINT_POS_KEYS)
 
-    v2_raw = doc.get("flashmimic_v2")
-    if v2_raw is None:
-        v2: dict[str, Any] = {}
-    elif not isinstance(v2_raw, Mapping):
-        raise ValueError(f"flashmimic_v2 must be a mapping, got {type(v2_raw).__name__}")
+    fm_raw = doc.get("flashmimic")
+    if fm_raw is None:
+        fm: dict[str, Any] = {}
+    elif not isinstance(fm_raw, Mapping):
+        raise ValueError(f"flashmimic must be a mapping, got {type(fm_raw).__name__}")
     else:
-        v2 = dict(v2_raw)
-    doc["flashmimic_v2"] = v2
-    _check_unknown("flashmimic_v2", v2, ALLOWED_V2_KEYS)
+        fm = dict(fm_raw)
+    doc["flashmimic"] = fm
+    _check_unknown("flashmimic", fm, ALLOWED_FLASHMIMIC_KEYS)
 
     sched_raw = doc.get("schedule")
     if sched_raw is not None:
@@ -978,13 +981,13 @@ def validate_v2_config(
                 "exactly one of 'final' or 'final_sigma'"
             )
 
-    # Synchronize schedule overrides into algo/env/v2 (single source of truth!).
+    # Synchronize schedule overrides into algo/env/flashmimic (single source of truth).
     if sched:
         _sync_schedule_into_doc(doc, sched)
 
     # Reject unsupported resume / load_run in runner until explicitly wired.
     if algo.get("resume") is True or algo.get("load_run") is not None:
-        raise ValueError("algo.resume / algo.load_run are not supported in V2TrainingRunner yet; pass resume=False, load_run=None.")
+        raise ValueError("algo.resume / algo.load_run are not supported in TrainingRunner yet; pass resume=False, load_run=None.")
 
     # Resolve RobotSpec & check goal_dim consistency.
     spec = from_cfg(doc)
@@ -1007,7 +1010,7 @@ def validate_v2_config(
             "replay ring capacity cannot ever reach learning_starts."
         )
 
-    # Unified seed resolution across algo, env, and mirror transform (P1-6).
+    # Unified seed resolution across algo, env, and mirror transform.
     if seed is not None:
         if isinstance(seed, bool) or not isinstance(seed, int):
             raise ValueError(f"seed must be an int, got {seed!r}")
@@ -1041,9 +1044,9 @@ def validate_v2_config(
             kw["seed"] = derived_mirror_seed
         mirror_seed = int(kw["seed"])
 
-    # Strict inner vs outer UTD resolution: ALWAYS reject algo.updates_per_step > 1 (P0-4 -> P1).
-    v2_upes = _req_pos_int("flashmimic_v2.updates_per_env_step", v2["updates_per_env_step"]) if v2.get("updates_per_env_step") is not None else None
-    v2_ups = _req_pos_int("flashmimic_v2.updates_per_step", v2["updates_per_step"]) if v2.get("updates_per_step") is not None else None
+    # Strict inner vs outer UTD resolution: always reject algo.updates_per_step > 1.
+    fm_upes = _req_pos_int("flashmimic.updates_per_env_step", fm["updates_per_env_step"]) if fm.get("updates_per_env_step") is not None else None
+    fm_ups = _req_pos_int("flashmimic.updates_per_step", fm["updates_per_step"]) if fm.get("updates_per_step") is not None else None
     algo_upes = _req_pos_int("algo.updates_per_env_step", algo["updates_per_env_step"]) if algo.get("updates_per_env_step") is not None else None
     algo_ups = _req_pos_int("algo.updates_per_step", algo["updates_per_step"]) if algo.get("updates_per_step") is not None else None
 
@@ -1052,14 +1055,14 @@ def validate_v2_config(
             f"Unsupported inner algo.updates_per_step={algo_ups}: "
             "FlashSAC.update() fixes inner update_cycle updates_per_step=1; configure outer updates_per_env_step instead."
         )
-    if v2_upes is not None and v2_ups is not None and v2_upes != v2_ups:
-        raise ValueError(f"Conflicting flashmimic_v2.updates_per_env_step ({v2_upes}) vs updates_per_step ({v2_ups})")
-    v2_eff = v2_upes if v2_upes is not None else v2_ups
-    if v2_eff is not None and algo_upes is not None and v2_eff != algo_upes:
-        raise ValueError(f"Conflicting flashmimic_v2 ({v2_eff}) vs algo.updates_per_env_step ({algo_upes})")
+    if fm_upes is not None and fm_ups is not None and fm_upes != fm_ups:
+        raise ValueError(f"Conflicting flashmimic.updates_per_env_step ({fm_upes}) vs updates_per_step ({fm_ups})")
+    fm_eff = fm_upes if fm_upes is not None else fm_ups
+    if fm_eff is not None and algo_upes is not None and fm_eff != algo_upes:
+        raise ValueError(f"Conflicting flashmimic ({fm_eff}) vs algo.updates_per_env_step ({algo_upes})")
 
-    if v2_eff is not None or algo_upes is not None:
-        updates_per_env_step = v2_eff if v2_eff is not None else algo_upes  # type: ignore[assignment]
+    if fm_eff is not None or algo_upes is not None:
+        updates_per_env_step = fm_eff if fm_eff is not None else algo_upes  # type: ignore[assignment]
         learner_updates_per_step = 1
     elif algo_ups == 1:
         updates_per_env_step = 1
@@ -1067,46 +1070,46 @@ def validate_v2_config(
     else:
         raise ValueError("Explicit updates_per_env_step is required; refusing silent fallback to 1.")
 
-    v2["updates_per_env_step"] = updates_per_env_step
+    fm["updates_per_env_step"] = updates_per_env_step
     algo["updates_per_env_step"] = updates_per_env_step
     algo["updates_per_step"] = learner_updates_per_step
 
-    raw_ckpt_sel = v2.get("checkpoint_selection")
+    raw_ckpt_sel = fm.get("checkpoint_selection")
     checkpoint_selection: Literal["ema", "swa"] | None = None
     if raw_ckpt_sel is not None:
         cs = str(raw_ckpt_sel).strip().lower()
         if cs not in _VALID_CHECKPOINT_SELECTIONS:
             raise ValueError(
-                f"flashmimic_v2.checkpoint_selection must be one of {sorted(_VALID_CHECKPOINT_SELECTIONS)}, got {raw_ckpt_sel!r}"
+                f"flashmimic.checkpoint_selection must be one of {sorted(_VALID_CHECKPOINT_SELECTIONS)}, got {raw_ckpt_sel!r}"
             )
         checkpoint_selection = cs  # type: ignore[assignment]
 
-    env_steps_per_update = _req_pos_int("flashmimic_v2.env_steps_per_update", v2.get("env_steps_per_update", 1))
+    env_steps_per_update = _req_pos_int("flashmimic.env_steps_per_update", fm.get("env_steps_per_update", 1))
 
     # Strict booleans for runtime flags & overlap compatibility check.
-    fast_env = _req_strict_bool("flashmimic_v2.fast_env", v2.get("fast_env", True))
-    direct_mirror = _req_strict_bool("flashmimic_v2.direct_mirror", v2.get("direct_mirror", True))
-    fused_add_step = _req_strict_bool("flashmimic_v2.fused_add_step", v2.get("fused_add_step", True))
-    fast_pipeline = _req_strict_bool("flashmimic_v2.fast_pipeline", v2.get("fast_pipeline", True))
+    fast_env = _req_strict_bool("flashmimic.fast_env", fm.get("fast_env", True))
+    direct_mirror = _req_strict_bool("flashmimic.direct_mirror", fm.get("direct_mirror", True))
+    fused_add_step = _req_strict_bool("flashmimic.fused_add_step", fm.get("fused_add_step", True))
+    fast_pipeline = _req_strict_bool("flashmimic.fast_pipeline", fm.get("fast_pipeline", True))
     training_cfg = doc.get("training") if isinstance(doc.get("training"), Mapping) else {}
     sp1g = training_cfg.get("single_process_1g") if isinstance(training_cfg.get("single_process_1g"), Mapping) else {}
     sp1g_ov = sp1g.get("overlap_streams")
-    v2_ov = v2.get("overlap_streams")
+    fm_ov = fm.get("overlap_streams")
     if sp1g_ov is not None:
         _req_strict_bool("training.single_process_1g.overlap_streams", sp1g_ov)
-    if v2_ov is not None:
-        _req_strict_bool("flashmimic_v2.overlap_streams", v2_ov)
-    if sp1g_ov is not None and v2_ov is not None and sp1g_ov != v2_ov:
-        raise ValueError(f"Conflicting overlap_streams: training={sp1g_ov!r} vs flashmimic_v2={v2_ov!r}")
-    overlap = bool(v2_ov if v2_ov is not None else (sp1g_ov if sp1g_ov is not None else True))
+    if fm_ov is not None:
+        _req_strict_bool("flashmimic.overlap_streams", fm_ov)
+    if sp1g_ov is not None and fm_ov is not None and sp1g_ov != fm_ov:
+        raise ValueError(f"Conflicting overlap_streams: training={sp1g_ov!r} vs flashmimic={fm_ov!r}")
+    overlap = bool(fm_ov if fm_ov is not None else (sp1g_ov if sp1g_ov is not None else True))
     if overlap and env_steps_per_update > 1:
         raise ValueError(
             f"Unsupported combination: overlap_streams=True with env_steps_per_update={env_steps_per_update} "
             "(FlashSAC.advance forces k=1 when overlap=True)."
         )
 
-    # Validate v2 physics/reward/DR fields
-    offsets = v2.get("future_frame_offsets")
+    # Validate physics/reward/DR fields
+    offsets = fm.get("future_frame_offsets")
     if offsets is not None:
         if (
             not isinstance(offsets, (list, tuple))
@@ -1115,78 +1118,99 @@ def validate_v2_config(
             or offsets[0] != 1
             or any(b <= a for a, b in zip(offsets, offsets[1:]))
         ):
-            raise ValueError(f"flashmimic_v2.future_frame_offsets must be 10 strictly increasing ints starting at 1, got {offsets!r}")
-    fine_mode = v2.get("fine_local_reward", "off")
+            raise ValueError(f"flashmimic.future_frame_offsets must be 10 strictly increasing ints starting at 1, got {offsets!r}")
+    fine_mode = fm.get("fine_local_reward", "off")
     if fine_mode is False or fine_mode is None:
         fine_mode = "off"
     if fine_mode not in _FINE_REWARD_MODES:
-        raise ValueError(f"flashmimic_v2.fine_local_reward must be in {sorted(_FINE_REWARD_MODES)}, got {fine_mode!r}")
-    if v2.get("friction_stratified") is not None:
-        fric = v2["friction_stratified"]
+        raise ValueError(f"flashmimic.fine_local_reward must be in {sorted(_FINE_REWARD_MODES)}, got {fine_mode!r}")
+    if fm.get("friction_stratified") is not None:
+        fric = fm["friction_stratified"]
         if not isinstance(fric, (list, tuple)) or len(fric) != 5:
-            raise ValueError(f"flashmimic_v2.friction_stratified must have length 5, got {fric!r}")
-    if v2.get("wrist_load_dr") is not None:
-        wdr = v2["wrist_load_dr"]
+            raise ValueError(f"flashmimic.friction_stratified must have length 5, got {fric!r}")
+    if fm.get("wrist_load_dr") is not None:
+        wdr = fm["wrist_load_dr"]
         if not isinstance(wdr, (list, tuple)) or len(wdr) != 2:
-            raise ValueError(f"flashmimic_v2.wrist_load_dr must have length 2, got {wdr!r}")
+            raise ValueError(f"flashmimic.wrist_load_dr must have length 2, got {wdr!r}")
 
-    # Terrain physical wiring & conflict detection (P0-3 & P1-4)
-    terrain_knots = v2.get("terrain_prob_knots")
-    has_terr_ramp = any(v2.get(k) is not None for k in ("terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac"))
+    # Terrain physical wiring & conflict detection
+    terrain_knots = fm.get("terrain_prob_knots")
+    has_terr_ramp = any(fm.get(k) is not None for k in ("terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac"))
     if terrain_knots is not None and has_terr_ramp:
         raise ValueError("Specify either terrain_prob_knots or terrain_prob_start/end/ramp_frac, not both")
     if terrain_knots is None and has_terr_ramp:
         terrain_knots = [
             list(pt)
             for pt in terrain_ramp_to_knots(
-                v2.get("terrain_prob_start", 0.5),
-                v2.get("terrain_prob_end"),
-                v2.get("terrain_ramp_frac"),
+                fm.get("terrain_prob_start", 0.5),
+                fm.get("terrain_prob_end"),
+                fm.get("terrain_ramp_frac"),
             )
         ]
-        v2["terrain_prob_knots"] = terrain_knots
+        fm["terrain_prob_knots"] = terrain_knots
         for rk in ("terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac"):
-            v2.pop(rk, None)
-    terrain_slots = v2.get("terrain_box_slots", 0)
+            fm.pop(rk, None)
+    terrain_slots = fm.get("terrain_box_slots", 0)
     if isinstance(terrain_slots, bool) or not isinstance(terrain_slots, int) or not (0 <= terrain_slots <= 12):
-        raise ValueError(f"flashmimic_v2.terrain_box_slots must be int in [0, 12], got {terrain_slots!r}")
-    explicit_terr = v2.get("terrain_enabled")
+        raise ValueError(f"flashmimic.terrain_box_slots must be int in [0, 12], got {terrain_slots!r}")
+    explicit_terr = fm.get("terrain_enabled")
     if explicit_terr is not None:
-        terrain_enabled = _req_strict_bool("flashmimic_v2.terrain_enabled", explicit_terr)
+        terrain_enabled = _req_strict_bool("flashmimic.terrain_enabled", explicit_terr)
         if not terrain_enabled and (terrain_knots is not None or terrain_slots > 0):
             raise ValueError("terrain_enabled=False conflicts with terrain_prob_knots/ramp or terrain_box_slots > 0")
     else:
         terrain_enabled = terrain_knots is not None or terrain_slots > 0
     if terrain_enabled and terrain_slots == 0:
         terrain_slots = 12
-    v2["terrain_enabled"] = terrain_enabled
-    v2["terrain_box_slots"] = terrain_slots
+    fm["terrain_enabled"] = terrain_enabled
+    fm["terrain_box_slots"] = terrain_slots
 
     for tb_key in ("actor_blind_terrain", "use_terrain_ground_z", "terrain_termination"):
-        if tb_key in v2 and v2[tb_key] is not None:
-            env_cfg[tb_key] = _req_strict_bool(f"flashmimic_v2.{tb_key}", v2[tb_key])
-    if "height_noise_max" in v2 and v2["height_noise_max"] is not None:
-        env_cfg["height_noise_max"] = float(v2["height_noise_max"])
+        if tb_key in fm and fm[tb_key] is not None:
+            env_cfg[tb_key] = _req_strict_bool(f"flashmimic.{tb_key}", fm[tb_key])
+    if "height_noise_max" in fm and fm["height_noise_max"] is not None:
+        env_cfg["height_noise_max"] = float(fm["height_noise_max"])
 
-    # Two-way sampler & core-index validation (P0-3 & P1-4)
+    # Two-way sampler, motion_table_storage, and core-index validation
     motion_params = env_cfg.setdefault("commands", {}).setdefault("motion", {}).setdefault("params", {})
-    raw_sampler = v2.get("sampler")
+    fm_storage = fm.get("motion_table_storage")
+    mp_storage = motion_params.get("motion_table_storage")
+    if fm_storage is not None and mp_storage is not None and str(fm_storage).strip().lower() != str(mp_storage).strip().lower():
+        raise ValueError(
+            f"Conflicting motion_table_storage: flashmimic={fm_storage!r} vs env.commands.motion.params={mp_storage!r}"
+        )
+    raw_storage = fm_storage if fm_storage is not None else mp_storage
+    motion_table_storage_str = "cuda" if raw_storage is None else str(raw_storage).strip().lower()
+    if motion_table_storage_str not in _MOTION_TABLE_STORAGES:
+        raise ValueError(
+            f"motion_table_storage must be one of {sorted(_MOTION_TABLE_STORAGES)}, got {raw_storage!r}"
+        )
+    if terrain_enabled and motion_table_storage_str == "cpu_pinned":
+        raise ValueError(
+            "motion_table_storage='cpu_pinned' is not supported when terrain_enabled=True; "
+            "use motion_table_storage='cuda' for terrain training."
+        )
+    motion_table_storage: Literal["cuda", "cpu_pinned"] = motion_table_storage_str  # type: ignore[assignment]
+    fm["motion_table_storage"] = motion_table_storage
+    motion_params["motion_table_storage"] = motion_table_storage
+
+    raw_sampler = fm.get("sampler")
     if raw_sampler is not None:
         requested_sampler = str(raw_sampler)
         if requested_sampler not in _ALLOWED_SAMPLERS:
-            raise ValueError(f"Unsupported flashmimic_v2.sampler: {requested_sampler!r}")
+            raise ValueError(f"Unsupported flashmimic.sampler: {requested_sampler!r}")
     elif terrain_enabled:
         requested_sampler = "FlatTerrainMixedSampling"
     else:
         has_proto_hints = any(
             x is not None
             for x in (
-                v2.get("source_schedule_mode"),
+                fm.get("source_schedule_mode"),
                 motion_params.get("source_schedule_mode"),
                 sched.get("sampler_schedule_mode"),
-                v2.get("source_core_index"),
+                fm.get("source_core_index"),
                 motion_params.get("source_core_index"),
-                v2.get("source_core_sha256"),
+                fm.get("source_core_sha256"),
                 motion_params.get("source_core_sha256"),
             )
         )
@@ -1206,7 +1230,7 @@ def validate_v2_config(
     raw_core = (
         str(override_core)
         if override_core is not None
-        else (v2.get("source_core_index") or motion_params.get("source_core_index"))
+        else (fm.get("source_core_index") or motion_params.get("source_core_index"))
     )
     if isinstance(raw_core, str) and not raw_core.strip():
         raw_core = None
@@ -1214,7 +1238,7 @@ def validate_v2_config(
     core_sha = (
         env_core_sha
         if (isinstance(env_core_sha, str) and env_core_sha.strip())
-        else (v2.get("source_core_sha256") or motion_params.get("source_core_sha256"))
+        else (fm.get("source_core_sha256") or motion_params.get("source_core_sha256"))
     )
     if isinstance(core_sha, str):
         core_sha = core_sha.strip().lower() or None
@@ -1226,7 +1250,7 @@ def validate_v2_config(
             )
         if any(
             x is not None
-            for x in (v2.get("source_schedule_mode"), motion_params.get("source_schedule_mode"), sched.get("sampler_schedule_mode"))
+            for x in (fm.get("source_schedule_mode"), motion_params.get("source_schedule_mode"), sched.get("sampler_schedule_mode"))
         ):
             raise ValueError(
                 "sampler='Sampling' conflicts with non-null source_schedule_mode / schedule.sampler_schedule_mode."
@@ -1237,18 +1261,18 @@ def validate_v2_config(
         or (
             requested_sampler == "FlatTerrainMixedSampling"
             and (
-                v2.get("source_schedule_mode") is not None
+                fm.get("source_schedule_mode") is not None
                 or motion_params.get("source_schedule_mode") is not None
                 or sched.get("sampler_schedule_mode") is not None
                 or raw_core is not None
             )
         )
-        or v2.get("source_schedule_mode") is not None
+        or fm.get("source_schedule_mode") is not None
         or motion_params.get("source_schedule_mode") is not None
         or sched.get("sampler_schedule_mode") is not None
     )
 
-    cfg_allow_fb = _req_strict_bool("flashmimic_v2.allow_uniform_fallback", v2.get("allow_uniform_fallback", False))
+    cfg_allow_fb = _req_strict_bool("flashmimic.allow_uniform_fallback", fm.get("allow_uniform_fallback", False))
     eff_allow_fb = bool(allow_uniform_fallback or cfg_allow_fb)
 
     warn_list: list[str] = []
@@ -1272,10 +1296,10 @@ def validate_v2_config(
                 warn_list.append(fallback_reason)
                 warnings.warn(fallback_reason, UserWarning, stacklevel=2)
                 # Synchronously scrub core/mode fields everywhere (including schedule!) so engine matches manifest.
-                v2["source_core_index"] = None
-                v2["source_core_sha256"] = None
-                v2["source_schedule_mode"] = None
-                v2["sampler"] = effective_sampler
+                fm["source_core_index"] = None
+                fm["source_core_sha256"] = None
+                fm["source_schedule_mode"] = None
+                fm["sampler"] = effective_sampler
                 for k in ("source_core_index", "source_core_sha256", "source_schedule_mode"):
                     motion_params.pop(k, None)
                 sched.pop("sampler_schedule_mode", None)
@@ -1283,7 +1307,7 @@ def validate_v2_config(
                     doc["schedule"].pop("sampler_schedule_mode", None)
             elif require_core_index:
                 raise ValueError(
-                    "flashmimic_v2.source_core_index is missing/null while prototype warmup "
+                    "flashmimic.source_core_index is missing/null while prototype warmup "
                     f"(sampler={requested_sampler!r}) is enabled. Refusing silent fallback. "
                     "Supply a training-set prototype index JSON ({'eligible': [...], 'core': [...]}) "
                     "with SHA-256 via core_index=..., or explicitly set allow_uniform_fallback=True."
@@ -1310,50 +1334,50 @@ def validate_v2_config(
                     )
                 resolved_core_path = raw_core
                 core_index_status = "unverified_path"
-            v2["source_core_index"] = resolved_core_path
+            fm["source_core_index"] = resolved_core_path
             motion_params["source_core_index"] = resolved_core_path
             if core_sha is not None:
-                v2["source_core_sha256"] = core_sha
+                fm["source_core_sha256"] = core_sha
                 motion_params["source_core_sha256"] = core_sha
 
-    # Explicitly freeze unified default source_schedule_mode="v1" whenever prototype sampling is active (P0-3).
+    # Explicitly freeze unified default source_schedule_mode="standard" whenever prototype sampling is active.
     mode_candidates = {
         str(m)
-        for m in (sched.get("sampler_schedule_mode"), v2.get("source_schedule_mode"), motion_params.get("source_schedule_mode"))
+        for m in (sched.get("sampler_schedule_mode"), fm.get("source_schedule_mode"), motion_params.get("source_schedule_mode"))
         if m is not None
     }
     if len(mode_candidates) > 1:
         raise ValueError(
-            f"Conflicting sampler schedule modes across schedule/flashmimic_v2/motion params: {sorted(mode_candidates)}"
+            f"Conflicting sampler schedule modes across schedule/flashmimic/motion params: {sorted(mode_candidates)}"
         )
     if proto_requested and not sampler_fallback:
-        frozen_mode = next(iter(mode_candidates)) if mode_candidates else "v1"
-        v2["source_schedule_mode"] = frozen_mode
+        frozen_mode = next(iter(mode_candidates)) if mode_candidates else "standard"
+        fm["source_schedule_mode"] = frozen_mode
         motion_params["source_schedule_mode"] = frozen_mode
 
-    # Detect ANY conflict between env.control_delay_* and flashmimic_v2.control_delay_* (incl. explicit 0.0 vs 0.15, P1-6).
+    # Detect ANY conflict between env.control_delay_* and flashmimic.control_delay_* (incl. explicit 0.0 vs 0.15).
     for dkey in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
-        if dkey in env_cfg and env_cfg[dkey] is not None and dkey in v2 and v2[dkey] is not None:
-            ev, vv = env_cfg[dkey], v2[dkey]
+        if dkey in env_cfg and env_cfg[dkey] is not None and dkey in fm and fm[dkey] is not None:
+            ev, vv = env_cfg[dkey], fm[dkey]
             conflict = (ev != vv) if isinstance(vv, (list, tuple)) else (abs(float(ev) - float(vv)) > 1e-9)
             if conflict:
                 raise ValueError(
-                    f"Conflicting env.{dkey}={ev!r} vs flashmimic_v2.{dkey}={vv!r}; "
+                    f"Conflicting env.{dkey}={ev!r} vs flashmimic.{dkey}={vv!r}; "
                     "update a single source of truth."
                 )
 
-    # Propagate all normalized v2 env fields into doc["env"] so TrainingEngine consumes them directly.
+    # Propagate all normalized flashmimic env fields into doc["env"] so TrainingEngine consumes them directly.
     for key in (
         "fine_local_reward", "reward_reg_scale", "friction_stratified",
         "control_delay_prob", "control_delay_prob_start", "control_delay_ramp",
         "wrist_load_dr", "mjwarp_nconmax", "mjwarp_njmax",
     ):
-        if key in v2 and v2[key] is not None:
-            env_cfg[key] = deepcopy(v2[key])
+        if key in fm and fm[key] is not None:
+            env_cfg[key] = deepcopy(fm[key])
     if offsets is not None:
         motion_params["future_frame_offsets"] = list(offsets)
 
-    schedule_cfg = TrainingScheduleConfig.from_v2_config(doc, progress_clock=progress_clock)
+    schedule_cfg = TrainingScheduleConfig.from_config(doc, progress_clock=progress_clock)
 
     runnable_missing = tuple(check_runnable_completeness(doc, spec))
     config_kind: Literal["resolved", "overlay"] = "resolved" if not runnable_missing else "overlay"
@@ -1365,7 +1389,7 @@ def validate_v2_config(
     if require_runnable and core_index_status == "missing_unverified":
         raise ValueError("Config with null source_core_index is not authorized to run; provide core_index or allow_uniform_fallback=True.")
 
-    actor_blind_terrain = bool(v2.get("actor_blind_terrain", env_cfg.get("actor_blind_terrain", False)))
+    actor_blind_terrain = bool(fm.get("actor_blind_terrain", env_cfg.get("actor_blind_terrain", False)))
     eff_actor_dim = spec.actor_dim + (121 if (terrain_enabled and not actor_blind_terrain) else 0)
     bs_names = (
         env_cfg.get("observations", {}).get("critic", {}).get("terms", {}).get("body_support", {}).get("params", {}).get("body_names")
@@ -1378,11 +1402,11 @@ def validate_v2_config(
 
     dist_map = {
         "Sampling": "failure_bins_plus_inv_sqrt_coverage",
-        "PrototypeCriticalSampling": f"prototype_critical_{schedule_cfg.sampler_schedule_mode or 'v1'}",
+        "PrototypeCriticalSampling": f"prototype_critical_{schedule_cfg.sampler_schedule_mode or 'standard'}",
         "SourceBalancedCriticalSampling": "family_balanced_critical_rewind",
         "FlatTerrainMixedSampling": "flat_plus_terrain_piecewise_knots",
     }
-    return V2ResolvedConfig(
+    return ResolvedConfig(
         raw_config=doc,
         robot_spec=spec,
         schedule_config=schedule_cfg,
@@ -1403,6 +1427,7 @@ def validate_v2_config(
         fused_add_step=fused_add_step,
         fast_pipeline=fast_pipeline,
         overlap=overlap,
+        motion_table_storage=motion_table_storage,
         terrain_enabled=terrain_enabled,
         terrain_box_slots=terrain_slots,
         actor_blind_terrain=actor_blind_terrain,
@@ -1423,7 +1448,7 @@ def validate_v2_config(
     )
 
 
-def load_v2_config(
+def load_training_config(
     config: Path | str | Mapping[str, Any],
     *,
     base_config: Path | str | Mapping[str, Any] | None = None,
@@ -1436,10 +1461,10 @@ def load_v2_config(
     require_core_sha256: bool = True,
     require_runnable: bool = False,
     allow_env_overrides: bool = False,
-) -> V2ResolvedConfig:
-    """Load a FlashMimic v2 config from YAML/JSON file or mapping and validate it."""
+) -> ResolvedConfig:
+    """Load a FlashMimic config from YAML/JSON file or mapping and validate it."""
     raw = dict(config) if isinstance(config, Mapping) else _load_structured(config)
-    return validate_v2_config(
+    return validate_training_config(
         raw,
         base_config=base_config,
         core_index=core_index,
@@ -1505,7 +1530,7 @@ def build_swa_actor_state(
 
 
 @dataclass(frozen=True)
-class V2AssetSpec:
+class AssetSpec:
     """Explicit asset bundle passed to default native or Direct world factories."""
 
     backend: Literal["native", "direct"] = "native"
@@ -1629,8 +1654,8 @@ def _extract_manifest_clip_ids(manifest_path: Path | str | None) -> list[int] | 
     return out
 
 
-def _validate_assets_before_world(resolved: V2ResolvedConfig, assets: V2AssetSpec) -> None:
-    """Fail-closed physical & terrain asset checks BEFORE allocating simulator backend (P0-1 & P1-4)."""
+def _validate_assets_before_world(resolved: ResolvedConfig, assets: AssetSpec) -> None:
+    """Fail-closed physical & terrain asset checks BEFORE allocating simulator backend."""
     if resolved.terrain_enabled:
         if resolved.effective_sampler != "FlatTerrainMixedSampling":
             raise ValueError(
@@ -1647,29 +1672,34 @@ def _validate_assets_before_world(resolved: V2ResolvedConfig, assets: V2AssetSpe
     if assets.motion_ref is None and assets.motion_ends is None:
         if assets.motion_store_dir is None or assets.motion_manifest_path is None:
             raise ValueError(
-                "V2AssetSpec requires either (motion_ref, motion_ends) or (motion_store_dir, motion_manifest_path)"
+                "AssetSpec requires either (motion_ref, motion_ends) or (motion_store_dir, motion_manifest_path)"
             )
 
 
 def _resolve_assets_motion(
-    resolved: V2ResolvedConfig, assets: V2AssetSpec, device: str
+    resolved: ResolvedConfig, assets: AssetSpec, device: str
 ) -> tuple[Any, np.ndarray, Sequence[int] | None]:
     import torch
 
     from .motion import load_store_tensor
 
+    target_dev = torch.device(device)
+    use_cpu_pinned = resolved.motion_table_storage == "cpu_pinned" and target_dev.type == "cuda"
+    load_device = "cpu" if use_cpu_pinned else device
     if assets.motion_ref is not None and assets.motion_ends is not None:
-        ref = assets.motion_ref.to(device=device, dtype=torch.float32).contiguous()
+        ref = assets.motion_ref.to(device=load_device, dtype=torch.float32).contiguous()
         ends = np.asarray(assets.motion_ends, dtype=np.int64)
     elif assets.motion_store_dir is not None and assets.motion_manifest_path is not None:
         ref, ends = load_store_tensor(
-            assets.motion_store_dir, assets.motion_manifest_path, spec=resolved.robot_spec, device=device
+            assets.motion_store_dir, assets.motion_manifest_path, spec=resolved.robot_spec, device=load_device
         )
     else:
         raise ValueError(
             "World factory requires (motion_ref, motion_ends) or (motion_store_dir, motion_manifest_path)"
         )
-    # Extract & cross-check clip-ID order on BOTH tensor and store asset entry paths (P0-3).
+    if use_cpu_pinned and not ref.is_pinned():
+        ref = ref.pin_memory()
+    # Extract & cross-check clip-ID order on BOTH tensor and store asset entry paths.
     manifest_ids = _extract_manifest_clip_ids(assets.motion_manifest_path) if assets.motion_manifest_path is not None else None
     explicit_ids = [int(x) for x in assets.corpus_clip_ids] if assets.corpus_clip_ids is not None else None
     if explicit_ids is not None and manifest_ids is not None and explicit_ids != manifest_ids:
@@ -1680,8 +1710,8 @@ def _resolve_assets_motion(
     return ref, ends, clip_ids
 
 
-def _validate_terrain_assets(resolved: V2ResolvedConfig, assets: V2AssetSpec, ref: Any, ends: np.ndarray) -> None:
-    """Validate motion ends, terrain split, TerrainPack slots/device & real terrain_sampler BEFORE backend/capture (P1-4)."""
+def _validate_terrain_assets(resolved: ResolvedConfig, assets: AssetSpec, ref: Any, ends: np.ndarray) -> None:
+    """Validate motion ends, terrain split, TerrainPack slots/device & real terrain_sampler BEFORE backend/capture."""
     from .motion import FlatTerrainMixedSampling, Sampling
 
     if ends.ndim != 1 or len(ends) == 0 or int(ends[0]) <= 0 or any(int(b) <= int(a) for a, b in zip(ends, ends[1:])):
@@ -1744,25 +1774,25 @@ def _validate_terrain_assets(resolved: V2ResolvedConfig, assets: V2AssetSpec, re
         raise ValueError(f"assets.terrain_pack device ({c2r.device}/{tpos.device}/{tact.device}) != motion_ref device ({ref.device})")
 
 
-def _configured_exclusions(resolved: V2ResolvedConfig) -> set[int]:
+def _configured_exclusions(resolved: ResolvedConfig) -> set[int]:
     from .motion import load_clip_blacklist
 
     cfg = resolved.raw_config
-    v2 = cfg.get("flashmimic_v2") or {}
+    fm = cfg.get("flashmimic") or {}
     mp = cfg.get("env", {}).get("commands", {}).get("motion", {}).get("params", {})
-    excl = {int(c) for c in (mp.get("exclude_clip_ids") or v2.get("exclude_clip_ids") or ())}
-    bl_path = mp.get("clip_blacklist_path") or v2.get("clip_blacklist_path")
+    excl = {int(c) for c in (mp.get("exclude_clip_ids") or fm.get("exclude_clip_ids") or ())}
+    bl_path = mp.get("clip_blacklist_path") or fm.get("clip_blacklist_path")
     if bl_path:
         excl |= load_clip_blacklist(
-            bl_path, expected_sha256=mp.get("clip_blacklist_sha256") or v2.get("clip_blacklist_sha256")
+            bl_path, expected_sha256=mp.get("clip_blacklist_sha256") or fm.get("clip_blacklist_sha256")
         )
     return excl
 
 
 def _verify_sampler_instance(
-    resolved: V2ResolvedConfig, sampler: Any, *, core_meta: Mapping[str, Any] | None = None
+    resolved: ResolvedConfig, sampler: Any, *, core_meta: Mapping[str, Any] | None = None
 ) -> None:
-    """Verify instantiated sampler class, mode, exact verified core mapping, terrain sub-sampler & knots (P0-3 & P1-4)."""
+    """Verify instantiated sampler class, mode, exact verified core mapping, terrain sub-sampler & knots."""
     from .motion import FlatTerrainMixedSampling, Sampling
 
     sc = resolved.schedule_config
@@ -1813,17 +1843,18 @@ def _verify_sampler_instance(
 
 
 def _build_verified_sampler(
-    resolved: V2ResolvedConfig,
+    resolved: ResolvedConfig,
     ref: Any,
     ends: np.ndarray,
-    assets: V2AssetSpec,
+    assets: AssetSpec,
     *,
     corpus_clip_ids: Sequence[int] | None = None,
+    device: str | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     from .motion import FlatTerrainMixedSampling, PrototypeCriticalSampling, Sampling
 
     excl_arg = _configured_exclusions(resolved) or None
-    frozen_mode = resolved.schedule_config.sampler_schedule_mode or "v1"
+    frozen_mode = resolved.schedule_config.sampler_schedule_mode or "standard"
     # Always keep manifest clip names and SHA-256 even when integer corpus_clip_ids exist so dual-evidence conflicts fail closed.
     manifest_names = _extract_manifest_clip_names(assets.motion_manifest_path)
     manifest_sha256: str | None = None
@@ -1862,9 +1893,10 @@ def _build_verified_sampler(
             flat_sampler = PrototypeCriticalSampling(
                 flat_ref, flat_ends, resolved.source_core_index, resolved.num_envs,
                 core_sha256=resolved.source_core_sha256, schedule_mode=frozen_mode, excluded_clips=excl_arg,
+                device=device,
             )
         else:
-            flat_sampler = Sampling(flat_ref, flat_ends, excluded_clips=excl_arg)
+            flat_sampler = Sampling(flat_ref, flat_ends, excluded_clips=excl_arg, device=device)
         built = FlatTerrainMixedSampling(
             flat_sampler, assets.terrain_sampler,
             flat_clip_count=assets.flat_clip_count, flat_total_frames=assets.flat_total_frames,
@@ -1890,32 +1922,35 @@ def _build_verified_sampler(
         built = PrototypeCriticalSampling(
             ref, ends, resolved.source_core_index, resolved.num_envs,
             core_sha256=resolved.source_core_sha256, schedule_mode=frozen_mode, excluded_clips=excl_arg,
+            device=device,
         )
         _verify_sampler_instance(resolved, built, core_meta=meta)
         return built, meta
 
     if resolved.effective_sampler != "Sampling":
         raise ValueError(f"Unsupported effective_sampler for world construction: {resolved.effective_sampler!r}")
-    return Sampling(ref, ends, excluded_clips=excl_arg), None
+    return Sampling(ref, ends, excluded_clips=excl_arg, device=device), None
 
 
-def _verify_world_delay_before_capture(resolved: V2ResolvedConfig, world: Any) -> None:
+def _verify_world_delay_before_capture(resolved: ResolvedConfig, world: Any) -> None:
     sc = resolved.schedule_config
     if (sc.control_delay_prob_end > 0.0 or sc.control_delay_ramp is not None) and getattr(world, "delay_prob_t", None) is None:
         raise RuntimeError("Control-delay schedule is active, but world.delay_prob_t is None (delay buffers were not allocated before capture).")
 
 
-def build_native_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfig], tuple[Any, Any, Callable[[], None] | None]]:
+def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], tuple[Any, Any, Callable[[], None] | None]]:
     """Default factory assembling native ``motion`` + ``sim.model`` + ``TrainingEngine`` + ``capture()``."""
 
-    def _factory(resolved: V2ResolvedConfig) -> tuple[Any, Any, Callable[[], None] | None]:
+    def _factory(resolved: ResolvedConfig) -> tuple[Any, Any, Callable[[], None] | None]:
         import torch
 
         _validate_assets_before_world(resolved, assets)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         ref, ends, clip_ids = _resolve_assets_motion(resolved, assets, device)
         _validate_terrain_assets(resolved, assets, ref, ends)
-        sampler, core_meta = _build_verified_sampler(resolved, ref, ends, assets, corpus_clip_ids=clip_ids)
+        sampler, core_meta = _build_verified_sampler(
+            resolved, ref, ends, assets, corpus_clip_ids=clip_ids, device=device
+        )
 
         from .sim import TrainingEngine, model
 
@@ -1931,27 +1966,34 @@ def build_native_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfi
         )
         world = TrainingEngine(
             m, drive, ref, ends, resolved.raw_config,
-            fast_env=resolved.fast_env, terrain_pack=assets.terrain_pack, sampler=sampler, spec=resolved.robot_spec,
+            fast_env=resolved.fast_env, terrain_pack=assets.terrain_pack, sampler=sampler,
+            spec=resolved.robot_spec, device=device,
         )
-        _verify_world_delay_before_capture(resolved, world)
-        _verify_sampler_instance(resolved, getattr(world, "sampler", None), core_meta=core_meta)
-        graph = world.capture() if assets.use_cuda_graph else _EagerStepProxy(world)
-        return world, graph, None
+        try:
+            _verify_world_delay_before_capture(resolved, world)
+            _verify_sampler_instance(resolved, getattr(world, "sampler", None), core_meta=core_meta)
+            graph = world.capture() if assets.use_cuda_graph else _EagerStepProxy(world)
+        except Exception:
+            world.close()
+            raise
+        return world, graph, world.close
 
     return _factory
 
 
-def build_direct_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfig], tuple[Any, Any, Callable[[], None] | None]]:
-    """Default factory assembling ``FlashMimicV2DirectEnv`` with pre-capture verification & safe cleanup (P0-1 & P1-4)."""
+def build_direct_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], tuple[Any, Any, Callable[[], None] | None]]:
+    """Default factory assembling ``FlashMimicDirectEnv`` with pre-capture verification & safe cleanup."""
 
-    def _factory(resolved: V2ResolvedConfig) -> tuple[Any, Any, Callable[[], None] | None]:
+    def _factory(resolved: ResolvedConfig) -> tuple[Any, Any, Callable[[], None] | None]:
         import torch
 
         _validate_assets_before_world(resolved, assets)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
         ref, ends, clip_ids = _resolve_assets_motion(resolved, assets, device)
         _validate_terrain_assets(resolved, assets, ref, ends)
-        sampler, core_meta = _build_verified_sampler(resolved, ref, ends, assets, corpus_clip_ids=clip_ids)
+        sampler, core_meta = _build_verified_sampler(
+            resolved, ref, ends, assets, corpus_clip_ids=clip_ids, device=device
+        )
 
         from . import unilab_direct as ud
 
@@ -1965,7 +2007,7 @@ def build_direct_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfi
             _verify_sampler_instance(resolved, getattr(world, "sampler", None), core_meta=core_meta)
 
         # Split create vs capture: make_direct_env runs with use_cuda_graph=False so world buffers &
-        # sampler are ALWAYS verified before CUDA graph capture runs (P1-4).
+        # sampler are ALWAYS verified before CUDA graph capture runs.
         cfg_kwargs: dict[str, Any] = dict(
             scene=scene_obj, robot=resolved.robot_spec.name, run_config=resolved.raw_config,
             motion_ref=ref, motion_ends=ends,
@@ -1974,10 +2016,10 @@ def build_direct_world_factory(assets: V2AssetSpec) -> Callable[[V2ResolvedConfi
             fast_env=resolved.fast_env, terrain_pack=assets.terrain_pack, terrain_box_slots=resolved.terrain_box_slots,
             trim=assets.trim, noslip=assets.noslip, seed=resolved.seed, use_cuda_graph=False, sampler=sampler,
         )
-        cfg_fields = getattr(ud.FlashMimicV2DirectEnvCfg, "__dataclass_fields__", None)
+        cfg_fields = getattr(ud.FlashMimicDirectEnvCfg, "__dataclass_fields__", None)
         if cfg_fields is None or "pre_capture_check" in cfg_fields:
             cfg_kwargs["pre_capture_check"] = _pre_capture
-        direct_env = ud.make_direct_env(ud.FlashMimicV2DirectEnvCfg(**cfg_kwargs), num_envs=resolved.num_envs, backend_type="mjwarp")
+        direct_env = ud.make_direct_env(ud.FlashMimicDirectEnvCfg(**cfg_kwargs), num_envs=resolved.num_envs, backend_type="mjwarp")
         try:
             _pre_capture(direct_env.world)
             if assets.use_cuda_graph and hasattr(direct_env, "capture_step_graphs"):
@@ -2003,8 +2045,8 @@ def _seed_all_rngs(seed: int) -> None:
 
 
 @dataclass
-class V2RunResult:
-    """Structured output returned by ``V2TrainingRunner.run`` (including live agent & artifact paths)."""
+class RunResult:
+    """Structured output returned by ``TrainingRunner.run`` (including live agent & artifact paths)."""
 
     manifest: dict[str, Any]
     clock: ClockSnapshot
@@ -2031,20 +2073,20 @@ class V2RunResult:
         }
 
 
-class V2TrainingRunner:
-    """Public training loop wiring world/graph, ``FlashSAC``, and ``V2CurriculumScheduler``."""
+class TrainingRunner:
+    """Public training loop wiring world/graph, ``FlashSAC``, and ``CurriculumScheduler``."""
 
     def __init__(
         self,
-        resolved: V2ResolvedConfig,
+        resolved: ResolvedConfig,
         *,
-        assets: V2AssetSpec | None = None,
+        assets: AssetSpec | None = None,
         world: Any = None,
         graph: Any = None,
         agent: Any = None,
-        scheduler: V2CurriculumScheduler | None = None,
-        world_factory: Callable[[V2ResolvedConfig], Any] | None = None,
-        agent_factory: Callable[[V2ResolvedConfig, Any, V2CurriculumScheduler], Any] | None = None,
+        scheduler: CurriculumScheduler | None = None,
+        world_factory: Callable[[ResolvedConfig], Any] | None = None,
+        agent_factory: Callable[[ResolvedConfig, Any, CurriculumScheduler], Any] | None = None,
         clock_fn: Callable[[], float] = time.perf_counter,
         sync_fn: Callable[[], None] | None = None,
         prefill_to_learning_starts: bool = True,
@@ -2058,17 +2100,17 @@ class V2TrainingRunner:
     ) -> None:
         if resolved.core_index_status == "missing_unverified":
             raise ValueError(
-                "V2TrainingRunner refuses to start with unverified null source_core_index; "
+                "TrainingRunner refuses to start with unverified null source_core_index; "
                 "bind core_index or pass allow_uniform_fallback=True."
             )
         if resolved.source_core_index is not None and not resolved.sampler_fallback and not resolved.source_core_sha256:
             raise ValueError(
-                "V2TrainingRunner refuses to start without source_core_sha256 while prototype core index is active; "
+                "TrainingRunner refuses to start without source_core_sha256 while prototype core index is active; "
                 "provide source_core_sha256 and verify on disk."
             )
         if resolved.core_index_status == "unverified_path":
             if resolved.source_core_index is None:
-                raise ValueError("V2TrainingRunner refuses to start with unverified source_core_index.")
+                raise ValueError("TrainingRunner refuses to start with unverified source_core_index.")
             meta = validate_core_index_file(
                 resolved.source_core_index,
                 expected_sha256=resolved.source_core_sha256,
@@ -2083,7 +2125,7 @@ class V2TrainingRunner:
             raise ValueError("world was provided without graph; pass graph=... (e.g. world.capture() or env.as_step_graph_proxy()).")
         if world is None and world_factory is None and assets is None:
             raise ValueError(
-                "V2TrainingRunner requires one of: (world, graph), world_factory=..., or assets=V2AssetSpec(...)."
+                "TrainingRunner requires one of: (world, graph), world_factory=..., or assets=AssetSpec(...)."
             )
         if world is None and world_factory is None and assets is not None:
             if resolved.runnable_missing_fields:
@@ -2101,7 +2143,7 @@ class V2TrainingRunner:
             )
 
         self.resolved = resolved
-        self.scheduler = scheduler if scheduler is not None else V2CurriculumScheduler(resolved.schedule_config)
+        self.scheduler = scheduler if scheduler is not None else CurriculumScheduler(resolved.schedule_config)
         self._world = world
         self._graph = graph
         self._agent = agent
@@ -2168,7 +2210,7 @@ class V2TrainingRunner:
                 f"Agent updates_per_env_step={agent_upes} != resolved {self.resolved.updates_per_env_step}"
             )
 
-        # Verify delay buffers & instantiated sampler/core mapping (P0-3 & P1-4).
+        # Verify delay buffers & instantiated sampler/core mapping.
         _verify_world_delay_before_capture(self.resolved, self._world)
         _verify_sampler_instance(self.resolved, getattr(self._world, "sampler", None))
         return self._world, self._graph, self._agent
@@ -2198,8 +2240,8 @@ class V2TrainingRunner:
         max_env_steps: int | None = None,
         max_updates: int | None = None,
         output_dir: Path | str | None = None,
-    ) -> V2RunResult:
-        """Execute 3-phase training inside try/finally so every acquired resource closes cleanly (P0-1)."""
+    ) -> RunResult:
+        """Execute 3-phase training inside try/finally so every acquired resource closes cleanly."""
         _seed_all_rngs(self.resolved.seed)
         self.scheduler.reset()
         try:
@@ -2222,11 +2264,11 @@ class V2TrainingRunner:
         max_env_steps: int | None,
         max_updates: int | None,
         output_dir: Path | str | None,
-    ) -> V2RunResult:
+    ) -> RunResult:
         cur_state = self.scheduler.apply(0.0, world=world)
         total_calls = 0
 
-        # Device-side zero-sync per-lane episode accumulators (P1-5: supports k > 1 via sub-step proxy).
+        # Device-side zero-sync per-lane episode accumulators (supports k > 1 via sub-step proxy).
         ep_counter = None
         ep_done_acc = None
         ep_len_acc = None
@@ -2337,7 +2379,7 @@ class V2TrainingRunner:
             tot_u = int(self.resolved.schedule_config.total_updates)
             budget_u = tot_u if budget_u is None else min(budget_u, tot_u)
 
-        # Determine active progress axis for zero-progress stall guard (P0-4 -> P1).
+        # Determine active progress axis for zero-progress stall guard.
         stall_on_updates = (
             self.resolved.schedule_config.progress_clock == "updates" or max_updates is not None
         ) and max_env_steps is None
@@ -2358,7 +2400,7 @@ class V2TrainingRunner:
                 break
 
             cur_state = self.scheduler.apply(progress, world=world)
-            # Clamp final step updates_per_env_step AND env_steps_per_update on odd budgets (P0-4).
+            # Clamp final step updates_per_env_step and env_steps_per_update on odd budgets.
             orig_upes = getattr(agent, "updates_per_env_step", None)
             orig_k = getattr(agent, "env_steps_per_update", None)
             clamped_u = False
@@ -2428,7 +2470,7 @@ class V2TrainingRunner:
                 pure_train_elapsed_s=elapsed,
             )
 
-            # Poll SWA trigger mark (track triggered vs saved separately; reject empty {} receipt, P1-1!).
+            # Poll SWA trigger mark (track triggered vs saved separately; reject empty {} receipt).
             swa_mark = self.scheduler.poll_swa_mark(
                 pure_train_elapsed_s=elapsed, critic_updates=snap.critic_updates
             )
@@ -2448,7 +2490,7 @@ class V2TrainingRunner:
                     swa_snapshots.append(saved_entry)
                     last_swa_saved_update = snap.critic_updates
 
-            # Threshold-crossing check: ONLY sync & read back device scalars at log boundaries (P1-3 & P1-5).
+            # Threshold-crossing check: only sync and read back device scalars at log boundaries.
             if snap.env_steps >= next_log_env_step:
                 while next_log_env_step <= snap.env_steps:
                     next_log_env_step += self.log_interval_env_steps
@@ -2506,7 +2548,7 @@ class V2TrainingRunner:
         final_state = self.scheduler.apply(final_snap.progress, world=world)
         curriculum_history.append(final_state.to_dict())
 
-        # Final end-of-run live device readback (catches NaN/drift even on short runs < log_interval, P1-3!).
+        # Final end-of-run live device readback (catches NaN/drift even on short runs < log_interval).
         end_learner = getattr(agent, "learner", None)
         end_ring = getattr(agent, "ring", None)
         end_per = getattr(end_ring, "c51_per", None) if end_ring is not None else None
@@ -2518,7 +2560,7 @@ class V2TrainingRunner:
             entropy_phase="post_step",
         )
 
-        # Capture SWA final endpoint deduplicated by triggered update count (even with no actor, P1-1!).
+        # Capture SWA final endpoint deduplicated by triggered update count.
         if (
             self.resolved.schedule_config.swa_clock != "none"
             and self.resolved.schedule_config.swa_include_final
@@ -2582,7 +2624,7 @@ class V2TrainingRunner:
                 torch.save(state, final_pt)
                 saved_artifacts["final_checkpoint"] = str(final_pt)
 
-                variant_name = self.resolved.raw_config.get("flashmimic_v2", {}).get("variant")
+                variant_name = self.resolved.raw_config.get("flashmimic", {}).get("variant")
                 common_pack_meta = {
                     "schema": "flashmimic.actor-pack.v1",
                     "robot": self.resolved.robot_spec.name,
@@ -2634,7 +2676,7 @@ class V2TrainingRunner:
                     )
                     saved_artifacts["swa_checkpoint"] = str(swa_pt)
 
-                # Execute configured checkpoint_selection ('ema' | 'swa') and record source (P1-1).
+                # Execute configured checkpoint_selection ('ema' | 'swa') and record source.
                 sel = self.resolved.checkpoint_selection
                 if sel == "ema" and "ema_checkpoint" in saved_artifacts:
                     saved_artifacts["selected_weight_type"] = "ema"
@@ -2643,7 +2685,7 @@ class V2TrainingRunner:
                     saved_artifacts["selected_weight_type"] = "swa"
                     saved_artifacts["selected_checkpoint"] = saved_artifacts["swa_checkpoint"]
 
-        return V2RunResult(
+        return RunResult(
             manifest=manifest,
             clock=final_snap,
             final_curriculum=final_state,
@@ -2671,11 +2713,11 @@ def _sanitize_run_config_for_artifacts(raw_cfg: Mapping[str, Any]) -> dict[str, 
         nan_guard = training.get("nan_guard")
         if isinstance(nan_guard, dict):
             nan_guard["output_dir"] = None
-    v2 = clean.get("flashmimic_v2")
-    if isinstance(v2, dict):
+    fm = clean.get("flashmimic")
+    if isinstance(fm, dict):
         for path_key in ("source_core_index", "clip_blacklist_path", "data_root"):
-            if path_key in v2:
-                v2[path_key] = None
+            if path_key in fm:
+                fm[path_key] = None
     motion_params = (
         clean.get("env", {}).get("commands", {}).get("motion", {}).get("params")
         if isinstance(clean.get("env"), Mapping)
@@ -2694,8 +2736,8 @@ def _sanitize_run_config_for_artifacts(raw_cfg: Mapping[str, Any]) -> dict[str, 
     return clean
 
 
-def run_v2_training(
-    config: Path | str | Mapping[str, Any] | V2ResolvedConfig,
+def run_training(
+    config: Path | str | Mapping[str, Any] | ResolvedConfig,
     *,
     base_config: Path | str | Mapping[str, Any] | None = None,
     core_index: Path | str | None = None,
@@ -2704,12 +2746,12 @@ def run_v2_training(
     require_core_index: bool = True,
     allow_uniform_fallback: bool = False,
     verify_paths: bool = True,
-    assets: V2AssetSpec | None = None,
+    assets: AssetSpec | None = None,
     world: Any = None,
     graph: Any = None,
     agent: Any = None,
-    world_factory: Callable[[V2ResolvedConfig], Any] | None = None,
-    agent_factory: Callable[[V2ResolvedConfig, Any, V2CurriculumScheduler], Any] | None = None,
+    world_factory: Callable[[ResolvedConfig], Any] | None = None,
+    agent_factory: Callable[[ResolvedConfig, Any, CurriculumScheduler], Any] | None = None,
     clock_fn: Callable[[], float] = time.perf_counter,
     sync_fn: Callable[[], None] | None = None,
     prefill_to_learning_starts: bool = True,
@@ -2720,12 +2762,12 @@ def run_v2_training(
     log_interval_env_steps: int = 50,
     on_log: Callable[[dict[str, Any]], None] | None = None,
     on_swa_snapshot: Callable[[dict[str, Any], Any], Any] | None = None,
-) -> V2RunResult:
-    """Public top-level entry point to parse, validate, assemble, and run FlashMimic v2 training."""
+) -> RunResult:
+    """Public top-level entry point to parse, validate, assemble, and run FlashMimic training."""
     resolved = (
         config
-        if isinstance(config, V2ResolvedConfig)
-        else load_v2_config(
+        if isinstance(config, ResolvedConfig)
+        else load_training_config(
             config,
             base_config=base_config,
             core_index=core_index,
@@ -2736,7 +2778,7 @@ def run_v2_training(
             verify_paths=verify_paths,
         )
     )
-    runner = V2TrainingRunner(
+    runner = TrainingRunner(
         resolved,
         assets=assets,
         world=world,

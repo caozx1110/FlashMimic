@@ -6,11 +6,12 @@
 #   - 25-DoF per-DoF target entropy final_sigma=0.12 (-17.533125)
 #   - T800 mass DR (LINK_WAIST_YAW 0.8-1.5x, LINK_ELBOW_YAW_L/R 0.8-2.5x + wrist load DR on LINK_ELBOW_YAW)
 
-flashmimic_v2:
+flashmimic:
   robot: engineai_t800_25dof
   variant: t800_default
   checkpoint_selection: ema
-  engine: src/flashmimic_v2
+  engine: flashmimic.engine
+  motion_table_storage: cuda
   wall_clock_minutes: 90
   schedule_steps: 267840
   lr_scale: 0.95
@@ -20,7 +21,7 @@ flashmimic_v2:
   fast_pipeline: true
   updates_per_env_step: 2
   future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
-  fine_local_reward: v2_dual_ee
+  fine_local_reward: dual_ee
   reward_reg_scale: 1.35
   friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   control_delay_prob: 0.0
@@ -29,9 +30,9 @@ flashmimic_v2:
   sampler: PrototypeCriticalSampling
   source_core_index: null  # Bind via --core-index / FLASHMIMIC_CORE_INDEX (verified against source_core_sha256)
   source_core_sha256: 50241538a276624ddaa9d1f06da1d41b5bb221df98b1a62acef2d139e8be26fd
-  source_schedule_mode: v3
+  source_schedule_mode: hard_tail
   clip_blacklist_path: null  # Optional local path to clip blacklist JSONL
-  clip_blacklist_sha256: 4a99633ee5f326ae6c1902cc5203a7cacf816b5f6ffd415ab5b7000fac10dc83
+  clip_blacklist_sha256: dfafa3f99a88f9042df3e78b9ef7c34fc467d7e269112acf40ef435e4105ca3d
   data_root: null  # Optional local T800 motion dataset root directory
   mjwarp_nconmax: 128
   mjwarp_njmax: 768
@@ -411,7 +412,7 @@ env_overrides:
   env.commands.motion.params.future_frame_offsets: [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
   env.mjwarp_nconmax: 128
   env.mjwarp_njmax: 768
-  env.fine_local_reward: v2_dual_ee
+  env.fine_local_reward: dual_ee
   env.reward_reg_scale: 1.35
   env.friction_stratified: [12, 0.25, 0.62, 0.85, 1.45]
   env.control_delay_prob: 0.0
@@ -504,7 +505,7 @@ reward_overrides:
       action_clip_value: 20.0
 
 training:
-  task_name: FlashMimicV2DirectT800Tracking
+  task_name: FlashMimicDirectT800Tracking
   async_checkpoint: true
   log_interval: 20
   replay_storage_dtype: float16

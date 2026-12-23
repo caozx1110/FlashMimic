@@ -4,7 +4,10 @@
 
 - **OS**: Linux (x86_64) for CUDA GPU training/evaluation (`MJWarp` + Triton); macOS/Linux supported for CPU unit tests, 0-GPU contract verification, native CPU MuJoCo evaluation, ONNX export, and native CPU MuJoCo Sim2Sim verification.
 - **Python**: `>= 3.11, < 3.14`
-- **GPU**: NVIDIA GPU with a CUDA 13.x-compatible driver (`80–141 GB` such as H100/H200 for full 129k BONES-SEED GPU-resident training; a turnkey 24 GB consumer GPU preset is staged for an upcoming incremental release).
+- **GPU**: NVIDIA GPU with a CUDA 13.x-compatible driver (`24–141 GB` VRAM):
+  - `80–141 GB` (e.g., H100/H200): full GPU-resident BONES-SEED training (`configs/g1_default.yaml`, `1.50 h`).
+  - `45–48 GB` (e.g., RTX 4090 48 GB / NVIDIA L40S 45 GB): host-pinned UVA presets (`configs/g1_rtx4090_48gb.yaml`, `configs/g1_l40s_45gb.yaml`, `4.32–4.62 h`).
+  - `24 GB` (e.g., RTX 4090 24 GB): host-pinned UVA preset (`configs/g1_rtx4090_24gb.yaml`, `17.54 GiB` VRAM, `5.27 h`; requires `>= 64 GB` host RAM for the 42.49 GiB full BONES-SEED library).
 - **Package Manager**: [`uv`](https://docs.astral.sh/uv/) (`>= 0.5`) recommended.
 
 ---

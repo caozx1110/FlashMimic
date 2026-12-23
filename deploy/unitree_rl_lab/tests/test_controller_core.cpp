@@ -228,6 +228,18 @@ void test_cosine_lead_in_peak_velocity()
         }
     }
     require(max_discrete_vel <= 0.8f + 1e-4f, "cosine lead-in discrete peak velocity <= 0.8 rad/s");
+
+    // Fail-closed guard: non-finite endpoints or invalid step_dt/max_vel must return 0u.
+    std::array<float, kNumJoints> q_nan = q_start;
+    q_nan[2] = std::numeric_limits<float>::quiet_NaN();
+    require(compute_safe_lead_in_steps(q_nan, q_target, step_dt) == 0u,
+            "NaN q_start must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_nan, step_dt) == 0u,
+            "NaN q_target must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_target, 0.0f) == 0u,
+            "non-positive step_dt must fail closed with 0 steps");
+    require(compute_safe_lead_in_steps(q_start, q_target, step_dt, -0.5f) == 0u,
+            "non-positive max_vel_rad_s must fail closed with 0 steps");
 }
 
 void test_motion_pack_binary_io()

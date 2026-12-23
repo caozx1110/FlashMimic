@@ -31,6 +31,36 @@ def _file_stat(path: Path) -> dict[str, int]:
     }
 
 
+def _validate_manifest_clips(manifest_path: Path, document: Any) -> tuple[list[Path], int]:
+    """Validate motion manifest clip paths and frame counts before hardlinking."""
+    if not isinstance(document, dict):
+        raise ValueError(f"Manifest must be a JSON object: {manifest_path}")
+    clips = document.get("clips")
+    if not isinstance(clips, list) or not clips:
+        raise ValueError(f"Manifest must contain a non-empty 'clips' list: {manifest_path}")
+    manifest_dir = manifest_path.parent
+    clip_paths: list[Path] = []
+    total_frames = 0
+    for idx, clip in enumerate(clips):
+        if not isinstance(clip, dict):
+            raise ValueError(f"Manifest clip[{idx}] must be an object")
+        rel = clip.get("path")
+        if not isinstance(rel, str) or not rel:
+            raise ValueError(f"Manifest clip[{idx}] missing non-empty 'path'")
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            raise ValueError(f"Manifest clip[{idx}] path escapes manifest directory: {rel!r}")
+        full_path = (manifest_dir / rel_path).resolve(strict=True)
+        if not full_path.is_file():
+            raise FileNotFoundError(f"Manifest clip[{idx}] not found: {full_path}")
+        num_frames = clip.get("num_frames")
+        if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames < 2:
+            raise ValueError(f"Manifest clip[{idx}] has invalid num_frames: {num_frames!r}")
+        clip_paths.append(full_path)
+        total_frames += int(num_frames)
+    return clip_paths, total_frames
+
+
 def prepare_evaluation_cohorts(
     manifest: str | Path,
     output: str | Path,
@@ -45,8 +75,6 @@ def prepare_evaluation_cohorts(
     be resumed or silently reused. Hardlinks share source storage and are not
     immutable snapshots. NPZ contents are deliberately not rehashed here.
     """
-    from flashmimic.tasks.lazy_motion_loader import _load_lazy_manifest
-
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     output_path = Path(output)
@@ -58,7 +86,7 @@ def prepare_evaluation_cohorts(
     source_sha256 = _sha256(source_bytes)
     source_stat = _file_stat(source_path)
     document = json.loads(source_bytes)
-    validated = _load_lazy_manifest(str(source_path), rank=0, world_size=1, shard_clips=False)
+    clip_paths, global_num_frames = _validate_manifest_clips(source_path, document)
     if source_path.read_bytes() != source_bytes:
         raise RuntimeError("Source manifest changed during validation")
     clips = document["clips"]
@@ -81,7 +109,7 @@ def prepare_evaluation_cohorts(
             or any(char not in "0123456789abcdefABCDEF" for char in declared_sha256)
         ):
             raise ValueError(f"Clip {index} has an invalid declared sha256")
-        path = Path(validated.clip_paths[index])
+        path = clip_paths[index]
         sources[index] = (path, _file_stat(path))
 
     output_path.mkdir(parents=True, exist_ok=False)
@@ -94,7 +122,7 @@ def prepare_evaluation_cohorts(
         "sha256": source_sha256,
         "file": source_stat,
         "num_clips": len(clips),
-        "num_frames": validated.global_num_frames,
+        "num_frames": global_num_frames,
     }
     result = {
         "schema": "sonic.evaluation-cohorts.v1",

@@ -6,7 +6,7 @@ This guide separates **executable contracts (`[Contract/Check]`)** from **Unitre
 
 Never scatter DoF constants or body string shims across env, learner, and export code. Centralize the robot contract in a single immutable `RobotSpec`:
 
-| Contract Field | Unitree G1 (29-DoF, Runnable Default) | EngineAI T800 (25-DoF, Design Reference) | What Must Be Audited |
+| Contract Field | Unitree G1 (29-DoF, Verified Runnable) | EngineAI T800 (25-DoF, Verified Runnable) | What Must Be Audited |
 | :--- | :--- | :--- | :--- |
 | `dof` / `actor_dim` / `goal_dim` | `29` / `1749` / `730` | `25` / `1545` / `650` | `goal_dim = 10 * (15 + 2 * dof)`, `actor_dim = 270 + 51 * dof` |
 | `ref_width` (14 tracked bodies) | `240` | `232` | `13 * num_bodies + 2 * dof` |
@@ -60,4 +60,5 @@ Four lessons from multi-generation cross-robot retargeting on the 25-DoF EngineA
 
 - Separate physics simulation rate (`200–500 Hz`), control rate (`50 Hz`), and single-step policy inference latency.
 - Always benchmark CPU ONNX/MNN latency serially on an **idle dedicated host** — shared-host CPU contention (`load 60+`) inflated a `1.22 ms` policy to `5.93 ms`.
-- Numerical parity does **not** guarantee closed-loop motion success: on a 500 Hz native MNN closed-loop audit, a single T800 EMA policy passed `27/27` numerical parity checks (`max diff 4.202e-6`) yet passed only `48/54` closed-loop clips (and across all 4 evaluated weights, `108/108` numerical parity vs `192/216` closed-loop with `0/24` deep squats). Always inspect per-category failure modes (squats, jumps, get-ups) explicitly.
+- **Verified EngineAI T800 (25-DoF, `configs/t800_default.yaml`, `1×H200`, `1.50 h`, EMA)**: BONES-129k (`129,778` clips) Strict `92.41%` / SM `99.21%`, `MPJPE-L 11.00 mm`, `Drift 92.07 mm`, body orientation `3.43°`, LAFAN-862 Strict `52.82%` (`455.3/862`) / SM `86.85%` (`748.7/862`), CPU MNN `1.22 ms` (`p50 1.217 ms`, `p95 1.239 ms`), Gate 1 static `1.22e-6` / closed-loop `4.02e-6`.
+- Numerical parity does **not** guarantee closed-loop motion success: always inspect per-category failure modes (squats, jumps, get-ups) explicitly during closed-loop native Sim2Sim checks.

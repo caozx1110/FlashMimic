@@ -42,6 +42,37 @@ from flashmimic_contract import (  # noqa: E402
 )
 
 
+LEAD_IN_MAX_VEL_RAD_S = 0.8
+LEAD_IN_MIN_FRAMES = 50
+
+
+def compute_cosine_lead_in_frames(
+    q_start_sdk: np.ndarray,
+    q_target_sdk: np.ndarray,
+    fps: float,
+    *,
+    max_vel_rad_s: float = LEAD_IN_MAX_VEL_RAD_S,
+    min_frames: int = LEAD_IN_MIN_FRAMES,
+) -> int:
+    """Return minimum cosine lead-in frames guaranteeing peak velocity <= max_vel_rad_s.
+
+    For cosine ease alpha(u) = 0.5 * (1 - cos(pi * u)) over duration T = N / fps,
+    the continuous peak velocity is (pi * |dq|_max) / (2 * T) and the exact discrete
+    step peak velocity is strictly bounded above by the same quantity.
+    """
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"fps must be positive finite, got {fps}")
+    if not math.isfinite(max_vel_rad_s) or max_vel_rad_s <= 0.0:
+        raise ValueError(f"max_vel_rad_s must be positive finite, got {max_vel_rad_s}")
+    q0 = np.asarray(q_start_sdk, dtype=np.float64)
+    q1 = np.asarray(q_target_sdk, dtype=np.float64)
+    if not (np.isfinite(q0).all() and np.isfinite(q1).all()):
+        raise ValueError("Lead-in start/target poses must be finite")
+    max_delta = float(np.abs(q1 - q0).max())
+    needed = int(math.ceil((math.pi * max_delta) / (2.0 * max_vel_rad_s) * fps))
+    return max(int(min_frames), needed)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -370,12 +401,16 @@ def _export_single_pack(
         future_frame_offsets=offsets_used,
     )
 
-    # Safe neutral-stance cosine lead-in recommendation:
-    # Cosine easing q(u) = q0 + 0.5*(1 - cos(pi*u))*dq has peak velocity pi*|dq| / (2*T).
-    # Require pi * max(|dq|) / (2 * T) <= 0.8 rad/s -> frames >= ceil(pi * max_dq / (2 * 0.8 * dt)).
+    # Safe neutral-stance cosine lead-in: enforce peak velocity (pi * |dq|_max) / (2 * T) <= 0.8 rad/s.
     delta_from_stand = np.abs(q_sdk[0] - SONIC_DEFAULT_JOINT_POS_SDK)
     max_delta_stand = float(delta_from_stand.max())
-    recommended_lead_in_frames = max(50, int(math.ceil((math.pi * max_delta_stand) / (2.0 * 0.8) * fps)))
+    recommended_lead_in_frames = compute_cosine_lead_in_frames(
+        SONIC_DEFAULT_JOINT_POS_SDK,
+        q_sdk[0],
+        fps,
+        max_vel_rad_s=LEAD_IN_MAX_VEL_RAD_S,
+        min_frames=LEAD_IN_MIN_FRAMES,
+    )
     rpy_deg = np.degrees(quat_to_rpy_xyz(root_quat))
     tilt_deg = np.degrees(
         np.arccos(np.clip(1.0 - 2.0 * (root_quat[:, 1] ** 2 + root_quat[:, 2] ** 2), -1.0, 1.0))

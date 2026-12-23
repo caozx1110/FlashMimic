@@ -29,13 +29,13 @@ from flashmimic.config import load_config  # noqa: E402
 from flashmimic.data.motion_store import SMPL_SHAPES  # noqa: E402
 from flashmimic.data.robot_motions import ROBOT_FIELD_SHAPES  # noqa: E402
 from flashmimic.robots import G1, T800  # noqa: E402
-from flashmimic_v2.motion import load_store_tensor, pack_store  # noqa: E402
-from flashmimic_v2.runner import (  # noqa: E402
-    V2AssetSpec,
-    V2TrainingRunner,
+from flashmimic.engine.motion import load_store_tensor, pack_store  # noqa: E402
+from flashmimic.engine.runner import (  # noqa: E402
+    AssetSpec,
+    TrainingRunner,
     _build_verified_sampler,
     _resolve_assets_motion,
-    validate_v2_config,
+    validate_training_config,
 )
 
 
@@ -210,10 +210,10 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
 
     # Also verify runner _resolve_assets_motion rejects the swapped store before world setup.
     cfg = load_config("configs/g1_default.yaml")
-    resolved = validate_v2_config(
+    resolved = validate_training_config(
         cfg, allow_uniform_fallback=True, require_runnable=True, verify_paths=False
     )
-    bad_assets = V2AssetSpec(
+    bad_assets = AssetSpec(
         backend="native",
         motion_store_dir=mmap_b,
         motion_manifest_path=manifest_a,
@@ -245,7 +245,7 @@ def test_p1_1_store_manifest_binding_rejects_swapped_same_shape_store(tmp_path: 
     assert empty_calls == 0
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         pack_store(tmp_path / "bad_single_array.npy", tampered_a, manifest_a, spec=G1, create=True)
-    bad_single_assets = V2AssetSpec(
+    bad_single_assets = AssetSpec(
         backend="native",
         motion_store_dir=tampered_a,
         motion_manifest_path=manifest_a,
@@ -310,10 +310,10 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
     )
     assert rc_conflict == 2
 
-    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR actually reach V2AssetSpec.motion_store_dir.
-    captured_assets: list[V2AssetSpec] = []
+    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR actually reach AssetSpec.motion_store_dir.
+    captured_assets: list[AssetSpec] = []
 
-    def _fake_run_v2_training(resolved_cfg, *, assets=None, **kwargs):
+    def _fake_run_training(resolved_cfg, *, assets=None, **kwargs):
         del resolved_cfg, kwargs
         assert assets is not None
         captured_assets.append(assets)
@@ -323,7 +323,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
             warnings=(),
         )
 
-    monkeypatch.setattr(cli_train, "run_v2_training", _fake_run_v2_training)
+    monkeypatch.setattr(cli_train, "run_training", _fake_run_training)
     rc_cli_mmap = cli_train.main(
         [
             "--config",
@@ -349,7 +349,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_id,
         source_core_sha256=core_id_sha,
     )
-    resolved_bound = validate_v2_config(cfg_bound, require_runnable=True, verify_paths=True)
+    resolved_bound = validate_training_config(cfg_bound, require_runnable=True, verify_paths=True)
     ref, ends, clip_ids = _resolve_assets_motion(resolved_bound, captured_assets[-1], "cpu")
     assert clip_ids == [0, 1]
     sampler, meta = _build_verified_sampler(
@@ -384,7 +384,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         include_source_clip_id=False,
         clip_ids=["B", "A"],
     )
-    assets_unverified = V2AssetSpec(
+    assets_unverified = AssetSpec(
         backend="native",
         motion_store_dir=mmap_str,
         motion_manifest_path=manifest_str,
@@ -397,7 +397,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
 
     # Counterexample: reversed string-only B,A with ONLY self-derived core.eligible SHA MUST STILL BE REJECTED!
     elig_sha = hashlib.sha256(json.dumps([0, 1], separators=(",", ":")).encode()).hexdigest()
-    assets_self_digest = V2AssetSpec(
+    assets_self_digest = AssetSpec(
         backend="native",
         motion_store_dir=mmap_str,
         motion_manifest_path=manifest_str,
@@ -421,7 +421,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_msha,
         source_core_sha256=_sha256_file(core_msha),
     )
-    res_msha = validate_v2_config(cfg_msha, require_runnable=True, verify_paths=True)
+    res_msha = validate_training_config(cfg_msha, require_runnable=True, verify_paths=True)
     sampler_m, _ = _build_verified_sampler(
         res_msha, ref_s, ends_s, assets_unverified, corpus_clip_ids=None
     )
@@ -439,7 +439,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_named,
         source_core_sha256=_sha256_file(core_named),
     )
-    res_named = validate_v2_config(cfg_named, require_runnable=True, verify_paths=True)
+    res_named = validate_training_config(cfg_named, require_runnable=True, verify_paths=True)
     sampler_n, _ = _build_verified_sampler(res_named, ref_s, ends_s, assets_unverified, corpus_clip_ids=None)
     assert type(sampler_n).__name__ == "PrototypeCriticalSampling"
 
@@ -453,7 +453,7 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_swapped,
         source_core_sha256=_sha256_file(core_swapped),
     )
-    res_swapped = validate_v2_config(cfg_swapped, require_runnable=True, verify_paths=True)
+    res_swapped = validate_training_config(cfg_swapped, require_runnable=True, verify_paths=True)
     with pytest.raises(ValueError, match="string order does not match"):
         _build_verified_sampler(res_swapped, ref_s, ends_s, assets_unverified, corpus_clip_ids=None)
 
@@ -479,8 +479,8 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_dual,
         source_core_sha256=_sha256_file(core_dual),
     )
-    res_dual = validate_v2_config(cfg_dual, require_runnable=True, verify_paths=True)
-    assets_dual = V2AssetSpec(
+    res_dual = validate_training_config(cfg_dual, require_runnable=True, verify_paths=True)
+    assets_dual = AssetSpec(
         backend="native",
         motion_store_dir=mmap_dual_bad,
         motion_manifest_path=manifest_dual_bad,
@@ -531,8 +531,8 @@ def test_p1_2_prepare_data_verify_to_train_contract_and_order_guard(
         core_index=core_ba,
         source_core_sha256=core_ba_sha,
     )
-    res_ba = validate_v2_config(cfg_ba, require_runnable=True, verify_paths=True)
-    assets_ba = V2AssetSpec(
+    res_ba = validate_training_config(cfg_ba, require_runnable=True, verify_paths=True)
+    assets_ba = AssetSpec(
         backend="native",
         motion_store_dir=mmap_ba,
         motion_manifest_path=manifest_ba,
@@ -559,7 +559,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
     full_json.write_text(json.dumps(base_cfg, indent=2), encoding="utf-8")
 
     # 1. Valid full JSON passes runner, CLI, check_contract.py, AND real 2-row ReplayMirrorTransform batch!
-    resolved_ok = validate_v2_config(
+    resolved_ok = validate_training_config(
         deepcopy(base_cfg), allow_uniform_fallback=True, require_runnable=True, verify_paths=False
     )
     assert resolved_ok.is_runnable is True
@@ -603,7 +603,7 @@ def test_p1_3_missing_mirror_support_kwargs_rejected_across_all_validators_and_r
         bad_json.write_text(json.dumps(bad_cfg, indent=2), encoding="utf-8")
 
         with pytest.raises(ValueError, match=omit_key):
-            validate_v2_config(
+            validate_training_config(
                 deepcopy(bad_cfg), allow_uniform_fallback=True, require_runnable=True, verify_paths=False
             )
 
@@ -842,11 +842,11 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     cfg["algo"]["algo_params"]["actor_config"]["kwargs"]["num_blocks"] = 1
     cfg["training"]["log_dir"] = str(tmp_path / "local_should_be_stripped")
     cfg["env"]["commands"]["motion"]["params"]["motion_file"] = str(tmp_path / "secret_manifest.json")
-    cfg["flashmimic_v2"]["swa_clock"] = "updates"
-    cfg["flashmimic_v2"]["swa_update_steps"] = [1, 2]
-    cfg["flashmimic_v2"]["swa_include_final"] = True
+    cfg["flashmimic"]["swa_clock"] = "updates"
+    cfg["flashmimic"]["swa_update_steps"] = [1, 2]
+    cfg["flashmimic"]["swa_include_final"] = True
 
-    resolved = validate_v2_config(
+    resolved = validate_training_config(
         cfg,
         progress_clock="updates",
         allow_uniform_fallback=True,
@@ -940,7 +940,7 @@ def test_p1_5_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: 
     )
     graph = SimpleNamespace(replay=lambda: None)
     run_out = tmp_path / "run_out"
-    res = V2TrainingRunner(
+    res = TrainingRunner(
         resolved,
         world=world,
         graph=graph,
@@ -1026,7 +1026,7 @@ def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path)
     pytest.importorskip("warp")
     pytest.importorskip("omegaconf")
     from flashmimic.evaluation.evaluator import _MjwarpDirectEvalEnv
-    from flashmimic_v2.motion import pack
+    from flashmimic.engine.motion import pack
 
     xml_path = _make_headless_g1_xml(tmp_path / "g1_mjwarp.xml")
     m = mujoco.MjModel.from_xml_path(str(xml_path))
@@ -1072,7 +1072,7 @@ def test_p1_4_mjwarp_direct_eval_env_constructs_and_steps_on_cpu(tmp_path: Path)
 def test_p1_4_cpu_eval_env_post_step_fk_consistency_zero_lag(tmp_path: Path) -> None:
     pytest.importorskip("omegaconf")
     from flashmimic.evaluation.evaluator import _CpuMujocoEvalEnv
-    from flashmimic_v2.motion import pack
+    from flashmimic.engine.motion import pack
 
     xml_path = _make_headless_g1_xml(tmp_path / "g1_fk.xml")
     m = mujoco.MjModel.from_xml_path(str(xml_path))
@@ -2024,7 +2024,7 @@ def test_r3_p1_c_motion_canonical_paths_full_meta_receipt_and_zero_memmap(
 def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from flashmimic_v2.runner import _extract_manifest_clip_ids
+    from flashmimic.engine.runner import _extract_manifest_clip_ids
 
     # 1. AB & BA stores without source_clip_id, having ONLY ordinary row number "index": 1, 2 -> MUST fail closed!
     core_p = tmp_path / "core_12.json"
@@ -2055,8 +2055,8 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
             core_index=core_p,
             source_core_sha256=core_sha,
         )
-        res = validate_v2_config(cfg, require_runnable=True, verify_paths=True)
-        assets = V2AssetSpec(
+        res = validate_training_config(cfg, require_runnable=True, verify_paths=True)
+        assets = AssetSpec(
             backend="native", motion_store_dir=mm_ord, motion_manifest_path=m_path, use_cuda_graph=False
         )
         ref, ends, ids = _resolve_assets_motion(res, assets, "cpu")
@@ -2122,8 +2122,8 @@ def test_r3_p1_d_rejects_ordinary_row_index_and_multikey_conflict(
         "configs/g1_default.yaml",
         motion_manifest=m_ba, mmap_sidecar=mm_ba, core_index=core_ba, source_core_sha256=core_ba_sha,
     )
-    res_ba = validate_v2_config(cfg_ba, require_runnable=True, verify_paths=True)
-    assets_ba = V2AssetSpec(
+    res_ba = validate_training_config(cfg_ba, require_runnable=True, verify_paths=True)
+    assets_ba = AssetSpec(
         backend="native", motion_store_dir=mm_ba, motion_manifest_path=m_ba, use_cuda_graph=False
     )
     ref_ba, ends_ba, ids_ba = _resolve_assets_motion(res_ba, assets_ba, "cpu")

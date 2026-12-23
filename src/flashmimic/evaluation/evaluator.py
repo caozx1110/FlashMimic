@@ -2,8 +2,8 @@
 
 Runs on either:
   - Native CPU MuJoCo (``device="cpu"``, zero GPU / zero Warp required), or
-  - Batched GPU MJWarp via ``flashmimic_v2.sim.Engine(..., train=False)`` (``device="cuda:0"``),
-aligned 1:1 with the ``FlashMimicV2DirectG1Tracking`` / ``FlashMimicV2DirectT800Tracking`` contract
+  - Batched GPU MJWarp via ``flashmimic.engine.sim.Engine(..., train=False)`` (``device="cuda:0"``),
+aligned 1:1 with the ``FlashMimicDirectG1Tracking`` / ``FlashMimicDirectT800Tracking`` contract
 and emitting both ``summary.json`` and ``eval_summary.json`` (directly verifiable by
 ``.agents/skills/flashmimic/scripts/check_eval.py``).
 """
@@ -48,7 +48,7 @@ from flashmimic.evaluation.protocols import (
 from flashmimic.robots import G1, T800, RobotSpec, from_cfg
 from flashmimic.runtime import apply_runtime_config
 from flashmimic.utils import atomic_json, sha256_file
-from flashmimic_v2.motion import _validate_store_manifest_binding, pack
+from flashmimic.engine.motion import _validate_store_manifest_binding, pack
 
 GEOMETRY_METRICS = (
     "root_pos_m",
@@ -736,7 +736,7 @@ def _load_selected_clips_packed(
 
 
 class _CpuMujocoEvalEnv:
-    """Deterministic native CPU MuJoCo evaluation adapter matching ``flashmimic_v2.mdp`` 1:1."""
+    """Deterministic native CPU MuJoCo evaluation adapter matching ``flashmimic.engine.mdp`` 1:1."""
 
     def __init__(
         self,
@@ -771,7 +771,7 @@ class _CpuMujocoEvalEnv:
         self._yaw_limit = spec.yaw_limit
 
         motion_params = cfg["env"]["commands"]["motion"]["params"]
-        raw_offsets = motion_params.get("future_frame_offsets") or cfg.get("flashmimic_v2", {}).get(
+        raw_offsets = motion_params.get("future_frame_offsets") or cfg.get("flashmimic", {}).get(
             "future_frame_offsets"
         )
         if raw_offsets is not None:
@@ -963,7 +963,7 @@ class _CpuMujocoEvalEnv:
 
 
 class _MjwarpDirectEvalEnv:
-    """Deterministic batched MJWarp evaluation adapter backed by ``flashmimic_v2.sim.Engine``."""
+    """Deterministic batched MJWarp evaluation adapter backed by ``flashmimic.engine.sim.Engine``."""
 
     def __init__(
         self,
@@ -977,7 +977,7 @@ class _MjwarpDirectEvalEnv:
     ) -> None:
         import warp as wp
 
-        from flashmimic_v2.sim import Engine, model as build_sim_model
+        from flashmimic.engine.sim import Engine, model as build_sim_model
 
         wp.init()
         self.spec = spec
@@ -990,12 +990,12 @@ class _MjwarpDirectEvalEnv:
         env_cfg = cfg["env"]
         action_cfg = env_cfg["actions"]["joint_pos"]
         motion_params = env_cfg["commands"]["motion"]["params"]
-        v2_cfg = cfg.get("flashmimic_v2") or {}
-        raw_offsets = motion_params.get("future_frame_offsets") or v2_cfg.get("future_frame_offsets")
+        fm_cfg = cfg.get("flashmimic") or {}
+        raw_offsets = motion_params.get("future_frame_offsets") or fm_cfg.get("future_frame_offsets")
         vff = spec.resolve_vff(action_cfg.get("reference_velocity_feedforward"))
         seed = int(env_cfg.get("seed", 7))
-        njmax = int(env_cfg.get("mjwarp_njmax") or v2_cfg.get("mjwarp_njmax") or 768)
-        nconmax = int(env_cfg.get("mjwarp_nconmax") or v2_cfg.get("mjwarp_nconmax") or 64)
+        njmax = int(env_cfg.get("mjwarp_njmax") or fm_cfg.get("mjwarp_njmax") or 768)
+        nconmax = int(env_cfg.get("mjwarp_nconmax") or fm_cfg.get("mjwarp_nconmax") or 64)
 
         m, drive = build_sim_model(xml_path, action_cfg, spec=spec)
         self.mj_model = m

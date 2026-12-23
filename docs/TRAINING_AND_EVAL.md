@@ -6,10 +6,13 @@ FlashMimic trains whole-body humanoid motion tracking policies on **UniLab `Torc
 
 | Config | Robot | Role | Key Settings |
 | :--- | :--- | :--- | :--- |
-| `configs/g1_default.yaml` | Unitree G1 (29-DoF) | Default **FlashMimic** (EMA) | 1.0 s 10-frame lookahead, dual-channel EE refinement, prototype hard-tail sampling, PER alpha curriculum |
-| `configs/g1_robust.yaml` | Unitree G1 (29-DoF) | All-weather **FlashMimic-Robust** (SWA) | Stronger low-friction stratification, wrist-load DR, late control-delay ramp `[0.30, 0.70]` |
+| `configs/g1_default.yaml` | Unitree G1 (29-DoF) | Default **FlashMimic** (`1×H200`, EMA) | 1.0 s 10-frame lookahead, dual-channel EE refinement, prototype hard-tail sampling, PER alpha curriculum |
+| `configs/g1_robust.yaml` | Unitree G1 (29-DoF) | All-weather **FlashMimic-Robust** (`1×H200`, SWA) | Stronger low-friction stratification, wrist-load DR, late control-delay ramp `[0.30, 0.70]` |
 | `configs/g1_terrain.yaml` | Unitree G1 (29-DoF) | **FlashMimic-Terrain** template (default OFF) | `terrain_enabled: false`, `terrain_box_slots: 0`, `terrain_prob_knots: null` |
-| `configs/t800_default.yaml` | EngineAI T800 (25-DoF) | Multi-robot preset (`RobotSpec`) | 25-DoF ABI, per-joint VFF (`kd/kp`), per-DoF target entropy (`final_sigma: 0.12`), symmetric `J12_TORSO_YAW` mirror guard |
+| `configs/g1_rtx4090_24gb.yaml` | Unitree G1 (29-DoF) | Single-GPU **RTX 4090 24 GB** (`17.54 GiB`, `5.27 h`, EMA) | `motion_table_storage: cpu_pinned`, `num_envs: 3072`, `replay_buffer_n: 256`, `updates_per_env_step: 1` (1:1 UTD parity) |
+| `configs/g1_rtx4090_48gb.yaml` | Unitree G1 (29-DoF) | Single-GPU **RTX 4090 48 GB** (`41.18 GiB`, `4.32 h`, EMA) | `motion_table_storage: cpu_pinned`, `num_envs: 6144`, `replay_buffer_n: 384`, `updates_per_env_step: 2` (1:1 UTD parity) |
+| `configs/g1_l40s_45gb.yaml` | Unitree G1 (29-DoF) | Single-GPU **NVIDIA L40S 45 GB** (`41.29 GiB`, `4.62 h`, EMA) | `motion_table_storage: cpu_pinned`, `num_envs: 6144`, `replay_buffer_n: 384`, `updates_per_env_step: 2` (1:1 UTD parity) |
+| `configs/t800_default.yaml` | EngineAI T800 (25-DoF) | Multi-robot preset (`RobotSpec`, `1×H200`, `1.50 h`, EMA) | 25-DoF ABI, per-joint VFF (`kd/kp`), per-DoF target entropy (`final_sigma: 0.12`), symmetric `J12_TORSO_YAW` mirror guard |
 
 ## 0-GPU Validation & Preflight
 
@@ -66,15 +69,15 @@ Key runtime CLI flags:
 
 ```python
 from flashmimic.config import load_config
-from flashmimic_v2.runner import V2AssetSpec, run_v2_training
+from flashmimic.engine.runner import AssetSpec, run_training
 
 cfg = load_config("configs/g1_default.yaml", core_index="/path/to/core_index.json")
-assets = V2AssetSpec(
+assets = AssetSpec(
     backend="direct",
     motion_store_dir="/path/to/motion_store",
     motion_manifest_path="/path/to/motion_store/manifest.json",
 )
-# result = run_v2_training(cfg, assets=assets, output_dir="runs/g1_default")
+# result = run_training(cfg, assets=assets, output_dir="runs/g1_default")
 ```
 
 ## Evaluation Protocols & Audit

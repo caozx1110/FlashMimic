@@ -1,4 +1,4 @@
-"""Comprehensive unit & physics-contract tests for Batch 1 P0 audit fixes."""
+"""Core evaluator, SIR-PER, friction priority, deployment safety, and SWA invariant tests."""
 
 from __future__ import annotations
 
@@ -674,13 +674,24 @@ def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_p
     assert sub.returncode == 0, f"Zero-trust sim2sim_mujoco guard probe failed:\n{sub.stderr}"
     assert "SIM2SIM_GUARD_OK" in sub.stdout
 
-    # 6. export_motion_pack cosine lead-in formula guarantees peak velocity <= 0.8 rad/s.
-    max_dq = 2.2
+    # 6. export_motion_pack cosine lead-in helper guarantees peak velocity <= 0.8 rad/s.
+    import export_motion_pack as emp
+
+    q0 = np.zeros(29, dtype=np.float32)
+    q1 = np.zeros(29, dtype=np.float32)
+    q1[0] = 2.2
     fps = 50.0
-    lead_in_frames = max(50, math.ceil((math.pi * max_dq) / (2.0 * 0.8) * fps))
-    peak_vel = (math.pi * max_dq) / (2.0 * (lead_in_frames / fps))
+    lead_in_frames = emp.compute_cosine_lead_in_frames(q0, q1, fps)
+    peak_vel = (math.pi * 2.2) / (2.0 * (lead_in_frames / fps))
     assert lead_in_frames == 216
-    assert peak_vel <= 0.8 + 1e-9
+    assert peak_vel <= emp.LEAD_IN_MAX_VEL_RAD_S + 1e-9
+    assert emp.compute_cosine_lead_in_frames(q0, q0, fps) == emp.LEAD_IN_MIN_FRAMES
+    q_nan = q0.copy()
+    q_nan[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        emp.compute_cosine_lead_in_frames(q_nan, q1, fps)
+    with pytest.raises(ValueError, match="fps"):
+        emp.compute_cosine_lead_in_frames(q0, q1, 0.0)
 
     assert SONIC_JOINT_LIMIT_LOW_SDK.shape == (29,) and SONIC_JOINT_LIMIT_HIGH_SDK.shape == (29,)
     assert G1_HW_TORQUE_LIMIT_SDK[0] == 88.0 and G1_HW_TORQUE_LIMIT_SDK[6] == 88.0

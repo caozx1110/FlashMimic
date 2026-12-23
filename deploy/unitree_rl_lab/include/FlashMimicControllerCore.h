@@ -247,6 +247,7 @@ private:
 // has continuous peak speed pi * |dq| / (2 * T) and discrete peak speed
 // |dq| / dt * sin(pi / (2 * N)) <= pi * |dq| / (2 * N * dt).
 // Choosing N >= ceil(pi * max_dq / (2 * max_vel_rad_s * step_dt)) guarantees both <= max_vel_rad_s.
+// Fails closed (returns 0u) when any pose endpoint or timing/velocity parameter is non-finite or invalid.
 inline uint32_t compute_safe_lead_in_steps(
     const std::array<float, kNumJoints>& q_start_sdk,
     const std::array<float, kNumJoints>& q_target_sdk,
@@ -254,19 +255,20 @@ inline uint32_t compute_safe_lead_in_steps(
     float max_vel_rad_s = kDefaultMaxLeadInVelRadS,
     uint32_t min_steps = kMinLeadInSteps)
 {
+    if (!std::isfinite(step_dt) || step_dt <= 0.0f ||
+        !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f) {
+        return 0u;
+    }
     double max_dq = 0.0;
     for (size_t j = 0; j < kNumJoints; ++j) {
         if (!std::isfinite(q_start_sdk[j]) || !std::isfinite(q_target_sdk[j])) {
-            return min_steps;
+            return 0u;
         }
         const double dq = std::fabs(
             static_cast<double>(q_target_sdk[j]) - static_cast<double>(q_start_sdk[j]));
         if (dq > max_dq) {
             max_dq = dq;
         }
-    }
-    if (!std::isfinite(step_dt) || step_dt <= 0.0f || !std::isfinite(max_vel_rad_s) || max_vel_rad_s <= 0.0f) {
-        return min_steps;
     }
     const double needed = std::ceil(
         (kPiDouble * max_dq) / (2.0 * static_cast<double>(max_vel_rad_s) * static_cast<double>(step_dt)));

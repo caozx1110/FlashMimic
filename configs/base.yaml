@@ -237,7 +237,7 @@ algo:
           - right_wrist_yaw_link
 
 training:
-  task_name: FlashMimicV2DirectG1Tracking
+  task_name: FlashMimicDirectG1Tracking
   dp_collector_cpu_ids: null
   logger: tensorboard
   log_interval: 20

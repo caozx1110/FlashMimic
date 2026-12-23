@@ -1,7 +1,7 @@
-"""官方数值适配器的 CPU 编排：独立 NPZ store、开发交集与可移植 mmap。
+"""CPU orchestration for motion-store preparation: NPZ archives, dev subsets, and portable mmaps.
 
-不实现插值/FK/速度计算；所有数值委托 official_robot / official_smpl。
-训练库只在全部片段成功且校验后发布 manifest，不修改任何旧数据。
+Delegates interpolation, forward kinematics, and velocities to ``robot_motions`` and
+``smpl_motions``. Publishes ``manifest.json`` only after all clips succeed and pass validation.
 """
 
 from __future__ import annotations
@@ -140,7 +140,7 @@ def validate_clip_archive(path, clip, shapes):
 
 
 def validate_selection(selection, official_root):
-    """从固定源码读取默认词，直接调用官方匹配函数，不复制匹配算法。"""
+    """Read upstream filter defaults from pinned source and call the upstream filter directly."""
     import importlib
     from .robot_motions import OFFICIAL_COMMIT
 
@@ -192,7 +192,7 @@ def validate_selection(selection, official_root):
 
 
 def bounded_results(pool, records, window):
-    """只预派有限片段，某片段失败后不继续把整库送入后台。"""
+    """Maintain a bounded in-flight window so a failing clip aborts submission promptly."""
     source = iter(enumerate(records))
     pending = {}
 
@@ -525,7 +525,7 @@ def subset(args):
 
 
 def verify(args):
-    """独立读回逐片段 SHA/数值及可选 mmap，跨机拉取后也可执行。"""
+    """Independently verify per-clip SHA-256 digests, array values, and optional mmap sidecar."""
     manifest_path = Path(args.manifest).resolve()
     manifest = json.loads(manifest_path.read_text())
     shapes = validate_manifest(manifest)

@@ -27,9 +27,9 @@ def from_cfg(cfg) -> RobotSpec:
             return explicit
         if isinstance(cfg.get("robot"), str):
             return robot_spec(cfg["robot"])
-        v2 = cfg.get("flashmimic_v2")
-        if isinstance(v2, Mapping) and isinstance(v2.get("robot"), str):
-            return robot_spec(v2["robot"])
+        fm = cfg.get("flashmimic")
+        if isinstance(fm, Mapping) and isinstance(fm.get("robot"), str):
+            return robot_spec(fm["robot"])
         if isinstance(cfg.get("config"), Mapping):
             return from_cfg(cfg["config"])
         env = cfg.get("env")

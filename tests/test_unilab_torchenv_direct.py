@@ -22,7 +22,7 @@ from flashmimic.robots import G1, T800  # noqa: E402
 def _import_sim():
     pytest.importorskip("warp")
     pytest.importorskip("mujoco_warp")
-    from flashmimic_v2 import sim
+    from flashmimic.engine import sim
 
     return sim
 
@@ -85,11 +85,11 @@ def test_unilab_direct_registration_and_class_contract() -> None:
     from unilab.base import registry
     from unilab.base.torch_env import TorchEnv
 
-    from flashmimic_v2 import unilab_direct
+    from flashmimic.engine import unilab_direct
 
     assert hasattr(unilab, "__version__")
-    assert issubclass(unilab_direct.FlashMimicV2DirectEnv, TorchEnv)
-    assert unilab_direct.__unilab_registry_modules__ == ("flashmimic_v2.unilab_direct",)
+    assert issubclass(unilab_direct.FlashMimicDirectEnv, TorchEnv)
+    assert unilab_direct.__unilab_registry_modules__ == ("flashmimic.engine.unilab_direct",)
 
     unilab_direct.register_direct_tasks()
     assert registry.contains(unilab_direct.DIRECT_G1_TASK_NAME)
@@ -101,8 +101,8 @@ def test_unilab_direct_registration_and_class_contract() -> None:
 
     g1_cfg = registry.materialize_env_config(unilab_direct.DIRECT_G1_TASK_NAME)
     t800_cfg = registry.materialize_env_config(unilab_direct.DIRECT_T800_TASK_NAME)
-    assert isinstance(g1_cfg, unilab_direct.FlashMimicV2DirectEnvCfg)
-    assert isinstance(t800_cfg, unilab_direct.FlashMimicV2DirectEnvCfg)
+    assert isinstance(g1_cfg, unilab_direct.FlashMimicDirectEnvCfg)
+    assert isinstance(t800_cfg, unilab_direct.FlashMimicDirectEnvCfg)
     assert g1_cfg.robot == G1.name
     assert t800_cfg.robot == T800.name
     assert g1_cfg.sim_substeps == 4
@@ -117,8 +117,8 @@ def test_unilab_direct_gpu_contract_and_native_parity() -> None:
     from unilab.base import registry
     from unilab.base.torch_env import TorchEnv, TorchEnvState
 
-    from flashmimic_v2 import unilab_direct
-    from flashmimic_v2.sim import TrainingEngine, model
+    from flashmimic.engine import unilab_direct
+    from flashmimic.engine.sim import TrainingEngine, model
     from flashmimic.assets.scene import materialize_scene
 
     if not os.environ.get("FLASHMIMIC_G1_MESH_DIR"):

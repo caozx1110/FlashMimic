@@ -209,7 +209,7 @@ def verify_motion_pack_lookahead(
         if isinstance(cfg_doc, Mapping):
             inner = cfg_doc.get("config") if isinstance(cfg_doc.get("config"), Mapping) else cfg_doc
             cfg_off = (
-                inner.get("flashmimic_v2", {}).get("future_frame_offsets")
+                inner.get("flashmimic", {}).get("future_frame_offsets")
                 or inner.get("env", {}).get("commands", {}).get("motion", {}).get("params", {}).get("future_frame_offsets")
             )
             if cfg_off is not None:

@@ -45,7 +45,7 @@ _ALLOWED_SAMPLERS = frozenset({
     "FlatTerrainMixedSampling",
 })
 _ALLOWED_TOP_KEYS = frozenset({
-    "flashmimic_v2", "algo", "env", "training", "reward",
+    "flashmimic", "algo", "env", "training", "reward",
     "action_overrides", "env_overrides", "critic_observations", "reward_overrides",
     "seeds", "schedule", "run", "config", "runtime", "contract_snapshot",
     "interactive", "viser",
@@ -75,7 +75,7 @@ _ALLOWED_ENGINE_KEYS = frozenset({
     "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
     "lr_scale", "fast_env", "direct_mirror", "fused_add_step", "fast_pipeline",
     "updates_per_env_step", "updates_per_step", "env_steps_per_update", "overlap_streams",
-    "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
+    "motion_table_storage", "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
     "friction_stratified", "control_delay_prob", "control_delay_prob_start",
     "control_delay_ramp", "wrist_load_dr", "sampler", "source_core_index",
     "source_core_sha256", "source_schedule_mode", "allow_uniform_fallback",
@@ -381,7 +381,7 @@ def _runnable_missing_fields(
     )
     if not isinstance(bs, Mapping) or not isinstance(bs.get("body_names"), list) or not bs["body_names"]:
         missing.append("env.observations.critic.terms.body_support.params.body_names")
-    eng = doc.get("flashmimic_v2") if isinstance(doc.get("flashmimic_v2"), Mapping) else {}
+    eng = doc.get("flashmimic") if isinstance(doc.get("flashmimic"), Mapping) else {}
     terr_on = bool(terrain_enabled) if terrain_enabled is not None else (eng.get("terrain_enabled") is True)
     actor_blind = bool(eng.get("actor_blind_terrain", env.get("actor_blind_terrain", False)))
     raw_slots = terrain_box_slots if terrain_box_slots is not None else eng.get("terrain_box_slots", 12)
@@ -530,7 +530,7 @@ def check_config(
             for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
                 if f"env.{dk}" in overlay["env_overrides"] and overlay["env_overrides"][f"env.{dk}"] is not None:
                     explicit_env_delay.add(dk)
-        for sec in ("algo", "training", "env", "reward", "runtime", "flashmimic_v2", "schedule", "seeds"):
+        for sec in ("algo", "training", "env", "reward", "runtime", "flashmimic", "schedule", "seeds"):
             if sec in overlay and isinstance(overlay[sec], Mapping):
                 doc.setdefault(sec, {})
                 if isinstance(doc[sec], dict):
@@ -573,10 +573,10 @@ def check_config(
                     "params": params,
                     "history_length": int(spec_entry.get("history_length", existing_bs.get("history_length", 4))),
                 }
-        ov_v2 = overlay.get("flashmimic_v2") if isinstance(overlay.get("flashmimic_v2"), Mapping) else {}
+        ov_fm = overlay.get("flashmimic") if isinstance(overlay.get("flashmimic"), Mapping) else {}
         for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
-            if dk in ov_v2 and ov_v2[dk] is not None and dk not in explicit_env_delay:
-                doc.setdefault("env", {})[dk] = deepcopy(ov_v2[dk])
+            if dk in ov_fm and ov_fm[dk] is not None and dk not in explicit_env_delay:
+                doc.setdefault("env", {})[dk] = deepcopy(ov_fm[dk])
         mirror_cfg = doc.get("algo", {}).get("algo_params", {}).get("replay_batch_transform")
         if isinstance(mirror_cfg, dict):
             mkw = mirror_cfg.setdefault("kwargs", {})
@@ -589,7 +589,7 @@ def check_config(
     elif isinstance(raw.get("config"), Mapping):
         doc = deepcopy(dict(raw["config"]))
         _check_unknown("config", doc, _ALLOWED_TOP_KEYS, errors)
-        for k in ("flashmimic_v2", "schedule", "seeds"):
+        for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in doc:
                 doc[k] = deepcopy(raw[k])
     else:
@@ -612,7 +612,7 @@ def check_config(
         if isinstance(acts_blk, Mapping) and isinstance(acts_blk.get("joint_pos"), Mapping):
             _check_unknown("env.actions.joint_pos", acts_blk["joint_pos"], _ALLOWED_ACTION_JOINT_POS_KEYS, errors)
 
-    engine_key = "flashmimic_v2"
+    engine_key = "flashmimic"
     eng = doc.get(engine_key)
     if eng is None:
         eng = {}
@@ -729,11 +729,11 @@ def check_config(
             _check_strict_bool(f"schedule.{bkey}", sched[bkey], errors)
 
     # Explicit updates_per_env_step / inner updates_per_step validation
-    v2_upes, v2_ups = eng.get("updates_per_env_step"), eng.get("updates_per_step")
+    fm_upes, fm_ups = eng.get("updates_per_env_step"), eng.get("updates_per_step")
     algo_upes, algo_ups = algo.get("updates_per_env_step"), algo.get("updates_per_step")
     for name, val in (
-        (f"{engine_key}.updates_per_env_step", v2_upes),
-        (f"{engine_key}.updates_per_step", v2_ups),
+        (f"{engine_key}.updates_per_env_step", fm_upes),
+        (f"{engine_key}.updates_per_step", fm_ups),
         ("algo.updates_per_env_step", algo_upes),
         ("algo.updates_per_step", algo_ups),
     ):
@@ -741,13 +741,13 @@ def check_config(
             errors.append(f"{name} must be int >= 1, got {val!r}")
     if algo_ups is not None and algo_ups != 1:
         errors.append(f"Unsupported inner algo.updates_per_step={algo_ups} (inner update cycle requires 1; set updates_per_env_step)")
-    if v2_upes is not None and v2_ups is not None and v2_upes != v2_ups:
-        errors.append(f"Conflicting {engine_key} updates_per_env_step ({v2_upes}) vs updates_per_step ({v2_ups})")
-    v2_eff = v2_upes if v2_upes is not None else v2_ups
-    if v2_eff is not None and algo_upes is not None and v2_eff != algo_upes:
-        errors.append(f"Conflicting {engine_key} ({v2_eff}) vs algo.updates_per_env_step ({algo_upes})")
-    if v2_eff is not None or algo_upes is not None:
-        resolved_upes = v2_eff if v2_eff is not None else algo_upes
+    if fm_upes is not None and fm_ups is not None and fm_upes != fm_ups:
+        errors.append(f"Conflicting {engine_key} updates_per_env_step ({fm_upes}) vs updates_per_step ({fm_ups})")
+    fm_eff = fm_upes if fm_upes is not None else fm_ups
+    if fm_eff is not None and algo_upes is not None and fm_eff != algo_upes:
+        errors.append(f"Conflicting {engine_key} ({fm_eff}) vs algo.updates_per_env_step ({algo_upes})")
+    if fm_eff is not None or algo_upes is not None:
+        resolved_upes = fm_eff if fm_eff is not None else algo_upes
     elif algo_ups == 1:
         resolved_upes = 1
     else:
@@ -803,7 +803,7 @@ def check_config(
             errors.append(f"Invalid future_frame_offsets: {offsets!r}")
 
     fine_mode = eng.get("fine_local_reward")
-    if fine_mode is not None and fine_mode is not False and fine_mode not in ("off", "v2_dual", "v2_dual_ee"):
+    if fine_mode is not None and fine_mode is not False and fine_mode not in ("off", "dual", "dual_ee"):
         errors.append(f"Invalid fine_local_reward: {fine_mode!r}")
 
     fric = eng.get("friction_stratified")
@@ -885,9 +885,19 @@ def check_config(
         if sf is not None and ef is not None and _is_real(sf) and _is_real(ef) and not (float(sf) < float(ef)):
             errors.append(f"Invalid schedule entropy_anneal fraction window: ({sf!r}, {ef!r})")
 
-    # Sampler + source_core_index checks (matching runner.py both ways!)
+    # Sampler, motion_table_storage, and source_core_index checks (matching runner.py both ways!)
     env_cfg = doc.get("env") if isinstance(doc.get("env"), Mapping) else {}
     mp = env_cfg.get("commands", {}).get("motion", {}).get("params", {}) if isinstance(env_cfg.get("commands"), Mapping) else {}
+    fm_storage = eng.get("motion_table_storage")
+    mp_storage = mp.get("motion_table_storage")
+    if fm_storage is not None and mp_storage is not None and str(fm_storage).strip().lower() != str(mp_storage).strip().lower():
+        errors.append(f"Conflicting motion_table_storage: {engine_key}={fm_storage!r} vs env.commands.motion.params={mp_storage!r}")
+    raw_storage = fm_storage if fm_storage is not None else mp_storage
+    motion_table_storage = "cuda" if raw_storage is None else str(raw_storage).strip().lower()
+    if motion_table_storage not in ("cuda", "cpu_pinned"):
+        errors.append(f"motion_table_storage must be 'cuda' or 'cpu_pinned', got {raw_storage!r}")
+    elif terr_enabled and motion_table_storage == "cpu_pinned":
+        errors.append("motion_table_storage='cpu_pinned' is incompatible with terrain_enabled=true")
     raw_sampler = eng.get("sampler")
     if raw_sampler is not None:
         requested_sampler = str(raw_sampler)
@@ -928,6 +938,9 @@ def check_config(
     }
     if len(mode_vals) > 1:
         errors.append(f"Conflicting sampler schedule modes across schedule/engine/motion params: {sorted(mode_vals)}")
+    for mv in mode_vals:
+        if mv not in ("standard", "fast_decay", "hard_tail"):
+            errors.append(f"Unsupported sampler schedule mode: {mv!r}")
 
     proto_needed = (
         requested_sampler == "PrototypeCriticalSampling"
@@ -982,6 +995,7 @@ def check_config(
             "robot": robot,
             "progress_clock": pclock,
             "updates_per_env_step": resolved_upes,
+            "motion_table_storage": motion_table_storage,
             "requested_sampler": requested_sampler,
             "effective_sampler": effective_sampler,
             "sampler_fallback": sampler_fallback,
@@ -1147,7 +1161,7 @@ def check_mjcf(
             continue
         all_body_geoms = body_geoms[fb]
         floor_name = floor_attrs.get("name", "") if floor_attrs is not None else ""
-        # Include geoms active via contype/conaffinity OR explicitly referenced in <contact><pair> (P1-9).
+        # Include geoms active via contype/conaffinity OR explicitly referenced in <contact><pair>.
         col_geoms = [
             g for g in all_body_geoms
             if _is_active_collision_geom(g)

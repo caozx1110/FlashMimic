@@ -88,7 +88,7 @@ class SuperMimicStyleActor(FlashSACActor):
             raise ValueError(
                 f"temporal_smoothness_weight must be a finite float >= 0, got {temporal_smoothness_weight!r}"
             )
-        # 父类只用于继承探索/导出逻辑；其 embedder/encoder 构造后即被替换。
+        # Inherit exploration and export hooks from parent; replace embedder/encoder below.
         super().__init__(
             num_blocks=0,
             input_dim=1,
