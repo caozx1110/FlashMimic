@@ -245,9 +245,8 @@ def _extract_config_from_checkpoint(
 ) -> dict[str, Any]:
     extra_robot_sources = _collect_checkpoint_robot_sources(raw)
 
-    if config_path is not None:
-        return _load_checkpoint_config_file(config_path, extra_robot_sources=extra_robot_sources)
-
+    # Always validate every present embedded config copy and cross-copy agreement
+    # before selecting an explicit config_path or falling back to sibling files.
     has_primary = "config" in raw
     has_portable = "portable_run_config" in raw
 
@@ -290,7 +289,15 @@ def _extract_config_from_checkpoint(
     if primary_cfg is not None and portable_cfg is not None:
         assert primary_robot is not None and portable_robot is not None
         _assert_embedded_configs_agree(primary_cfg, primary_robot, portable_cfg, portable_robot)
-        return primary_cfg
+
+    if config_path is not None:
+        explicit_robot_sources = dict(extra_robot_sources)
+        if primary_robot is not None:
+            explicit_robot_sources["checkpoint.config.robot"] = primary_robot
+        if portable_robot is not None:
+            explicit_robot_sources["checkpoint.portable_run_config.config.robot"] = portable_robot
+        return _load_checkpoint_config_file(config_path, extra_robot_sources=explicit_robot_sources)
+
     if primary_cfg is not None:
         return primary_cfg
     if portable_cfg is not None:

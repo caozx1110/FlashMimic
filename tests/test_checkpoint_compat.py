@@ -588,6 +588,12 @@ def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(t
             "malformed embedded 'config'",
         ),
     ]
+    explicit_valid_cfg_path = tmp_path / "explicit_valid_config.json"
+    explicit_valid_cfg_path.write_text(
+        json.dumps({"schema": "flashmimic.run-config", "robot": "g1_29dof", "config": good_g1_cfg}),
+        encoding="utf-8",
+    )
+
     for label, prim_cfg, port_cfg, msg_re in dual_cases:
         dp = tmp_path / f"{label}.pt"
         torch.save(
@@ -606,6 +612,60 @@ def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(t
             load_actor_checkpoint(dp, device="cpu")
         with pytest.raises(ValueError, match=msg_re):
             exporter.load_actor_and_config(dp, None)
+        # Supplying a valid explicit config_path must STILL reject every defective embedded copy.
+        with pytest.raises(ValueError, match=msg_re):
+            load_actor_checkpoint(dp, config_path=explicit_valid_cfg_path, device="cpu")
+        with pytest.raises(ValueError, match=msg_re):
+            exporter.load_actor_and_config(dp, explicit_valid_cfg_path)
+
+    # 8. Valid checkpoint with NO embedded configs still loads cleanly with an explicit config_path,
+    #    while a valid G1 embedded pack rejects a conflicting T800 explicit config_path.
+    no_embedded_dir = tmp_path / "no_embedded_only"
+    no_embedded_dir.mkdir()
+    no_embedded_ckpt = no_embedded_dir / "full_weights_only.pt"
+    torch.save(
+        {
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+        },
+        no_embedded_ckpt,
+    )
+    restored_no_emb = load_actor_checkpoint(
+        no_embedded_ckpt, config_path=explicit_valid_cfg_path, device="cpu"
+    )
+    assert restored_no_emb.config["flashmimic"]["robot"] == "g1_29dof"
+    exp_actor, _, _, _ = exporter.load_actor_and_config(no_embedded_ckpt, explicit_valid_cfg_path)
+    assert exp_actor is not None
+
+    valid_dual_ckpt = tmp_path / "valid_dual_g1.pt"
+    torch.save(
+        {
+            "schema": ACTOR_PACK_SCHEMA,
+            "robot": "g1_29dof",
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+            "config": good_g1_cfg,
+            "portable_run_config": {"robot": "g1_29dof", "config": good_g1_cfg},
+        },
+        valid_dual_ckpt,
+    )
+    explicit_t800_cfg_path = tmp_path / "explicit_t800_config.json"
+    explicit_t800_cfg_path.write_text(
+        json.dumps(
+            {
+                "schema": "flashmimic.run-config",
+                "robot": "engineai_t800_25dof",
+                "config": load_config("configs/t800_default.yaml"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+        load_actor_checkpoint(valid_dual_ckpt, config_path=explicit_t800_cfg_path, device="cpu")
+    with pytest.raises(ValueError, match="Conflicting robot/task declarations"):
+        exporter.load_actor_and_config(valid_dual_ckpt, explicit_t800_cfg_path)
 
 
 def test_full_learner_checkpoint_save_reload_eval_and_export_end_to_end(tmp_path: Path) -> None:

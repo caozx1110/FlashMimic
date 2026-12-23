@@ -426,25 +426,25 @@ def test_world_without_graph_and_factory_cleanup(tmp_path: Path) -> None:
     ref_direct = torch.zeros((800, WIDTH))
     ref_direct[:, 2] = 0.78
 
-    # 2. TrainingRunner.close() is idempotent and releases its bound resource handle once;
-    #    TrainingRunner.run() wraps component construction + loop in try/finally: self.close().
-    runner = TrainingRunner(
-        resolved,
-        assets=AssetSpec(motion_ref=ref_direct, motion_ends=np.cumsum([100] * 8)),
-    )
-    closed_count = 0
-
-    def _release() -> None:
-        nonlocal closed_count
-        closed_count += 1
-
-    runner._closer = _release
-    runner.close()
-    runner.close()
-    assert closed_count == 1
-    assert runner._closer is None
-    run_src = inspect.getsource(TrainingRunner.run)
-    assert "finally:" in run_src and "self.close()" in run_src
+    # 2. TrainingRunner.run() releases an actual open OS file handle via finally: self.close()
+    #    when world construction fails, and subsequent close() calls are idempotent.
+    handle_path = tmp_path / "runner_resource_handle.bin"
+    resource_handle = handle_path.open("wb")
+    try:
+        assert not resource_handle.closed
+        runner = TrainingRunner(
+            resolved,
+            world_factory=lambda _r: (resource_handle, None, resource_handle.close),
+        )
+        with pytest.raises(ValueError, match="world_factory returned graph=None"):
+            runner.run(max_env_steps=1)
+        assert resource_handle.closed
+        assert runner._closer is None
+        runner.close()
+        assert resource_handle.closed
+    finally:
+        if not resource_handle.closed:
+            resource_handle.close()
 
     # 3. Real _verify_sampler_instance rejects mismatched sampler type directly.
     wrong_sampler = Sampling(ref_direct, np.cumsum([100] * 8))
