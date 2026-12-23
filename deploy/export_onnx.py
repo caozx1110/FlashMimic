@@ -2,7 +2,7 @@
 """Export a flashmimic FlashSAC actor (+ frozen Welford obs normalizer) to unitree_rl_lab ONNX.
 
 Supports:
-  1. Compact portable actor packs (``flashmimic.actor-pack.v1`` and legacy actor packs).
+  1. Compact portable actor packs (``flashmimic.actor-pack.v1``).
   2. Full FlashSAC learner checkpoints loaded via ``flashmimic.algorithms.checkpoint``.
   3. SimBaV2 hyperspherical ResRMS, standard ResRMS, and SuperMimicStyleActor variants.
 
@@ -73,43 +73,6 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _resolve_builder(builder_spec: str):
-    from flashmimic.algorithms.actors import resolve_actor_builder
-
-    return resolve_actor_builder(builder_spec)
-
-
-def _build_actor_from_semantics(
-    semantics: Mapping[str, Any],
-    actor_state: Mapping[str, torch.Tensor],
-) -> nn.Module:
-    if "obs_dim" not in semantics or "action_dim" not in semantics:
-        raise ValueError(
-            f"actor_semantics must explicitly declare 'obs_dim' and 'action_dim': {dict(semantics)}"
-        )
-    obs_dim = semantics["obs_dim"]
-    action_dim = semantics["action_dim"]
-    if isinstance(obs_dim, bool) or not isinstance(obs_dim, int) or obs_dim <= 0:
-        raise ValueError(f"Invalid actor_semantics.obs_dim: {obs_dim!r}")
-    if isinstance(action_dim, bool) or not isinstance(action_dim, int) or action_dim <= 0:
-        raise ValueError(f"Invalid actor_semantics.action_dim: {action_dim!r}")
-
-    builder_spec = semantics.get("builder")
-    if not isinstance(builder_spec, str) or not builder_spec.strip():
-        raise ValueError(f"actor_semantics is missing canonical 'builder': {dict(semantics)}")
-
-    kwargs = dict(semantics.get("kwargs") or {})
-    builder = _resolve_builder(builder_spec)
-    sig = inspect.signature(builder)
-    unknown_kwargs = sorted(k for k in kwargs if k not in sig.parameters)
-    if unknown_kwargs:
-        raise ValueError(f"Unsupported kwargs for actor builder {builder_spec!r}: {unknown_kwargs}")
-
-    actor = builder(obs_dim=obs_dim, action_dim=action_dim, device="cpu", **kwargs)
-    actor.load_state_dict(actor_state, strict=True)
-    return actor.eval()
 
 
 class FrozenEmpiricalNorm(nn.Module):
@@ -238,70 +201,9 @@ def load_actor_and_config(
     *,
     ema_half_life: float | None = None,
 ) -> tuple[nn.Module, nn.Module, dict[str, Any], dict[str, Any]]:
-    """Load either a portable actor-pack OR a full FlashSAC learner checkpoint."""
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if not isinstance(raw, dict):
-        raise ValueError(f"Unsupported checkpoint payload type: {type(raw).__name__}")
-
-    # Branch 1: Compact portable actor pack (contains 'actor', 'obs_normalizer', 'actor_semantics', no full critic)
-    if "actor" in raw and "actor_semantics" in raw and "critic" not in raw:
-        if run_config_path is not None:
-            text = run_config_path.read_text(encoding="utf-8")
-            run_doc = (
-                json.loads(text)
-                if run_config_path.suffix.lower() == ".json"
-                else yaml.safe_load(text)
-            )
-        else:
-            run_doc = raw.get("config") or raw.get("portable_run_config")
-        if run_doc is None:
-            raise ValueError("Actor pack lacks embedded config; pass --run-config explicitly")
-        semantics = dict(raw["actor_semantics"])
-        cfg = run_doc["config"] if "config" in run_doc else run_doc
-        from flashmimic.algorithms.checkpoint import _validate_semantics_against_config
-
-        _validate_semantics_against_config(semantics, cfg)
-        actor = _build_actor_from_semantics(semantics, raw["actor"])
-        if int(semantics["obs_dim"]) != ACTOR_OBS_DIM or int(semantics["action_dim"]) != SONIC_ACTION_DIM:
-            raise ValueError(
-                f"G1 ONNX export requires obs_dim={ACTOR_OBS_DIM}, action_dim={SONIC_ACTION_DIM}; "
-                f"got ({semantics['obs_dim']}, {semantics['action_dim']})"
-            )
-        use_obs_norm = bool(cfg["algo"].get("obs_normalization", True))
-        if use_obs_norm:
-            norm_sd = raw.get("obs_normalizer")
-            if not isinstance(norm_sd, Mapping) or "_mean" not in norm_sd or (
-                "_std" not in norm_sd and "_var" not in norm_sd
-            ):
-                raise ValueError(
-                    "obs_normalization is enabled in config, but actor pack is missing obs_normalizer statistics"
-                )
-            std = norm_sd["_std"] if "_std" in norm_sd else torch.sqrt(norm_sd["_var"].clamp_min(0.0))
-            obs_norm: nn.Module = FrozenEmpiricalNorm(
-                mean=norm_sd["_mean"], std=std, eps=1e-2
-            )
-            obs_norm_count = int(norm_sd["count"].item()) if "count" in norm_sd else None
-        else:
-            obs_norm = nn.Identity()
-            obs_norm_count = 0
-        meta = {
-            "source_kind": "portable_actor_pack",
-            "schema": raw.get("schema"),
-            "run_id": raw.get("run_id"),
-            "variant": raw.get("variant"),
-            "seed": raw.get("seed"),
-            "window": raw.get("window"),
-            "method": raw.get("method"),
-            "update_count": raw.get("update_count"),
-            "actor_semantics": semantics,
-            "obs_normalizer_enabled": use_obs_norm,
-            "obs_normalizer_count": obs_norm_count,
-            "obs_normalizer_eps": 1e-2 if use_obs_norm else None,
-        }
-        return actor.eval(), obs_norm.eval(), run_doc, meta
-
-    # Branch 2: Full learner checkpoint via flashmimic.algorithms.checkpoint.load_actor_checkpoint
+    """Load either a portable actor-pack OR a full FlashSAC learner checkpoint strictly."""
     from flashmimic.algorithms.checkpoint import load_actor_checkpoint
+    from flashmimic.robots import from_cfg
 
     restored = load_actor_checkpoint(
         checkpoint_path,
@@ -309,11 +211,22 @@ def load_actor_and_config(
         device="cpu",
         ema_half_life=ema_half_life,
     )
+    robot_spec = from_cfg(restored.config)
+    if robot_spec.name != "g1_29dof":
+        raise ValueError(
+            f"G1 ONNX export requires g1_29dof config, got robot={robot_spec.name!r}"
+        )
+    semantics = restored.metadata["actor_semantics"]
+    if int(semantics["obs_dim"]) != ACTOR_OBS_DIM or int(semantics["action_dim"]) != SONIC_ACTION_DIM:
+        raise ValueError(
+            f"G1 ONNX export requires obs_dim={ACTOR_OBS_DIM}, action_dim={SONIC_ACTION_DIM}; "
+            f"got ({semantics['obs_dim']}, {semantics['action_dim']})"
+        )
     run_doc = {"config": restored.config}
     norm = restored.obs_normalizer
     if hasattr(norm, "_mean") and hasattr(norm, "_std"):
         eps = float(getattr(norm, "eps", 1e-2))
-        obs_norm = FrozenEmpiricalNorm(mean=norm._mean, std=norm._std, eps=eps)
+        obs_norm: nn.Module = FrozenEmpiricalNorm(mean=norm._mean, std=norm._std, eps=eps)
         obs_norm_count = restored.metadata.get("obs_normalizer_count")
         use_obs_norm = True
     else:
@@ -323,8 +236,14 @@ def load_actor_and_config(
         eps = None
     meta = {
         "source_kind": restored.metadata.get("source_kind", "full_learner_checkpoint"),
+        "schema": restored.metadata.get("schema"),
+        "run_id": restored.metadata.get("run_id"),
+        "variant": restored.metadata.get("variant"),
+        "seed": restored.metadata.get("seed"),
+        "window": restored.metadata.get("window"),
+        "method": restored.metadata.get("method"),
         "update_count": restored.metadata.get("update_count"),
-        "actor_semantics": restored.metadata.get("actor_semantics"),
+        "actor_semantics": semantics,
         "obs_normalizer_enabled": use_obs_norm,
         "obs_normalizer_count": obs_norm_count,
         "obs_normalizer_eps": eps,

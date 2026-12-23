@@ -35,6 +35,26 @@ import warnings
 
 import numpy as np
 
+from flashmimic.config_schema import (
+    ALLOWED_ACTION_JOINT_POS_KEYS,
+    ALLOWED_ALGO_KEYS,
+    ALLOWED_ALGO_PARAMS_KEYS,
+    ALLOWED_ENGINE_NAMES,
+    ALLOWED_ENV_KEYS,
+    ALLOWED_FLASHMIMIC_KEYS,
+    ALLOWED_RUNTIME_KEYS,
+    ALLOWED_SINGLE_PROCESS_KEYS,
+    ALLOWED_SUB_KEYS,
+    ALLOWED_TOP_LEVEL_KEYS,
+    ALLOWED_TRAINING_KEYS,
+    CANONICAL_ACTOR_BUILDERS,
+    CANONICAL_MIRROR_BUILDER,
+    CANONICAL_SCENE_URI,
+    CANONICAL_TASK_NAMES,
+    VALID_TRITON_N_STEPS,
+    check_explicit_motion_param_conflicts,
+    validate_dotted_targets,
+)
 from flashmimic.robots import RobotSpec, from_cfg
 
 from .schedule import (
@@ -48,122 +68,11 @@ from .schedule import (
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
-ALLOWED_TOP_LEVEL_KEYS = frozenset({
-    "flashmimic", "algo", "env", "training", "reward", "action_overrides",
-    "env_overrides", "critic_observations", "reward_overrides", "seeds",
-    "schedule", "run", "config", "runtime", "contract_snapshot", "interactive", "viser",
-})
-
-ALLOWED_FLASHMIMIC_KEYS = frozenset({
-    "robot", "arm", "variant", "checkpoint_selection", "engine", "progress_clock",
-    "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
-    "lr_scale", "fast_env", "direct_mirror", "fused_add_step", "fast_pipeline",
-    "updates_per_env_step", "updates_per_step", "env_steps_per_update", "overlap_streams",
-    "motion_table_storage", "future_frame_offsets", "fine_local_reward", "reward_reg_scale",
-    "friction_stratified", "control_delay_prob", "control_delay_prob_start",
-    "control_delay_ramp", "wrist_load_dr", "sampler", "source_core_index",
-    "source_core_sha256", "source_schedule_mode", "allow_uniform_fallback",
-    "clip_blacklist_path", "clip_blacklist_sha256", "exclude_clip_ids", "data_root",
-    "mjwarp_nconmax", "mjwarp_njmax", "terrain_enabled", "terrain_prob_knots",
-    "terrain_prob_start", "terrain_prob_end", "terrain_ramp_frac", "terrain_box_slots",
-    "actor_blind_terrain", "height_noise_max", "use_terrain_ground_z",
-    "terrain_termination", "acc_weight_start_frac", "acc_weight_end_frac",
-    "acc_weight_initial", "acc_weight_target", "min_entropy_start_frac",
-    "allow_early_entropy_anneal", "swa_clock", "swa_wall_clock_minutes",
-    "swa_update_steps", "swa_include_final",
-})
-
-ALLOWED_ALGO_KEYS = frozenset({
-    "algo", "algo_log_name", "load_run", "resume", "seed", "num_envs", "batch_size",
-    "replay_buffer_n", "updates_per_step", "updates_per_env_step", "learning_starts",
-    "policy_frequency", "policy_before_critic", "max_iterations", "save_interval",
-    "gamma", "tau", "actor_lr", "critic_lr", "actor_hidden_dim", "critic_hidden_dim",
-    "critic_expansion", "num_atoms", "obs_normalization", "use_layer_norm", "algo_params",
-})
-
-ALLOWED_ALGO_PARAMS_KEYS = frozenset({
-    "normalize_reward", "normalized_g_max", "reward_denominator_fixed",
-    "actor_num_blocks", "critic_num_blocks", "actor_bc_alpha", "actor_noise_zeta_mu",
-    "actor_noise_zeta_max", "actor_config", "actor_update_every", "actor_ema_half_lives",
-    "actor_normalize_parameters", "critic_normalize_parameters", "actor_log_std_bounds",
-    "critic_min_v", "critic_max_v", "critic_target_reduction", "q_aggregation", "q_audit",
-    "temp_initial_value", "temp_target_sigma", "temp_target_entropy",
-    "temp_target_entropy_anneal", "temperature_lr", "temperature_lr_end",
-    "temperature_weight_decay", "learning_rate_init", "learning_rate_peak",
-    "learning_rate_end", "learning_rate_warmup_steps", "learning_rate_decay_steps",
-    "optimizer_betas", "optimizer_weight_decay", "gamma_ramp", "n_step",
-    "n_step_replay_triton", "c51_audit_iteration", "vector_c51", "c51_per",
-    "replay_batch_transform", "decay_step", "replay_min_weight", "replay_num_buckets",
-    "residual_action_acc_ramp", "temporal_smoothness_ramp", "tanh_gradient", "amp_dtype",
-    "use_compile", "compile_full_objectives", "compile_actor_inference",
-    "compile_actor_inference_cudagraph", "compile_native_batch_norm",
-    "compile_in_graph_batch_norm", "compile_options", "single_path_actor_next_obs",
-    "use_learner_cuda_graph", "dp_whole_cycle_cuda_graph", "use_whole_cycle_cuda_graph",
-    "crossq_joint_bn", "crossq_use_target_net",
-})
-
-ALLOWED_SUB_KEYS: dict[str, frozenset[str]] = {
-    "c51_per": frozenset({
-        "enabled", "k_cand", "alpha", "alpha_start", "alpha_anneal_steps",
-        "beta_start", "beta_end", "beta_anneal_steps", "eps", "init_priority",
-        "max_priority_clip", "max_priority_decay", "dedup_candidates",
-        "is_log_weight_clip", "audit_interval",
-    }),
-    "vector_c51": frozenset({
-        "enabled", "vector_reward_channels", "num_channels", "causal_mask",
-        "foot_arm_start", "root_arm_start", "mask_start_step", "mask_end_step",
-        "entropy_channel_weights", "channel_v_bounds", "loss_reduction",
-    }),
-    "temp_target_entropy_anneal": frozenset({"start", "end", "final", "final_sigma"}),
-    "gamma_ramp": frozenset({"start_iteration", "end_iteration", "final_gamma", "initial_gamma"}),
-    "residual_action_acc_ramp": frozenset({"start", "end", "terms"}),
-}
-
 _OVERRIDE_PREFIX = {
     "action_overrides": "env.actions.",
     "env_overrides": "env.",
     "reward_overrides": "reward.",
 }
-
-ALLOWED_ENV_KEYS = frozenset({
-    "actions", "autoreset_cuda_graph", "commands", "control_delay_prob",
-    "control_delay_prob_start", "control_delay_ramp", "critic_observation_group",
-    "ctrl_dt", "events", "fine_local_reward", "finite_validation_interval",
-    "finite_validation_mode", "friction_stratified", "masked_autoreset",
-    "max_episode_seconds", "mjwarp_defer_tensor_validation", "mjwarp_nconmax",
-    "mjwarp_njmax", "mjwarp_overflow_check_interval", "mjwarp_skip_intermediate_sensors",
-    "mjwarp_validate_tensor_finite", "name", "observations", "persistent_step_buffers",
-    "policy_observation_group", "reward_reg_scale", "robot", "scene", "seed",
-    "sim_dt", "terminations", "wrist_load_dr", "actor_blind_terrain",
-    "height_noise_max", "use_terrain_ground_z", "terrain_termination",
-    "terrain_slip_force_n", "terrain_slip_vel_mps", "terrain_slip_streak_steps",
-    "terrain_dz_limit", "terrain_min_pelvis_height",
-})
-
-ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({
-    "_target_", "action_clip_value", "actuator_names", "command_name", "entity_name",
-    "normalized_action_gain", "normalized_action_gain_max", "normalized_action_mode",
-    "reference_velocity_feedforward", "robot", "scale", "simulate_action_latency",
-    "use_default_offset",
-})
-
-ALLOWED_TRAINING_KEYS = frozenset({
-    "task_name", "sim_backend", "use_amp", "log_dir", "log_root",
-    "log_interval", "replay_storage_dtype", "single_process_1g",
-})
-ALLOWED_SINGLE_PROCESS_KEYS = frozenset({"overlap_streams"})
-ALLOWED_ENGINE_NAMES = frozenset({"flashmimic.engine"})
-CANONICAL_ACTOR_BUILDERS = frozenset({
-    "flashmimic.algorithms.actors:build_resrms_actor",
-    "flashmimic.algorithms.actors:build_actor",
-})
-CANONICAL_MIRROR_BUILDER = "flashmimic.algorithms.mirror:ReplayMirrorTransform"
-CANONICAL_TASK_NAMES = frozenset({
-    "FlashMimicDirectG1Tracking",
-    "FlashMimicDirectT800Tracking",
-})
-CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
-VALID_TRITON_N_STEPS = frozenset({1, 3})
 
 _VALID_CHECKPOINT_SELECTIONS = frozenset({"ema", "swa"})
 _FINE_REWARD_MODES = frozenset({"off", "dual", "dual_ee"})
@@ -387,6 +296,8 @@ def merge_overlay(
     base = deepcopy(dict(base_raw["config"] if isinstance(base_raw.get("config"), Mapping) else base_raw))
     overlay = deepcopy(dict(overlay_raw["config"] if isinstance(overlay_raw.get("config"), Mapping) else overlay_raw))
     _check_unknown("overlay top-level", overlay, ALLOWED_TOP_LEVEL_KEYS)
+    check_explicit_motion_param_conflicts(overlay_raw)
+    validate_dotted_targets(overlay_raw)
 
     # Track delay keys explicitly authored in the overlay vs inherited base defaults.
     _delay_keys = ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp")
@@ -524,6 +435,8 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
     training = cfg.get("training")
     if not isinstance(training, Mapping) or not isinstance(training.get("use_amp"), bool):
         missing.append("training.use_amp (strict bool)")
+    if not isinstance(training, Mapping) or not isinstance(training.get("log_dir"), str) or not training["log_dir"].strip():
+        missing.append("training.log_dir (explicit non-empty output directory required)")
 
     algo = cfg.get("algo") if isinstance(cfg.get("algo"), Mapping) else {}
     for k in ("num_envs", "batch_size", "replay_buffer_n", "learning_starts", "gamma", "tau", "actor_lr", "critic_lr", "critic_hidden_dim", "num_atoms", "obs_normalization"):
@@ -953,6 +866,10 @@ def validate_training_config(
     _req_strict_bool("require_core_sha256", require_core_sha256)
     _req_strict_bool("require_runnable", require_runnable)
 
+    # Validate raw explicit declarations & dotted targets BEFORE any merge or override expansion.
+    check_explicit_motion_param_conflicts(raw)
+    validate_dotted_targets(raw)
+
     # Optional explicit overlay merge onto base_config BEFORE validation.
     if base_config is not None:
         base_doc = dict(base_config) if isinstance(base_config, Mapping) else _load_structured(base_config)
@@ -979,6 +896,14 @@ def validate_training_config(
 
     # Re-validate ALL top-level and nested sections AFTER override expansion.
     _check_unknown("resolved top-level", doc, ALLOWED_TOP_LEVEL_KEYS)
+    validate_dotted_targets(doc)
+    if isinstance(doc.get("runtime"), Mapping):
+        _check_unknown("runtime", doc["runtime"], ALLOWED_RUNTIME_KEYS)
+        for rk, rv in doc["runtime"].items():
+            if rv is not None:
+                _req_strict_bool(f"runtime.{rk}", rv)
+    elif doc.get("runtime") is not None:
+        raise ValueError(f"runtime must be a mapping, got {type(doc['runtime']).__name__}")
     if isinstance(doc.get("training"), Mapping):
         _check_unknown("training", doc["training"], ALLOWED_TRAINING_KEYS)
         sp1g_check = doc["training"].get("single_process_1g")
@@ -2244,19 +2169,22 @@ class TrainingRunner:
             raise ValueError(
                 "TrainingRunner requires one of: (world, graph), world_factory=..., or assets=AssetSpec(...)."
             )
+        non_output_missing = [
+            m for m in resolved.runnable_missing_fields if not m.startswith("training.log_dir")
+        ]
         if world is None and world_factory is None and assets is not None:
-            if resolved.runnable_missing_fields:
+            if non_output_missing:
                 raise ValueError(
-                    f"Cannot build default engine from incomplete overlay config; missing: {list(resolved.runnable_missing_fields)}"
+                    f"Cannot build default engine from incomplete overlay config; missing: {non_output_missing}"
                 )
             world_factory = (
                 build_direct_world_factory(assets)
                 if assets.backend == "direct"
                 else build_native_world_factory(assets)
             )
-        if agent is None and agent_factory is None and resolved.runnable_missing_fields:
+        if agent is None and agent_factory is None and non_output_missing:
             raise ValueError(
-                f"Cannot construct default FlashSAC from incomplete overlay config; missing: {list(resolved.runnable_missing_fields)}"
+                f"Cannot construct default FlashSAC from incomplete overlay config; missing: {non_output_missing}"
             )
 
         self.resolved = resolved
@@ -2359,6 +2287,12 @@ class TrainingRunner:
         output_dir: Path | str | None = None,
     ) -> RunResult:
         """Execute 3-phase training inside try/finally so every acquired resource closes cleanly."""
+        effective_output_dir = output_dir if output_dir is not None else self.resolved.output_dir
+        if effective_output_dir is None or not str(effective_output_dir).strip():
+            raise ValueError(
+                "TrainingRunner.run() requires an explicit output destination: set training.log_dir "
+                "in the config or pass output_dir=... to run() so training artifacts cannot be discarded."
+            )
         _seed_all_rngs(self.resolved.seed)
         self.scheduler.reset()
         try:
@@ -2367,7 +2301,7 @@ class TrainingRunner:
                 world, graph, agent,
                 max_env_steps=max_env_steps,
                 max_updates=max_updates,
-                output_dir=output_dir,
+                output_dir=effective_output_dir,
             )
         finally:
             self.close()
@@ -2707,93 +2641,14 @@ class TrainingRunner:
         manifest = self.resolved.to_manifest()
         effective_output_dir = output_dir if output_dir is not None else self.resolved.output_dir
         if effective_output_dir is not None:
-            out = Path(effective_output_dir)
-            out.mkdir(parents=True, exist_ok=True)
-            sanitized_cfg = _sanitize_run_config_for_artifacts(self.resolved.raw_config)
-            portable_run_doc = {
-                "schema": "flashmimic.run-config",
-                "robot": self.resolved.robot_spec.name,
-                "config": sanitized_cfg,
-            }
-            config_path = out / "config.json"
-            manifest_path = out / "resolved_manifest.json"
-            clock_path = out / "clock.json"
-            config_path.write_text(json.dumps(portable_run_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            clock_path.write_text(json.dumps(final_snap.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            saved_artifacts["run_config"] = str(config_path)
-            saved_artifacts["resolved_manifest"] = str(manifest_path)
-            saved_artifacts["clock"] = str(clock_path)
-
-            learner = getattr(agent, "learner", None)
-            if learner is not None and hasattr(learner, "get_state_dict"):
-                import torch
-
-                state = learner.get_state_dict()
-                final_pt = out / "final.pt"
-                torch.save(state, final_pt)
-                saved_artifacts["final_checkpoint"] = str(final_pt)
-
-                variant_name = self.resolved.raw_config.get("flashmimic", {}).get("variant")
-                common_pack_meta = {
-                    "schema": "flashmimic.actor-pack.v1",
-                    "robot": self.resolved.robot_spec.name,
-                    "variant": variant_name,
-                    "seed": self.resolved.seed,
-                    "update_count": int(state.get("update_count", final_snap.total_critic_updates)),
-                    "obs_normalizer": state.get("obs_normalizer"),
-                    "actor_semantics": state.get("actor_semantics"),
-                    "config": sanitized_cfg,
-                    "portable_run_config": portable_run_doc,
-                }
-
-                if isinstance(state.get("actor_ema"), Mapping) and state["actor_ema"].get("states"):
-                    ema_pt = out / "actor_ema.pt"
-                    torch.save(
-                        {
-                            **common_pack_meta,
-                            "method": "ema",
-                            "weight_type": "ema",
-                            "actor": {k: v.detach().cpu().clone() for k, v in state["actor_ema"]["states"][0].items()},
-                        },
-                        ema_pt,
-                    )
-                    saved_artifacts["ema_checkpoint"] = str(ema_pt)
-
-                if swa_actor_states:
-                    ap = self.resolved.raw_config.get("algo", {}).get("algo_params", {})
-                    actor_kw = ap.get("actor_config", {}).get("kwargs", {})
-                    reproject = bool(
-                        ap.get("actor_normalize_parameters", actor_kw.get("hyperspherical_norm", False))
-                    )
-                    swa_sd, proj_diff = build_swa_actor_state(
-                        swa_actor_states,
-                        actor_template=getattr(learner, "actor", None),
-                        reproject_unit_linear=reproject,
-                    )
-                    swa_pt = out / "actor_swa.pt"
-                    torch.save(
-                        {
-                            **common_pack_meta,
-                            "method": "swa",
-                            "weight_type": "swa",
-                            "num_swa_nodes": len(swa_actor_states),
-                            "reprojected": reproject,
-                            "reprojection_max_abs": proj_diff,
-                            "actor": swa_sd,
-                        },
-                        swa_pt,
-                    )
-                    saved_artifacts["swa_checkpoint"] = str(swa_pt)
-
-                # Execute configured checkpoint_selection ('ema' | 'swa') and record source.
-                sel = self.resolved.checkpoint_selection
-                if sel == "ema" and "ema_checkpoint" in saved_artifacts:
-                    saved_artifacts["selected_weight_type"] = "ema"
-                    saved_artifacts["selected_checkpoint"] = saved_artifacts["ema_checkpoint"]
-                elif sel == "swa" and "swa_checkpoint" in saved_artifacts:
-                    saved_artifacts["selected_weight_type"] = "swa"
-                    saved_artifacts["selected_checkpoint"] = saved_artifacts["swa_checkpoint"]
+            saved_artifacts = save_run_artifacts(
+                Path(effective_output_dir),
+                self.resolved,
+                final_snap,
+                manifest=manifest,
+                learner=getattr(agent, "learner", None),
+                swa_actor_states=swa_actor_states,
+            )
 
         return RunResult(
             manifest=manifest,
@@ -2809,20 +2664,117 @@ class TrainingRunner:
         )
 
 
+def save_run_artifacts(
+    out: Path,
+    resolved: ResolvedConfig,
+    final_snap: ClockSnapshot,
+    *,
+    manifest: Mapping[str, Any] | None = None,
+    learner: Any = None,
+    swa_actor_states: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, str]:
+    """Persist sanitized run config, manifest, clock, final learner checkpoint, and portable EMA/SWA packs."""
+    saved_artifacts: dict[str, str] = {}
+    out.mkdir(parents=True, exist_ok=True)
+    manifest_doc = dict(manifest) if manifest is not None else resolved.to_manifest()
+    sanitized_cfg = _sanitize_run_config_for_artifacts(resolved.raw_config)
+    portable_run_doc = {
+        "schema": "flashmimic.run-config",
+        "robot": resolved.robot_spec.name,
+        "config": sanitized_cfg,
+    }
+    config_path = out / "config.json"
+    manifest_path = out / "resolved_manifest.json"
+    clock_path = out / "clock.json"
+    config_path.write_text(json.dumps(portable_run_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest_doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    clock_path.write_text(json.dumps(final_snap.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    saved_artifacts["run_config"] = str(config_path)
+    saved_artifacts["resolved_manifest"] = str(manifest_path)
+    saved_artifacts["clock"] = str(clock_path)
+
+    if learner is not None and hasattr(learner, "get_state_dict"):
+        import torch
+
+        state = learner.get_state_dict()
+        final_pt = out / "final.pt"
+        torch.save(state, final_pt)
+        saved_artifacts["final_checkpoint"] = str(final_pt)
+
+        variant_name = resolved.raw_config.get("flashmimic", {}).get("variant")
+        common_pack_meta = {
+            "schema": "flashmimic.actor-pack.v1",
+            "robot": resolved.robot_spec.name,
+            "variant": variant_name,
+            "seed": resolved.seed,
+            "update_count": int(state.get("update_count", final_snap.total_critic_updates)),
+            "obs_normalizer": state.get("obs_normalizer"),
+            "actor_semantics": state.get("actor_semantics"),
+            "config": sanitized_cfg,
+            "portable_run_config": portable_run_doc,
+        }
+
+        if isinstance(state.get("actor_ema"), Mapping) and state["actor_ema"].get("states"):
+            ema_pt = out / "actor_ema.pt"
+            torch.save(
+                {
+                    **common_pack_meta,
+                    "method": "ema",
+                    "weight_type": "ema",
+                    "actor": {k: v.detach().cpu().clone() for k, v in state["actor_ema"]["states"][0].items()},
+                },
+                ema_pt,
+            )
+            saved_artifacts["ema_checkpoint"] = str(ema_pt)
+
+        if swa_actor_states:
+            ap = resolved.raw_config.get("algo", {}).get("algo_params", {})
+            actor_kw = ap.get("actor_config", {}).get("kwargs", {})
+            reproject = bool(
+                ap.get("actor_normalize_parameters", actor_kw.get("hyperspherical_norm", False))
+            )
+            swa_sd, proj_diff = build_swa_actor_state(
+                swa_actor_states,
+                actor_template=getattr(learner, "actor", None),
+                reproject_unit_linear=reproject,
+            )
+            swa_pt = out / "actor_swa.pt"
+            torch.save(
+                {
+                    **common_pack_meta,
+                    "method": "swa",
+                    "weight_type": "swa",
+                    "num_swa_nodes": len(swa_actor_states),
+                    "reprojected": reproject,
+                    "reprojection_max_abs": proj_diff,
+                    "actor": swa_sd,
+                },
+                swa_pt,
+            )
+            saved_artifacts["swa_checkpoint"] = str(swa_pt)
+
+        sel = resolved.checkpoint_selection
+        if sel == "ema" and "ema_checkpoint" in saved_artifacts:
+            saved_artifacts["selected_weight_type"] = "ema"
+            saved_artifacts["selected_checkpoint"] = saved_artifacts["ema_checkpoint"]
+        elif sel == "swa" and "swa_checkpoint" in saved_artifacts:
+            saved_artifacts["selected_weight_type"] = "swa"
+            saved_artifacts["selected_checkpoint"] = saved_artifacts["swa_checkpoint"]
+    return saved_artifacts
+
+
 def _sanitize_run_config_for_artifacts(raw_cfg: Mapping[str, Any]) -> dict[str, Any]:
     """Strip machine-local paths before writing config.json or embedding inside portable actor packs."""
     clean = deepcopy(dict(raw_cfg))
     algo = clean.get("algo")
-    if isinstance(algo, dict):
+    if isinstance(algo, dict) and "load_run" in algo:
         algo["load_run"] = None
     training = clean.get("training")
     if isinstance(training, dict):
-        training["log_dir"] = None
-        training["log_root"] = None
-        training["trace_output_dir"] = None
-        nan_guard = training.get("nan_guard")
-        if isinstance(nan_guard, dict):
-            nan_guard["output_dir"] = None
+        if "log_dir" in training:
+            training["log_dir"] = None
+        if "log_root" in training:
+            training["log_root"] = None
     fm = clean.get("flashmimic")
     if isinstance(fm, dict):
         for path_key in ("source_core_index", "clip_blacklist_path", "data_root"):

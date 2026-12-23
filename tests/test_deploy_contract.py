@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
+import subprocess
 import sys
 
 import numpy as np
+import pytest
 import torch
+import yaml
 
 DEPLOY_DIR = Path(__file__).resolve().parents[1] / "deploy"
 if str(DEPLOY_DIR) not in sys.path:
@@ -319,3 +323,239 @@ def test_onnx_static_export_and_gate1_parity(tmp_path: Path) -> None:
     dec_parity = _verify_onnx_parity(dec_mod, dec_onnx, num_samples=16, multi_output=True)
     assert dec_parity["gate1_random_pass"] is True
     assert dec_parity["max_abs_err"]["q_target_sdk"] < 1e-5
+
+
+def test_sim2sim_truthful_safety_reporting_and_strict_yaml_booleans(tmp_path: Path) -> None:
+    """Verify sim2sim rejects quoted YAML booleans & contradictory flags, and reports executed safety passes truthfully."""
+    from flashmimic.assets.scene import resolve_g1_mesh_dir
+    from flashmimic.cli import export as cli_export
+    from flashmimic.config import load_config
+    from flashmimic.robots import G1
+
+    # 1. Strict YAML boolean enforcement: quoted "false" / "true" MUST fail in a zero-trust subprocess.
+    template_yaml = DEPLOY_DIR / "unitree_rl_lab/config/deploy_flashmimic_template.yaml"
+    quoted_doc = yaml.safe_load(template_yaml.read_text(encoding="utf-8"))
+    quoted_doc["flashmimic_decoder"]["safety"]["enable_joint_limit_clamp"] = "false"
+    quoted_doc["flashmimic_decoder"]["safety"]["enable_torque_guard"] = "false"
+    quoted_doc["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] = "false"
+    quoted_path = tmp_path / "deploy_quoted_false.yaml"
+    quoted_path.write_text(yaml.safe_dump(quoted_doc, sort_keys=False), encoding="utf-8")
+
+    probe_bool = (
+        f"import sys; from pathlib import Path; sys.path.insert(0, {str(DEPLOY_DIR)!r}); "
+        "import sim2sim_mujoco as s; "
+        f"p = Path({str(quoted_path)!r}); "
+        "failed = 0\n"
+        "try:\n"
+        "    s._load_decoder_from_deploy_yaml(p)\n"
+        "except ValueError as e:\n"
+        "    assert 'strict YAML boolean' in str(e); failed += 1\n"
+        "try:\n"
+        "    s.make_guarded_decoder_config(s.ActionDecoderConfig(), deploy_yaml=p)\n"
+        "except ValueError as e:\n"
+        "    assert 'strict YAML boolean' in str(e); failed += 1\n"
+        "assert failed == 2, f'Expected both loaders to reject quoted booleans, got {failed}'\n"
+        "print('STRICT_BOOL_OK')\n"
+    )
+    sub_bool = subprocess.run([sys.executable, "-c", probe_bool], capture_output=True, text=True, check=False)
+    assert sub_bool.returncode == 0 and "STRICT_BOOL_OK" in sub_bool.stdout, sub_bool.stderr
+
+    # 2. Export a real diagnostic ONNX policy + deploy.yaml with all three safety booleans False.
+    torch.manual_seed(77)
+    actor = build_resrms_actor(
+        obs_dim=ACTOR_OBS_DIM,
+        action_dim=29,
+        device="cpu",
+        goal_dim=730,
+        hidden_dim=64,
+        num_blocks=1,
+        hyperspherical_norm=True,
+    ).eval()
+    cfg = load_config("configs/g1_default.yaml")
+    cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=730, hidden_dim=64, num_blocks=1, hyperspherical_norm=True
+    )
+    ckpt_path = tmp_path / "diag_actor.pt"
+    torch.save(
+        {
+            "schema": "flashmimic.actor-pack.v1",
+            "actor": actor.state_dict(),
+            "obs_normalizer": {
+                "_mean": torch.zeros(1, ACTOR_OBS_DIM, dtype=torch.float32),
+                "_std": torch.ones(1, ACTOR_OBS_DIM, dtype=torch.float32),
+                "count": torch.tensor(10, dtype=torch.int64),
+            },
+            "actor_semantics": {
+                "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+                "kwargs": {"goal_dim": 730, "hidden_dim": 64, "num_blocks": 1, "hyperspherical_norm": True},
+                "obs_dim": G1.actor_dim,
+                "action_dim": G1.dof,
+            },
+            "portable_run_config": {"config": cfg},
+        },
+        ckpt_path,
+    )
+    bundle_dir = tmp_path / "bundle"
+    assert cli_export.main(
+        ["--checkpoint", str(ckpt_path), "--output-dir", str(bundle_dir), "--verify-samples", "2"]
+    ) == 0
+
+    dep_yaml_path = bundle_dir / "params/deploy.yaml"
+    dep_doc = yaml.safe_load(dep_yaml_path.read_text(encoding="utf-8"))
+    dep_doc["flashmimic_decoder"]["safety"]["enable_joint_limit_clamp"] = False
+    dep_doc["flashmimic_decoder"]["safety"]["enable_torque_guard"] = False
+    dep_doc["flashmimic_decoder"]["safety"]["use_hw_88nm_hip_pitch_limit"] = False
+    dep_yaml_path.write_text(yaml.safe_dump(dep_doc, sort_keys=False), encoding="utf-8")
+    from flashmimic.utils import sha256_file
+
+    report_path = bundle_dir / "export_report.json"
+    report_doc = json.loads(report_path.read_text(encoding="utf-8"))
+    report_doc["deploy_yaml"]["sha256"] = sha256_file(dep_yaml_path)
+    report_path.write_text(json.dumps(report_doc, indent=2) + "\n", encoding="utf-8")
+
+    # 3. Build a 120-frame stand motion pack matching the policy's lookahead contract.
+    motion_dir = tmp_path / "motions"
+    motion_dir.mkdir(parents=True)
+    t_len = 120
+    q_pol = np.repeat(SONIC_DEFAULT_JOINT_POS_SDK[POLICY_TO_JOINT_ARR][None, :], t_len, axis=0).astype(np.float32)
+    dq_pol = np.zeros((t_len, 29), dtype=np.float32)
+    quat_wxyz = np.repeat(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), t_len, axis=0)
+    goal_vec = np.zeros((t_len, 730), dtype=np.float32)
+    write_motion_pack_bin(
+        motion_dir / "stand.bin",
+        q_ref_policy=q_pol,
+        dq_ref_policy=dq_pol,
+        root_quat_ref_wxyz=quat_wxyz,
+        goal_vec=goal_vec,
+        fps=50.0,
+        safe_lead_in_frames=50,
+    )
+    q_sdk = np.repeat(SONIC_DEFAULT_JOINT_POS_SDK[None, :], t_len, axis=0).astype(np.float32)
+    np.savez(
+        motion_dir / "stand.npz",
+        fps=np.array([50.0], dtype=np.float32),
+        future_frame_offsets=np.array([1, 2, 3, 5, 8, 12, 18, 26, 37, 50], dtype=np.int32),
+        root_pos_ref=np.repeat(np.array([[0.0, 0.0, 0.793]], dtype=np.float32), t_len, axis=0),
+        root_quat_ref=quat_wxyz,
+        root_lin_vel_ref=np.zeros((t_len, 3), dtype=np.float32),
+        root_ang_vel_ref=np.zeros((t_len, 3), dtype=np.float32),
+        q_ref_sdk=q_sdk,
+        dq_ref_sdk=np.zeros((t_len, 29), dtype=np.float32),
+    )
+    (motion_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "future_frame_offsets": [1, 2, 3, 5, 8, 12, 18, 26, 37, 50],
+                "clips": [
+                    {
+                        "name": "stand",
+                        "bin_file": "stand.bin",
+                        "npz_file": "stand.npz",
+                        "bin_sha256": sha256_file(motion_dir / "stand.bin"),
+                        "npz_sha256": sha256_file(motion_dir / "stand.npz"),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        mesh_dir = resolve_g1_mesh_dir()
+    except Exception:
+        pytest.skip("G1 STL meshes unavailable locally for real CPU MuJoCo Sim2Sim test")
+
+    # 4. Contradictory CLI flags MUST be rejected with non-zero exit code 2.
+    for bad_mode in ("configured-only", "raw-only"):
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "flashmimic.cli.sim2sim",
+                "--policy-dir",
+                str(bundle_dir),
+                "--motion-dir",
+                str(motion_dir),
+                "--mesh-dir",
+                str(mesh_dir),
+                "--output-dir",
+                str(tmp_path / f"bad_{bad_mode}"),
+                "--safety-guard-mode",
+                bad_mode,
+                "--force-safety-regression",
+                "--latency-iters",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc_bad.returncode == 2, f"Expected exit 2 for {bad_mode} + --force-safety-regression"
+
+    # 5. Real CPU MuJoCo Sim2Sim across both, configured-only, guarded-only, and raw-only reports truthfully.
+    for mode in ("both", "configured-only", "guarded-only", "raw-only"):
+        out_dir = tmp_path / f"sim_{mode}"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "flashmimic.cli.sim2sim",
+                "--policy-dir",
+                str(bundle_dir),
+                "--motion-dir",
+                str(motion_dir),
+                "--mesh-dir",
+                str(mesh_dir),
+                "--output-dir",
+                str(out_dir),
+                "--safety-guard-mode",
+                mode,
+                "--push-clip",
+                "stand",
+                "--latency-iters",
+                "5",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode in (0, 1), f"Unexpected sim2sim error in {mode}: {proc.stderr}"
+        results_json = out_dir / "sim2sim_results.json"
+        assert results_json.is_file(), f"sim2sim did not write results in {mode}:\n{proc.stdout}\n{proc.stderr}"
+        res = json.loads(results_json.read_text(encoding="utf-8"))
+        assert res["configured_deploy_yaml_safety"] == {
+            "enable_joint_limit_clamp": False,
+            "enable_torque_guard": False,
+            "use_hw_88nm_hip_pitch_limit": False,
+        }
+        if mode == "raw-only":
+            assert res["gate3_safety_guard_status"] == "skipped"
+            assert res["gate3_safety_guard_all_pass"] is None
+            assert res["verified_safety_pass_profile"] is None
+            assert res["safety_guard_clips"] == []
+        elif mode == "guarded-only":
+            assert res["gate3_safety_guard_status"] == "executed"
+            assert isinstance(res["gate3_safety_guard_all_pass"], bool)
+            assert res["verified_safety_pass_profile"] == {
+                "enable_joint_limit_clamp": True,
+                "enable_torque_guard": True,
+                "use_hw_88nm_hip_pitch_limit": True,
+                "forced_regression_override": True,
+                "mode": "guarded-only",
+            }
+            assert len(res["safety_guard_clips"]) == 1
+            assert res["safety_guard_clips"][0]["safety_guards_enabled"] is True
+            assert res["safety_guard_clips"][0]["use_hw_88nm_hip_pitch_limit"] is True
+        else:
+            assert res["gate3_safety_guard_status"] == "executed"
+            assert isinstance(res["gate3_safety_guard_all_pass"], bool)
+            assert res["verified_safety_pass_profile"] == {
+                "enable_joint_limit_clamp": False,
+                "enable_torque_guard": False,
+                "use_hw_88nm_hip_pitch_limit": False,
+                "forced_regression_override": False,
+                "mode": mode,
+            }
+            assert len(res["safety_guard_clips"]) == 1
+            assert res["safety_guard_clips"][0]["safety_guards_enabled"] is False
+            assert res["safety_guard_clips"][0]["use_hw_88nm_hip_pitch_limit"] is False

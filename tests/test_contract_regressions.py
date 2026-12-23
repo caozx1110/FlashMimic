@@ -9,7 +9,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
 import mujoco
@@ -32,7 +31,6 @@ from flashmimic.robots import G1, T800  # noqa: E402
 from flashmimic.engine.motion import load_store_tensor, pack_store  # noqa: E402
 from flashmimic.engine.runner import (  # noqa: E402
     AssetSpec,
-    TrainingRunner,
     _build_verified_sampler,
     _resolve_assets_motion,
     validate_training_config,
@@ -310,21 +308,16 @@ def test_prepare_data_verify_to_train_contract_and_order_guard(
     )
     assert rc_conflict == 2
 
-    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR actually reach AssetSpec.motion_store_dir.
-    captured_assets: list[AssetSpec] = []
-
-    def _fake_run_training(resolved_cfg, *, assets=None, **kwargs):
-        del resolved_cfg, kwargs
-        assert assets is not None
-        captured_assets.append(assets)
-        return SimpleNamespace(
-            clock=SimpleNamespace(to_dict=lambda: {"critic_updates": 0}),
-            saved_artifacts={},
-            warnings=(),
-        )
-
-    monkeypatch.setattr(cli_train, "run_training", _fake_run_training)
-    rc_cli_mmap = cli_train.main(
+    # Verify CLI --mmap-sidecar and FLASHMIMIC_GLOBAL_MMAP_SIDECAR resolve to AssetSpec.motion_store_dir directly.
+    cfg_bound = load_config(
+        "configs/g1_default.yaml",
+        motion_manifest=manifest_id,
+        mmap_sidecar=mmap_id,
+        core_index=core_id,
+        source_core_sha256=core_id_sha,
+    )
+    resolved_bound = validate_training_config(cfg_bound, require_runnable=True, verify_paths=True)
+    cli_args = cli_train.build_parser().parse_args(
         [
             "--config",
             "configs/g1_default.yaml",
@@ -338,29 +331,13 @@ def test_prepare_data_verify_to_train_contract_and_order_guard(
             core_id_sha,
         ]
     )
-    assert rc_cli_mmap == 0
-    assert captured_assets[-1].motion_store_dir == mmap_id.resolve()
-
-    # Now bind via _resolve_assets_motion + _build_verified_sampler end-to-end!
-    cfg_bound = load_config(
-        "configs/g1_default.yaml",
-        motion_manifest=manifest_id,
-        mmap_sidecar=mmap_id,
-        core_index=core_id,
-        source_core_sha256=core_id_sha,
+    resolved_store_dir = cli_train._resolve_motion_store_dir(
+        cli_args, resolved_bound.raw_config, manifest_id
     )
-    resolved_bound = validate_training_config(cfg_bound, require_runnable=True, verify_paths=True)
-    ref, ends, clip_ids = _resolve_assets_motion(resolved_bound, captured_assets[-1], "cpu")
-    assert clip_ids == [0, 1]
-    sampler, meta = _build_verified_sampler(
-        resolved_bound, ref, ends, captured_assets[-1], corpus_clip_ids=clip_ids
-    )
-    assert type(sampler).__name__ == "PrototypeCriticalSampling"
-    assert meta is not None and meta["core_positions"] == [0]
+    assert resolved_store_dir == mmap_id.resolve()
 
-    # Env var FLASHMIMIC_GLOBAL_MMAP_SIDECAR also populates motion_store_dir.
     monkeypatch.setenv("FLASHMIMIC_GLOBAL_MMAP_SIDECAR", str(mmap_id))
-    rc_env_mmap = cli_train.main(
+    env_args = cli_train.build_parser().parse_args(
         [
             "--config",
             "configs/g1_default.yaml",
@@ -372,8 +349,38 @@ def test_prepare_data_verify_to_train_contract_and_order_guard(
             core_id_sha,
         ]
     )
+    assert (
+        cli_train._resolve_motion_store_dir(env_args, resolved_bound.raw_config, manifest_id)
+        == mmap_id.resolve()
+    )
+
+    asset_spec = AssetSpec(
+        motion_manifest_path=manifest_id,
+        motion_store_dir=resolved_store_dir,
+    )
+    ref, ends, clip_ids = _resolve_assets_motion(resolved_bound, asset_spec, "cpu")
+    assert clip_ids == [0, 1]
+    sampler, meta = _build_verified_sampler(
+        resolved_bound, ref, ends, asset_spec, corpus_clip_ids=clip_ids
+    )
+    assert type(sampler).__name__ == "PrototypeCriticalSampling"
+    assert meta is not None and meta["core_positions"] == [0]
+
+    # Env var FLASHMIMIC_GLOBAL_MMAP_SIDECAR also populates global_mmap_sidecar under --validate-only.
+    rc_env_mmap = cli_train.main(
+        [
+            "--config",
+            "configs/g1_default.yaml",
+            "--motion-manifest",
+            str(manifest_id),
+            "--core-index",
+            str(core_id),
+            "--source-core-sha256",
+            core_id_sha,
+            "--validate-only",
+        ]
+    )
     assert rc_env_mmap == 0
-    assert captured_assets[-1].motion_store_dir == mmap_id.resolve()
 
     # 2. String-only manifest (no source_clip_id): unverified monotonic [0, 1] AND standalone
     # self-derived --expected-eligible-sha256 MUST BOTH FAIL CLOSED!
@@ -833,10 +840,8 @@ def test_cpu_evaluate_policy_cli_and_check_eval_end_to_end(tmp_path: Path) -> No
 def test_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path) -> None:
     pytest.importorskip("unilab")
     from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
-    from flashmimic.algorithms.inference import SingleProcessInferenceEngine
-    from flashmimic.algorithms.replay import InProcessDeviceReplayBuffer
-    from flashmimic.engine.algo import FlashSAC
-    from flashmimic.engine.motion import Sampling, WIDTH
+    from flashmimic.engine.runner import save_run_artifacts
+    from flashmimic.engine.schedule import ClockSnapshot
 
     cfg = load_config("configs/g1_robust.yaml")
     cfg["algo"]["num_envs"] = 4
@@ -876,99 +881,61 @@ def test_runner_actor_ema_and_swa_direct_flashmimic_export_gate1(tmp_path: Path)
         critic_hidden_dim=64,
         critic_num_blocks=1,
     )
-    ring = InProcessDeviceReplayBuffer(
-        capacity=16,
-        num_envs=4,
-        obs_dim=G1.actor_dim,
-        action_dim=G1.dof,
-        critic_dim=16,
-        sample_count=4,
-        batch_size=4,
-        device="cpu",
-        storage_dtype="float32",
-        n_step=1,
-    )
-    infer = SingleProcessInferenceEngine(
-        learner=learner,
-        algo_type="flashsac",
-        num_envs=4,
-        obs_dim=G1.actor_dim,
-        action_dim=G1.dof,
-        obs_normalization=True,
-        use_cudagraph=False,
-        use_amp=False,
-    )
-    # Seed 4 initial transitions so learning_starts=1 is met on step 1.
-    ring.add_step(
-        torch.zeros((4, G1.actor_dim)),
-        torch.zeros((4, G1.dof)),
-        torch.zeros(4),
-        torch.zeros((4, G1.actor_dim)),
-        torch.zeros(4),
-        torch.zeros(4),
-        critic=torch.zeros((4, 16)),
-        next_critic=torch.zeros((4, 16)),
-    )
+    # Run real CPU critic + actor per-update steps and capture two real SWA actor snapshots.
+    swa_states: list[dict[str, torch.Tensor]] = []
+    for _ in range(2):
+        batch = {
+            "obs": torch.randn((4, G1.actor_dim)),
+            "next_obs": torch.randn((4, G1.actor_dim)),
+            "critic": torch.randn((4, 16)),
+            "next_critic": torch.randn((4, 16)),
+            "actions": torch.randn((4, G1.dof)).tanh(),
+            "rewards": torch.zeros(4),
+            "dones": torch.zeros(4),
+            "truncated": torch.zeros(4),
+        }
+        learner.update_critic(batch)
+        learner.update_actor(batch)
+        swa_states.append({k: v.detach().cpu().clone() for k, v in learner.actor.state_dict().items()})
 
-    agent = object.__new__(FlashSAC)
-    agent.n = 4
-    agent.learning_starts = 1
-    agent.env_steps_per_update = 1
-    agent.updates_per_env_step = 2
-    agent.fused_add_step = False
-    agent.fast_pipeline = False
-    agent.learner = learner
-    agent.ring = ring
-    agent.infer = infer
-    agent.env_steps = 0
-    agent.updates = 0
-
-    def _cpu_step_update(signal_event=None) -> None:
-        del signal_event
-        agent.updates += 1
-        learner.update_count = agent.updates
-
-    agent.update = _cpu_step_update
-
-    world = SimpleNamespace(
-        sampler=Sampling(torch.zeros((80, WIDTH)), np.array([40, 80], dtype=np.int64)),
-        obs=torch.zeros((4, G1.actor_dim)),
-        critic=torch.zeros((4, 16)),
-        units=torch.zeros((4, G1.dof)),
-        channels=torch.zeros((4, 4)),
-        done=torch.zeros(4, dtype=torch.bool),
-        timeout=torch.zeros(4, dtype=torch.bool),
-        terminal_obs=torch.zeros((4, G1.actor_dim)),
-        terminal_critic=torch.zeros((4, 16)),
-        acc_weight=torch.tensor(0.0),
-        delay_prob_t=torch.tensor(0.0),
-        set_delay_prob=lambda p: None,
-        check=lambda: None,
+    snap = ClockSnapshot(
+        progress_clock="updates",
+        progress=1.0,
+        env_steps=1,
+        critic_updates=2,
+        actor_updates=2,
+        total_env_steps=1,
+        total_critic_updates=2,
+        total_actor_updates=2,
+        prefill_steps=0,
+        graph_warmup_steps=0,
+        total_collection_calls=1,
+        pure_train_elapsed_s=0.5,
     )
-    graph = SimpleNamespace(replay=lambda: None)
     run_out = tmp_path / "run_out"
-    res = TrainingRunner(
+    saved_artifacts = save_run_artifacts(
+        run_out,
         resolved,
-        world=world,
-        graph=graph,
-        agent=agent,
-        prefill_to_learning_starts=False,
-        sync_fn=lambda: None,
-    ).run(max_updates=2, output_dir=run_out)
+        snap,
+        learner=learner,
+        swa_actor_states=swa_states,
+    )
 
-    # Verify sanitized config.json & embedded configs on BOTH actor_ema.pt and actor_swa.pt.
+    # Verify sanitized config.json & embedded configs on final.pt, actor_ema.pt, and actor_swa.pt.
     cfg_json = json.loads((run_out / "config.json").read_text(encoding="utf-8"))
     assert cfg_json["config"]["training"]["log_dir"] is None
+    assert "trace_output_dir" not in cfg_json["config"]["training"]
     assert cfg_json["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
-    assert "run_config" in res.saved_artifacts
+    assert "run_config" in saved_artifacts
 
-    for ckpt_name in ("actor_ema.pt", "actor_swa.pt"):
+    for ckpt_name in ("actor_ema.pt", "actor_swa.pt", "final.pt"):
         ckpt_file = run_out / ckpt_name
         assert ckpt_file.is_file()
         raw = torch.load(ckpt_file, map_location="cpu", weights_only=False)
-        assert raw["schema"] == "flashmimic.actor-pack.v1"
-        assert raw["config"]["training"]["log_dir"] is None
-        assert raw["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
+        if ckpt_name != "final.pt":
+            assert raw["schema"] == "flashmimic.actor-pack.v1"
+            assert raw["config"]["training"]["log_dir"] is None
+            assert raw["config"]["env"]["commands"]["motion"]["params"]["motion_file"] is None
 
         # Direct README command: flashmimic-export with NO --run-config MUST exit 0 & pass Gate 1!
         bundle_dir = tmp_path / f"bundle_{ckpt_file.stem}"

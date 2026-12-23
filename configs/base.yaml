@@ -240,7 +240,7 @@ training:
   task_name: FlashMimicDirectG1Tracking
   sim_backend: mjwarp
   use_amp: true
-  log_dir: runs/g1_default
+  log_dir: null
   log_root: null
   log_interval: 20
   replay_storage_dtype: float16
@@ -408,17 +408,14 @@ env:
           func: sonic_base_ang_vel
           params: {command_name: motion}
           history_length: 10
-          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.2, n_max: 0.2}
         joint_pos:
           func: sonic_joint_pos_rel
           params: {command_name: motion}
           history_length: 10
-          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.01, n_max: 0.01}
         joint_vel:
           func: sonic_joint_vel_rel
           params: {command_name: motion}
           history_length: 10
-          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.5, n_max: 0.5}
         actions:
           func: sonic_last_action
           history_length: 10
@@ -426,12 +423,10 @@ env:
           func: sonic_projected_gravity
           params: {command_name: motion}
           history_length: 10
-          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
         root_rotation:
           func: supermimic_root_relative_rotation
           params: {command_name: motion}
           history_length: 10
-          noise: {_target_: unilab.managers._noise.UniformNoiseCfg, n_min: -0.05, n_max: 0.05}
         reference_joint_pos:
           func: supermimic_reference_joint_pos
           params: {command_name: motion}
@@ -631,27 +626,27 @@ env:
 
 reward:
   motion_global_root_pos:
-    func: unilab.tasks.motion_tracking.common.manager_terms.motion_global_anchor_position_error_exp
+    func: motion_global_anchor_position_error_exp
     weight: 1.0
     params: {command_name: motion, std: 0.3}
   motion_global_root_ori:
-    func: unilab.tasks.motion_tracking.common.manager_terms.motion_global_anchor_orientation_error_exp
+    func: motion_global_anchor_orientation_error_exp
     weight: 1.0
     params: {command_name: motion, std: 0.4}
   motion_body_pos:
-    func: unilab.tasks.motion_tracking.common.manager_terms.MotionRelativeBodyPositionErrorExp
+    func: motion_relative_body_position_error_exp
     weight: 1.0
     params: {command_name: motion, std: 0.3}
   motion_body_ori:
-    func: unilab.tasks.motion_tracking.common.manager_terms.MotionRelativeBodyOrientationErrorExp
+    func: motion_relative_body_orientation_error_exp
     weight: 1.0
     params: {command_name: motion, std: 0.4}
   motion_body_lin_vel:
-    func: unilab.tasks.motion_tracking.common.manager_terms.MotionGlobalBodyLinearVelocityErrorExp
+    func: motion_global_body_linear_velocity_error_exp
     weight: 1.0
     params: {command_name: motion, std: 1.0}
   motion_body_ang_vel:
-    func: unilab.tasks.motion_tracking.common.manager_terms.MotionGlobalBodyAngularVelocityErrorExp
+    func: motion_global_body_angular_velocity_error_exp
     weight: 1.0
     params: {command_name: motion, std: 3.14}
   tracking_vr_5point:
@@ -675,7 +670,6 @@ reward:
     weight: -2.5e-06
     params:
       asset_cfg:
-        _target_: unilab.managers.SceneEntityCfg
         name: robot
         joint_names:
           - left_ankle_pitch_joint
@@ -725,7 +719,6 @@ reward:
     params:
       soft_limit_factor: 0.9
       asset_cfg:
-        _target_: unilab.managers.SceneEntityCfg
         name: robot
         joint_names: ".*"
       reference_aware: true

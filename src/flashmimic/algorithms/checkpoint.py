@@ -178,20 +178,41 @@ def _build_obs_normalizer(
 
     _check_finite_state(norm_sd, "obs_normalizer")
     mean = norm_sd["_mean"]
-    if int(mean.numel()) != int(obs_dim):
+    if (
+        not isinstance(mean, torch.Tensor)
+        or not mean.is_floating_point()
+        or tuple(mean.shape) not in ((int(obs_dim),), (1, int(obs_dim)))
+    ):
         raise ValueError(
-            f"obs_normalizer._mean dimension ({int(mean.numel())}) != actor obs_dim ({obs_dim})"
+            f"obs_normalizer._mean must have shape ({obs_dim},) or (1, {obs_dim}), "
+            f"got {tuple(mean.shape) if isinstance(mean, torch.Tensor) else type(mean).__name__}"
         )
     std = norm_sd.get("_std")
     if std is None:
         var = norm_sd.get("_var")
         if var is None:
             raise ValueError("obs_normalizer state is missing both '_std' and '_var'")
+        if (
+            not isinstance(var, torch.Tensor)
+            or not var.is_floating_point()
+            or tuple(var.shape) not in ((int(obs_dim),), (1, int(obs_dim)))
+        ):
+            raise ValueError(
+                f"obs_normalizer._var must have shape ({obs_dim},) or (1, {obs_dim}), "
+                f"got {tuple(var.shape) if isinstance(var, torch.Tensor) else type(var).__name__}"
+            )
         std = torch.sqrt(var.clamp_min(0.0))
-    if int(std.numel()) != int(obs_dim):
+    if (
+        not isinstance(std, torch.Tensor)
+        or not std.is_floating_point()
+        or tuple(std.shape) not in ((int(obs_dim),), (1, int(obs_dim)))
+    ):
         raise ValueError(
-            f"obs_normalizer._std dimension ({int(std.numel())}) != actor obs_dim ({obs_dim})"
+            f"obs_normalizer._std must have shape ({obs_dim},) or (1, {obs_dim}), "
+            f"got {tuple(std.shape) if isinstance(std, torch.Tensor) else type(std).__name__}"
         )
+    if bool((std < 0.0).any()):
+        raise ValueError("obs_normalizer._std contains negative values")
     eps = float(cfg.get("algo", {}).get("obs_norm_eps", 1e-2))
     obs_norm = FrozenObsNormalizer(mean=mean, std=std, eps=eps).to(device=device)
     obs_norm.eval()
@@ -204,24 +225,59 @@ def _validate_semantics_against_config(
     semantics: Mapping[str, Any],
     cfg: Mapping[str, Any],
 ) -> None:
+    validate_canonical_identifiers(cfg)
+    sem_builder_raw = semantics.get("builder")
+    if not isinstance(sem_builder_raw, str) or not sem_builder_raw.strip():
+        raise ValueError(f"Checkpoint actor_semantics is missing canonical 'builder': {dict(semantics)}")
+    builder = resolve_actor_builder(sem_builder_raw)
+    sig = inspect.signature(builder)
+
+    exp_obs_dim, exp_act_dim = _expected_actor_dims(cfg)
+    if "obs_dim" in semantics:
+        raw_obs = semantics["obs_dim"]
+        if isinstance(raw_obs, bool) or not isinstance(raw_obs, int) or int(raw_obs) != exp_obs_dim:
+            raise ValueError(
+                f"Checkpoint actor_semantics.obs_dim={raw_obs!r} does not match "
+                f"config robot {from_cfg(cfg).name!r} expected obs_dim={exp_obs_dim}"
+            )
+    if "action_dim" in semantics:
+        raw_act = semantics["action_dim"]
+        if isinstance(raw_act, bool) or not isinstance(raw_act, int) or int(raw_act) != exp_act_dim:
+            raise ValueError(
+                f"Checkpoint actor_semantics.action_dim={raw_act!r} does not match "
+                f"config robot {from_cfg(cfg).name!r} expected action_dim={exp_act_dim}"
+            )
+
+    def _effective_structural_kwargs(kw: Mapping[str, Any] | None) -> dict[str, Any]:
+        eff: dict[str, Any] = {}
+        mapping = kw if isinstance(kw, Mapping) else {}
+        for key in _STRUCTURAL_ACTOR_KEYS:
+            if key in mapping and mapping[key] is not None:
+                eff[key] = mapping[key]
+            elif key in sig.parameters and sig.parameters[key].default is not inspect.Parameter.empty:
+                eff[key] = sig.parameters[key].default
+        return eff
+
     actor_cfg = cfg.get("algo", {}).get("algo_params", {}).get("actor_config")
     if isinstance(actor_cfg, Mapping):
         cfg_builder = actor_cfg.get("builder")
         if cfg_builder is not None:
             resolve_actor_builder(str(cfg_builder))
-            if str(cfg_builder).strip() != str(semantics["builder"]).strip():
+            if str(cfg_builder).strip() != str(sem_builder_raw).strip():
                 raise ValueError(
-                    f"Checkpoint actor builder ({semantics['builder']!r}) disagrees with "
+                    f"Checkpoint actor builder ({sem_builder_raw!r}) disagrees with "
                     f"config actor_config.builder ({cfg_builder!r})"
                 )
         cfg_kw = actor_cfg.get("kwargs")
         sem_kw = semantics.get("kwargs")
-        if isinstance(cfg_kw, Mapping) and isinstance(sem_kw, Mapping):
+        if isinstance(cfg_kw, Mapping):
+            eff_cfg = _effective_structural_kwargs(cfg_kw)
+            eff_sem = _effective_structural_kwargs(sem_kw if isinstance(sem_kw, Mapping) else {})
             for key in _STRUCTURAL_ACTOR_KEYS:
-                if key in cfg_kw and key in sem_kw and cfg_kw[key] != sem_kw[key]:
+                if key in eff_cfg and key in eff_sem and eff_cfg[key] != eff_sem[key]:
                     raise ValueError(
-                        f"Checkpoint actor_semantics.kwargs.{key}={sem_kw[key]!r} disagrees with "
-                        f"config actor_config.kwargs.{key}={cfg_kw[key]!r}"
+                        f"Checkpoint effective actor_semantics.kwargs.{key}={eff_sem[key]!r} disagrees with "
+                        f"config effective actor_config.kwargs.{key}={eff_cfg[key]!r}"
                     )
 
 
@@ -300,8 +356,10 @@ def load_actor_checkpoint(
         "checkpoint_sha256": sha256_file(ckpt_path),
         "source_kind": "full_learner_checkpoint" if is_full_learner else "portable_actor_pack",
         "schema": raw.get("schema"),
+        "run_id": raw.get("run_id"),
         "variant": raw.get("variant"),
         "seed": raw.get("seed"),
+        "window": raw.get("window"),
         "method": resolved_method,
         "update_count": raw.get("update_count"),
         "actor_semantics": semantics,

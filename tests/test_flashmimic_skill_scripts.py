@@ -344,7 +344,7 @@ def test_check_contract_config_aligned_with_runner_and_counterexamples(tmp_path:
     from flashmimic.robots import G1
 
     runnable_good = {
-        "training": {"use_amp": True},
+        "training": {"use_amp": True, "log_dir": "runs/test_runnable"},
         "flashmimic": {
             "robot": "g1_29dof",
             "progress_clock": "updates",

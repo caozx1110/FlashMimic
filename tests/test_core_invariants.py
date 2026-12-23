@@ -720,13 +720,27 @@ def test_python_deploy_safety_defaults_disjoint_fault_and_onnx_all_outputs(tmp_p
 # ---------------------------------------------------------------------------
 
 def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_path: Path) -> None:
+    from flashmimic.robots import G1
+
     torch.manual_seed(11)
     a1 = build_resrms_actor(
-        obs_dim=96, action_dim=12, device="cpu", goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        device="cpu",
+        goal_dim=G1.goal_dim,
+        hidden_dim=64,
+        num_blocks=2,
+        hyperspherical_norm=True,
     )
     torch.manual_seed(29)
     a2 = build_resrms_actor(
-        obs_dim=96, action_dim=12, device="cpu", goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        device="cpu",
+        goal_dim=G1.goal_dim,
+        hidden_dim=64,
+        num_blocks=2,
+        hyperspherical_norm=True,
     )
 
     # Raw arithmetic average without re-projection shrinks UnitLinear row norms strictly < 1.0.
@@ -749,18 +763,18 @@ def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_
     # and when embedded config is missing.
     base_cfg = load_config("configs/g1_default.yaml")
     base_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
-        goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
     )
     obs_norm_sd = {
-        "_mean": torch.zeros(1, 96, dtype=torch.float32),
-        "_std": torch.ones(1, 96, dtype=torch.float32),
+        "_mean": torch.zeros(1, G1.actor_dim, dtype=torch.float32),
+        "_std": torch.ones(1, G1.actor_dim, dtype=torch.float32),
         "count": torch.tensor(100, dtype=torch.int64),
     }
     semantics = {
         "builder": "flashmimic.algorithms.actors:build_resrms_actor",
-        "kwargs": {"goal_dim": 32, "hidden_dim": 64, "num_blocks": 2, "hyperspherical_norm": True},
-        "obs_dim": 96,
-        "action_dim": 12,
+        "kwargs": {"goal_dim": G1.goal_dim, "hidden_dim": 64, "num_blocks": 2, "hyperspherical_norm": True},
+        "obs_dim": G1.actor_dim,
+        "action_dim": G1.dof,
     }
     raw_ckpt = tmp_path / "raw_learner.pt"
     torch.save(
@@ -775,7 +789,7 @@ def test_swa_hyperspherical_reprojection_and_checkpoint_labels_and_obs_norm(tmp_
         raw_ckpt,
     )
     loaded_raw = load_actor_checkpoint(raw_ckpt, device="cpu")
-    assert loaded_raw.deterministic_action(torch.zeros(2, 96)).shape == (2, 12)
+    assert loaded_raw.deterministic_action(torch.zeros(2, G1.actor_dim)).shape == (2, G1.dof)
 
     missing_norm_ckpt = tmp_path / "missing_norm.pt"
     torch.save(

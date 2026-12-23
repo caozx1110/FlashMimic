@@ -249,6 +249,28 @@ private:
 // Choosing N >= ceil(pi * max_dq / (2 * max_vel_rad_s * step_dt)) guarantees both <= max_vel_rad_s.
 // Fails closed (returns 0u) when any pose endpoint or timing/velocity parameter is non-finite or invalid.
 constexpr uint32_t kMaxLeadInSteps = 60000u;
+constexpr float kExpectedControlDtS = 0.02f;
+constexpr float kControlDtToleranceS = 1e-4f;
+constexpr int64_t kMaxStepDtNs = 1000000000LL;  // 1.0 s hard upper bound
+
+// Validate the 50 Hz control timestep and convert to a strictly positive integer
+// nanosecond count without float-to-int64 overflow UB. Returns 0 on invalid input.
+inline int64_t validate_step_dt_ns(float step_dt)
+{
+    if (!std::isfinite(step_dt) || step_dt <= 0.0f) {
+        return 0;
+    }
+    const double dt_s = static_cast<double>(step_dt);
+    if (std::fabs(dt_s - static_cast<double>(kExpectedControlDtS)) >
+        static_cast<double>(kControlDtToleranceS)) {
+        return 0;
+    }
+    const double ns_d = std::round(dt_s * 1e9);
+    if (!std::isfinite(ns_d) || ns_d < 1.0 || ns_d > static_cast<double>(kMaxStepDtNs)) {
+        return 0;
+    }
+    return static_cast<int64_t>(ns_d);
+}
 
 inline uint32_t compute_safe_lead_in_steps(
     const std::array<float, kNumJoints>& q_start_sdk,

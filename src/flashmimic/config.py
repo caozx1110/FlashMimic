@@ -12,13 +12,14 @@ from typing import Any
 
 import yaml
 
-from flashmimic.engine.runner import (
+from flashmimic.config_schema import (
     ALLOWED_ACTION_JOINT_POS_KEYS,
     ALLOWED_ALGO_KEYS,
     ALLOWED_ALGO_PARAMS_KEYS,
     ALLOWED_ENGINE_NAMES,
     ALLOWED_ENV_KEYS,
     ALLOWED_FLASHMIMIC_KEYS,
+    ALLOWED_RUNTIME_KEYS,
     ALLOWED_SINGLE_PROCESS_KEYS,
     ALLOWED_SUB_KEYS,
     ALLOWED_TOP_LEVEL_KEYS,
@@ -28,6 +29,8 @@ from flashmimic.engine.runner import (
     CANONICAL_SCENE_URI,
     CANONICAL_TASK_NAMES,
     VALID_TRITON_N_STEPS,
+    check_explicit_motion_param_conflicts,
+    validate_dotted_targets,
 )
 from flashmimic.engine.schedule import TrainingScheduleConfig
 from flashmimic.tasks.constants import GROUND_GEOM_NAMES, GROUND_SUPPORT_BODY_NAMES
@@ -151,19 +154,7 @@ def validate_canonical_identifiers(cfg: Mapping[str, Any]) -> None:
                 f"Triton replay requires n_step in {sorted(VALID_TRITON_N_STEPS)}"
             )
 
-    def _check_targets(obj: Any, path: str = "") -> None:
-        if isinstance(obj, Mapping):
-            for k, v in obj.items():
-                child = f"{path}.{k}" if path else str(k)
-                if k in ("_target_", "func", "target") and isinstance(v, str) and "." in v:
-                    if not v.startswith(("flashmimic.", "unilab.", "unisim.", "torch.")):
-                        raise ValueError(f"Non-canonical dotted target at {child}: {v!r}")
-                _check_targets(v, child)
-        elif isinstance(obj, (list, tuple)):
-            for idx, item in enumerate(obj):
-                _check_targets(item, f"{path}[{idx}]")
-
-    _check_targets(cfg)
+    validate_dotted_targets(cfg)
 
 
 def _deep_merge(base: MutableMapping[str, Any], patch: Mapping[str, Any]) -> MutableMapping[str, Any]:
@@ -198,6 +189,13 @@ def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
         _check_unknown_keys("flashmimic", cfg["flashmimic"], ALLOWED_FLASHMIMIC_KEYS)
     if isinstance(cfg.get("schedule"), Mapping):
         _check_unknown_keys("schedule", cfg["schedule"], _ALLOWED_SCHEDULE_KEYS)
+    if isinstance(cfg.get("runtime"), Mapping):
+        _check_unknown_keys("runtime", cfg["runtime"], ALLOWED_RUNTIME_KEYS)
+        for rk, rv in cfg["runtime"].items():
+            if rv is not None and not isinstance(rv, bool):
+                raise ValueError(f"runtime.{rk} must be a strict bool, got {rv!r}")
+    elif cfg.get("runtime") is not None:
+        raise ValueError(f"runtime must be a mapping, got {type(cfg['runtime']).__name__}")
     if isinstance(cfg.get("training"), Mapping):
         _check_unknown_keys("training", cfg["training"], ALLOWED_TRAINING_KEYS)
         sp1g = cfg["training"].get("single_process_1g")
@@ -223,63 +221,16 @@ def _validate_known_structure(cfg: Mapping[str, Any]) -> None:
     validate_canonical_identifiers(cfg)
 
 
-def _extract_nested_motion_param(mapping: Mapping[str, Any], key: str) -> tuple[bool, Any]:
-    """Check whether ``mapping`` explicitly declares a nested motion param under ``env`` or ``env_overrides``."""
-    ov = mapping.get("env_overrides")
-    dotted = f"env.commands.motion.params.{key}"
-    if isinstance(ov, Mapping) and dotted in ov:
-        return True, ov[dotted]
-    env_blk = mapping.get("env")
-    if isinstance(env_blk, Mapping):
-        mp = (
-            env_blk.get("commands", {}).get("motion", {}).get("params", {})
-            if isinstance(env_blk.get("commands"), Mapping)
-            and isinstance(env_blk.get("commands", {}).get("motion"), Mapping)
-            else {}
-        )
-        if isinstance(mp, Mapping) and key in mp:
-            return True, mp[key]
-    return False, None
-
-
 def _check_raw_flashmimic_nested_conflicts(raw: Mapping[str, Any]) -> None:
-    """Detect contradictions between top-level ``flashmimic`` and explicit nested ``env`` fields before normalization."""
-    fm = raw.get("flashmimic")
-    if not isinstance(fm, Mapping):
-        return
-
-    has_mp_storage, mp_storage = _extract_nested_motion_param(raw, "motion_table_storage")
-    fm_storage = fm.get("motion_table_storage")
-    if has_mp_storage and mp_storage is not None and fm_storage is not None:
-        if str(fm_storage).strip().lower() != str(mp_storage).strip().lower():
-            raise ValueError(
-                f"Conflicting motion_table_storage: flashmimic={fm_storage!r} vs "
-                f"env.commands.motion.params={mp_storage!r}"
-            )
-
-    has_mp_offsets, mp_offsets = _extract_nested_motion_param(raw, "future_frame_offsets")
-    fm_offsets = fm.get("future_frame_offsets")
-    if has_mp_offsets and mp_offsets is not None and fm_offsets is not None:
-        if list(mp_offsets) != list(fm_offsets):
-            raise ValueError(
-                f"Conflicting future_frame_offsets: flashmimic={fm_offsets!r} vs "
-                f"env.commands.motion.params={mp_offsets!r}"
-            )
-
-    has_mp_mode, mp_mode = _extract_nested_motion_param(raw, "source_schedule_mode")
-    fm_mode = fm.get("source_schedule_mode")
-    if has_mp_mode and mp_mode is not None and fm_mode is not None:
-        if str(mp_mode) != str(fm_mode):
-            raise ValueError(
-                f"Conflicting source_schedule_mode: flashmimic={fm_mode!r} vs "
-                f"env.commands.motion.params={mp_mode!r}"
-            )
+    """Detect contradictions across all explicit motion/delay declarations before normalization."""
+    check_explicit_motion_param_conflicts(raw)
 
 
 def _apply_recipe_overlays(cfg: dict[str, Any], recipe: Mapping[str, Any]) -> dict[str, Any]:
     """Apply overlay YAML sections cleanly onto a resolved base config without dropping fields."""
     _check_unknown_keys("overlay top-level", recipe, _ALLOWED_CONFIG_TOP_KEYS)
     _check_raw_flashmimic_nested_conflicts(recipe)
+    validate_dotted_targets(recipe)
 
     # Track explicit delay fields in overlay vs inherited base defaults.
     _delay_keys = ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp")
@@ -662,6 +613,8 @@ def load_config(
 
     if "config" in raw and isinstance(raw["config"], dict) and "env" in raw["config"]:
         # Full run_config.json document
+        _check_raw_flashmimic_nested_conflicts(raw)
+        validate_dotted_targets(raw)
         cfg = copy.deepcopy(raw["config"])
         for k in ("flashmimic", "schedule", "seeds"):
             if k in raw and k not in cfg:
@@ -670,8 +623,9 @@ def load_config(
         _validate_known_structure(cfg)
     elif "env" in raw and "reward" in raw and "algo" in raw and "base_config" not in raw:
         # Standalone full YAML/JSON config
+        _check_raw_flashmimic_nested_conflicts(raw)
+        validate_dotted_targets(raw)
         cfg = copy.deepcopy(raw)
-        _check_raw_flashmimic_nested_conflicts(cfg)
         _validate_known_structure(cfg)
     else:
         # Overlay recipe merged onto base.yaml

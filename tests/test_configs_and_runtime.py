@@ -23,7 +23,7 @@ from flashmimic.config import (
     validate_canonical_identifiers,
 )
 from flashmimic.data.motion_store import package_provenance
-from flashmimic.engine.runner import validate_training_config
+from flashmimic.engine.runner import TrainingRunner, validate_training_config
 from flashmimic.runtime import RUNTIME_FLAG_SPECS, apply_runtime_config, env_flag
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -160,7 +160,7 @@ def test_hardware_presets_fixed_updates_clock_and_max_iterations_precedence(tmp_
         assert resolved.schedule_config.progress_clock == "updates"
         assert resolved.schedule_config.total_updates == 267840
         assert resolved.schedule_config.swa_clock == "updates"
-        assert resolved.schedule_config.swa_update_steps == (243734, 249761, 255787, 261814)
+        assert resolved.schedule_config.swa_update_steps == (243734, 249762, 255788, 261814)
 
     # --max-iterations 1 must override the scheduled update budget on BOTH CLI and load_config.
     cfg_1 = load_config("configs/g1_rtx4090_24gb.yaml", max_iterations=1)
@@ -335,15 +335,30 @@ def test_canonical_identifiers_reject_retired_names_and_uris(tmp_path: Path) -> 
 def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unknown_training_key(
     tmp_path: Path,
 ) -> None:
-    """Both CLI preflight and check_contract.py must reject all four invalid recipe mutations."""
+    """CLI, programmatic runner, and check_contract.py must all reject invalid recipe mutations."""
     raw_24g = yaml.safe_load((REPO_ROOT / "configs/g1_rtx4090_24gb.yaml").read_text(encoding="utf-8"))
+    base_yaml = REPO_ROOT / "configs/base.yaml"
+    retired_pkg = "flashmimic_" + "v2"
+
+    def _add_nested_cuda(d: dict) -> None:
+        d.setdefault("env", {}).setdefault("commands", {}).setdefault("motion", {}).setdefault(
+            "params", {}
+        )["motion_table_storage"] = "cuda"
 
     mutations = [
         (
-            "contradictory_storage",
+            "contradictory_storage_dotted",
             lambda d: d["env_overrides"].__setitem__(
                 "env.commands.motion.params.motion_table_storage", "cuda"
             ),
+        ),
+        (
+            "contradictory_storage_nested_with_dotted",
+            _add_nested_cuda,
+        ),
+        (
+            "invalid_n_step_1",
+            lambda d: d["algo"]["algo_params"].__setitem__("n_step", 1),
         ),
         (
             "invalid_n_step_2",
@@ -356,6 +371,38 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
         (
             "unknown_training_key",
             lambda d: d["training"].__setitem__("unexpected_knob", True),
+        ),
+        (
+            "retired_action_target",
+            lambda d: d.setdefault("action_overrides", {}).__setitem__(
+                "env.actions.joint_pos._target_", f"{retired_pkg}.tasks.tensor_actions.X"
+            ),
+        ),
+        (
+            "misspelled_action_target",
+            lambda d: d.setdefault("action_overrides", {}).__setitem__(
+                "env.actions.joint_pos._target_", "flahsmimic.tasks.tensor_actions.X"
+            ),
+        ),
+        (
+            "nonexistent_flashmimic_target",
+            lambda d: d.setdefault("action_overrides", {}).__setitem__(
+                "env.actions.joint_pos._target_", "flashmimic.tasks.tensor_actions.X"
+            ),
+        ),
+        (
+            "retired_reward_override_func",
+            lambda d: d.setdefault("reward_overrides", {}).__setitem__(
+                "reward.foo.func", f"{retired_pkg}.tasks.rewards.foo"
+            ),
+        ),
+        (
+            "retired_runtime_loop_trim",
+            lambda d: d.setdefault("runtime", {}).__setitem__("loop_trim", True),
+        ),
+        (
+            "retired_runtime_single_process_1g",
+            lambda d: d.setdefault("runtime", {}).__setitem__("single_process_1g", True),
         ),
     ]
 
@@ -371,7 +418,16 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
         )
         assert rc_cli == 2, f"flashmimic-train failed to reject {label}"
 
-        # 2. Skill check_contract.py rejects (exit code 1).
+        # 2. Programmatic validate_training_config rejects with ValueError.
+        with pytest.raises(ValueError):
+            validate_training_config(
+                doc,
+                base_config=base_yaml,
+                allow_uniform_fallback=True,
+                require_runnable=True,
+            )
+
+        # 3. Skill check_contract.py rejects (exit code 1).
         proc = subprocess.run(
             [
                 sys.executable,
@@ -379,7 +435,7 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
                 "config",
                 str(p),
                 "--base-config",
-                str(REPO_ROOT / "configs/base.yaml"),
+                str(base_yaml),
                 "--allow-uniform-fallback",
                 "--require-runnable",
             ],
@@ -388,6 +444,79 @@ def test_preflight_rejects_contradictory_storage_bad_n_step_bad_engine_and_unkno
             check=False,
         )
         assert proc.returncode == 1, f"check_contract.py failed to reject {label}: {proc.stdout} {proc.stderr}"
+
+
+def test_output_destination_guard_across_cli_runner_and_skill(tmp_path: Path) -> None:
+    """Omitting training.log_dir must never inherit runs/g1_default or discard artifacts."""
+    base_yaml = REPO_ROOT / "configs/base.yaml"
+    base_raw = yaml.safe_load(base_yaml.read_text(encoding="utf-8"))
+    assert base_raw["training"]["log_dir"] is None
+
+    # Custom overlay omitting training.log_dir fails CLI, programmatic validator, skill, and TrainingRunner.run().
+    custom_ov = yaml.safe_load((REPO_ROOT / "configs/g1_rtx4090_24gb.yaml").read_text(encoding="utf-8"))
+    custom_ov["training"].pop("log_dir", None)
+    custom_p = tmp_path / "custom_no_log_dir.yaml"
+    custom_p.write_text(yaml.safe_dump(custom_ov), encoding="utf-8")
+
+    assert train_cli.main(["--config", str(custom_p), "--allow-uniform-fallback", "--validate-only"]) == 2
+    assert (
+        train_cli.main(
+            [
+                "--config",
+                str(custom_p),
+                "--allow-uniform-fallback",
+                "--output-dir",
+                str(tmp_path / "explicit_out"),
+                "--validate-only",
+            ]
+        )
+        == 0
+    )
+
+    with pytest.raises(ValueError, match="training.log_dir"):
+        validate_training_config(
+            custom_ov,
+            base_config=base_yaml,
+            allow_uniform_fallback=True,
+            require_runnable=True,
+        )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(CHECK_CONTRACT),
+            "config",
+            str(custom_p),
+            "--base-config",
+            str(base_yaml),
+            "--allow-uniform-fallback",
+            "--require-runnable",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1 and "training.log_dir" in proc.stdout
+
+    # TrainingRunner.run() with null output_dir must fail BEFORE invoking world_factory.
+    resolved_no_out = validate_training_config(
+        custom_ov,
+        base_config=base_yaml,
+        allow_uniform_fallback=True,
+        require_runnable=False,
+    )
+    assert resolved_no_out.output_dir is None
+    factory_called = False
+
+    def _forbid_world_build(_resolved):
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError("world_factory must not execute when output destination is missing")
+
+    runner = TrainingRunner(resolved_no_out, world_factory=_forbid_world_build)
+    with pytest.raises(ValueError, match="explicit output destination"):
+        runner.run(max_updates=1)
+    assert factory_called is False
 
 
 def test_motion_store_provenance_uses_package_metadata_and_real_module_hashes() -> None:

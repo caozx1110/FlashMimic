@@ -385,6 +385,25 @@ def build_native_scene_xml(
     return output_xml
 
 
+def _parse_strict_yaml_bool(
+    mapping: Mapping[str, Any],
+    key: str,
+    default: bool,
+    *,
+    context: str,
+) -> bool:
+    """Require a real YAML boolean (true/false), rejecting quoted strings such as 'false'."""
+    if key not in mapping or mapping[key] is None:
+        return default
+    val = mapping[key]
+    if not isinstance(val, bool):
+        raise ValueError(
+            f"{context}.{key} must be a strict YAML boolean (true/false), "
+            f"got {val!r} ({type(val).__name__})"
+        )
+    return val
+
+
 def _load_decoder_from_deploy_yaml(
     deploy_yaml: Path,
     *,
@@ -400,10 +419,21 @@ def _load_decoder_from_deploy_yaml(
     """
     doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
     dec = doc["flashmimic_decoder"]
-    safe = dec.get("safety") or {}
-    yaml_clamp = bool(safe.get("enable_joint_limit_clamp", False))
-    yaml_torque = bool(safe.get("enable_torque_guard", False))
-    yaml_88nm = bool(safe.get("use_hw_88nm_hip_pitch_limit", True))
+    raw_safe = dec.get("safety")
+    if raw_safe is not None and not isinstance(raw_safe, Mapping):
+        raise ValueError(
+            f"flashmimic_decoder.safety must be a mapping, got {type(raw_safe).__name__}"
+        )
+    safe = raw_safe or {}
+    yaml_clamp = _parse_strict_yaml_bool(
+        safe, "enable_joint_limit_clamp", False, context="flashmimic_decoder.safety"
+    )
+    yaml_torque = _parse_strict_yaml_bool(
+        safe, "enable_torque_guard", False, context="flashmimic_decoder.safety"
+    )
+    yaml_88nm = _parse_strict_yaml_bool(
+        safe, "use_hw_88nm_hip_pitch_limit", True, context="flashmimic_decoder.safety"
+    )
     cfg = ActionDecoderConfig(
         normalized_action_mode=str(dec["normalized_action_mode"]),
         normalized_action_gain=float(dec["normalized_action_gain"]),
@@ -460,10 +490,21 @@ def make_guarded_decoder_config(
     ratio = raw_cfg.torque_guard_ratio
     if deploy_yaml is not None:
         doc = yaml.safe_load(deploy_yaml.read_text(encoding="utf-8"))
-        safe = (doc.get("flashmimic_decoder") or {}).get("safety") or {}
-        enable_clamp = bool(safe.get("enable_joint_limit_clamp", False))
-        enable_torque = bool(safe.get("enable_torque_guard", False))
-        use_88nm = bool(safe.get("use_hw_88nm_hip_pitch_limit", True))
+        raw_safe = (doc.get("flashmimic_decoder") or {}).get("safety")
+        if raw_safe is not None and not isinstance(raw_safe, Mapping):
+            raise ValueError(
+                f"flashmimic_decoder.safety must be a mapping, got {type(raw_safe).__name__}"
+            )
+        safe = raw_safe or {}
+        enable_clamp = _parse_strict_yaml_bool(
+            safe, "enable_joint_limit_clamp", False, context="flashmimic_decoder.safety"
+        )
+        enable_torque = _parse_strict_yaml_bool(
+            safe, "enable_torque_guard", False, context="flashmimic_decoder.safety"
+        )
+        use_88nm = _parse_strict_yaml_bool(
+            safe, "use_hw_88nm_hip_pitch_limit", True, context="flashmimic_decoder.safety"
+        )
         margin = float(safe.get("joint_limit_margin_rad", margin))
         ratio = float(safe.get("torque_guard_ratio", ratio))
     if force_regression_guards:
@@ -881,6 +922,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.force_safety_regression and args.safety_guard_mode in ("configured-only", "raw-only"):
+        parser.error(
+            f"--force-safety-regression cannot be combined with "
+            f"--safety-guard-mode {args.safety_guard_mode}; use 'both' or 'guarded-only'."
+        )
+
     if args.mesh_dir is None:
         env_mesh = os.environ.get("FLASHMIMIC_G1_MESH_DIR")
         if env_mesh:
@@ -904,17 +951,28 @@ def main(argv: list[str] | None = None) -> int:
             deploy_yaml, enable_safety_guards=False
         )
         force_regression = bool(args.force_safety_regression or args.safety_guard_mode == "guarded-only")
-        safety_check_cfg = make_guarded_decoder_config(
-            configured_decoder_cfg,
-            deploy_yaml=deploy_yaml,
-            force_regression_guards=force_regression,
-        )
         if args.safety_guard_mode == "configured-only":
             decoder_cfg = configured_decoder_cfg
+            executed_safety_cfg: ActionDecoderConfig | None = configured_decoder_cfg
         elif args.safety_guard_mode == "guarded-only":
+            safety_check_cfg = make_guarded_decoder_config(
+                configured_decoder_cfg,
+                deploy_yaml=deploy_yaml,
+                force_regression_guards=True,
+            )
             decoder_cfg = safety_check_cfg
-        else:
+            executed_safety_cfg = safety_check_cfg
+        elif args.safety_guard_mode == "both":
+            safety_check_cfg = make_guarded_decoder_config(
+                configured_decoder_cfg,
+                deploy_yaml=deploy_yaml,
+                force_regression_guards=force_regression,
+            )
             decoder_cfg = raw_decoder_cfg
+            executed_safety_cfg = safety_check_cfg
+        else:  # raw-only
+            decoder_cfg = raw_decoder_cfg
+            executed_safety_cfg = None
 
         ort_session = _create_ort_session(policy_onnx)
         verified_future_offsets = verify_motion_pack_lookahead(
@@ -1035,12 +1093,13 @@ def main(argv: list[str] | None = None) -> int:
     # Gate 3d: Faithful deploy.yaml safety-chain verification (or opt-in forced regression profile)
     safety_guard_results: list[dict[str, Any]] = []
     if args.safety_guard_mode == "both":
+        assert executed_safety_cfg is not None
         for entry in manifest["clips"]:
             name = entry["name"]
             sres = run_single_clip_sim2sim(
                 model,
                 ort_session,
-                safety_check_cfg,
+                executed_safety_cfg,
                 def_sdk,
                 kp_sdk,
                 kd_sdk,
@@ -1075,22 +1134,34 @@ def main(argv: list[str] | None = None) -> int:
 
     all_clips_passed = all(r["completed_full_clip"] for r in clip_results)
     all_pushes_passed = all(r["completed_full_clip"] for r in push_results)
-    all_safety_guard_passed = (
+    safety_pass_executed = executed_safety_cfg is not None and len(safety_guard_results) > 0
+    gate3_safety_guard_status = "executed" if safety_pass_executed else "skipped"
+    all_safety_guard_passed: bool | None = (
         all(r["completed_full_clip"] and not r["safety_fault"] for r in safety_guard_results)
-        if args.safety_guard_mode != "raw-only"
-        else True
+        if safety_pass_executed
+        else None
     )
     configured_safety_flags = {
         "enable_joint_limit_clamp": configured_decoder_cfg.enable_joint_limit_clamp,
         "enable_torque_guard": configured_decoder_cfg.enable_torque_guard,
         "use_hw_88nm_hip_pitch_limit": configured_decoder_cfg.use_hw_88nm_hip_pitch_limit,
     }
-    safety_check_flags = {
-        "enable_joint_limit_clamp": safety_check_cfg.enable_joint_limit_clamp,
-        "enable_torque_guard": safety_check_cfg.enable_torque_guard,
-        "use_hw_88nm_hip_pitch_limit": safety_check_cfg.use_hw_88nm_hip_pitch_limit,
-        "forced_regression_override": force_regression,
+    primary_pass_flags = {
+        "enable_joint_limit_clamp": decoder_cfg.enable_joint_limit_clamp,
+        "enable_torque_guard": decoder_cfg.enable_torque_guard,
+        "use_hw_88nm_hip_pitch_limit": decoder_cfg.use_hw_88nm_hip_pitch_limit,
     }
+    verified_safety_pass_profile: dict[str, Any] | None = (
+        {
+            "enable_joint_limit_clamp": executed_safety_cfg.enable_joint_limit_clamp,
+            "enable_torque_guard": executed_safety_cfg.enable_torque_guard,
+            "use_hw_88nm_hip_pitch_limit": executed_safety_cfg.use_hw_88nm_hip_pitch_limit,
+            "forced_regression_override": force_regression,
+            "mode": args.safety_guard_mode,
+        }
+        if safety_pass_executed and executed_safety_cfg is not None
+        else None
+    )
     summary = {
         "schema": "flashmimic.sim2sim_verify.v1",
         "zero_trust_verified_no_forbidden_imports": True,
@@ -1100,13 +1171,15 @@ def main(argv: list[str] | None = None) -> int:
         "sliding_friction": args.sliding_friction,
         "safety_guard_mode": args.safety_guard_mode,
         "configured_deploy_yaml_safety": configured_safety_flags,
-        "verified_safety_pass_profile": safety_check_flags,
+        "primary_pass_safety_profile": primary_pass_flags,
+        "verified_safety_pass_profile": verified_safety_pass_profile,
         "policy_onnx_sha256": sha256_file(policy_onnx),
         "deploy_yaml_sha256": sha256_file(deploy_yaml),
         "motion_manifest_sha256": sha256_file(motion_dir / "manifest.json"),
         "gate3_clips_all_pass": all_clips_passed,
         "gate3_yaw73_pass": yaw_res["completed_full_clip"],
         "gate3_push3dir_all_pass": all_pushes_passed,
+        "gate3_safety_guard_status": gate3_safety_guard_status,
         "gate3_safety_guard_all_pass": all_safety_guard_passed,
         "gate4_latency_pass": latency["gate4_latency_pass"],
         "clips": clip_results,
@@ -1118,13 +1191,14 @@ def main(argv: list[str] | None = None) -> int:
     summary_path = out_dir / "sim2sim_results.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote {summary_path}")
+    safety_gate_ok = True if not safety_pass_executed else bool(all_safety_guard_passed)
     return (
         0
         if (
             all_clips_passed
             and yaw_res["completed_full_clip"]
             and all_pushes_passed
-            and all_safety_guard_passed
+            and safety_gate_ok
             and latency["gate4_latency_pass"]
         )
         else 1

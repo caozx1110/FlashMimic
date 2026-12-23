@@ -11,8 +11,12 @@ import torch
 
 from flashmimic.algorithms.actors import build_resrms_actor
 from flashmimic.algorithms.checkpoint import ACTOR_PACK_SCHEMA, load_actor_checkpoint
+from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
+from flashmimic.cli import evaluate as cli_eval
+from flashmimic.cli import export as cli_export
 from flashmimic.config import load_config
-from flashmimic.engine.runner import build_swa_actor_state
+from flashmimic.engine.runner import build_swa_actor_state, save_run_artifacts, validate_training_config
+from flashmimic.engine.schedule import ClockSnapshot
 from flashmimic.robots import G1
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,14 +25,21 @@ if str(DEPLOY_DIR) not in sys.path:
     sys.path.insert(0, str(DEPLOY_DIR))
 
 
-def _make_synthetic_actor_and_norm(*, obs_dim: int = 96, action_dim: int = 12, goal_dim: int = 32, num_blocks: int = 2):
+def _make_synthetic_actor_and_norm(
+    *,
+    obs_dim: int = G1.actor_dim,
+    action_dim: int = G1.dof,
+    goal_dim: int = G1.goal_dim,
+    hidden_dim: int = 64,
+    num_blocks: int = 2,
+):
     torch.manual_seed(5)
     actor = build_resrms_actor(
         obs_dim=obs_dim,
         action_dim=action_dim,
         device="cpu",
         goal_dim=goal_dim,
-        hidden_dim=64,
+        hidden_dim=hidden_dim,
         num_blocks=num_blocks,
         hyperspherical_norm=True,
     )
@@ -45,7 +56,7 @@ def test_canonical_actor_pack_loading_and_strict_rejection_of_retired_identifier
     actor, obs_norm_sd = _make_synthetic_actor_and_norm()
     base_cfg = load_config("configs/g1_default.yaml")
     base_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
-        goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
     )
 
     canonical_pack = {
@@ -59,13 +70,13 @@ def test_canonical_actor_pack_loading_and_strict_rejection_of_retired_identifier
             "kind": "custom",
             "builder": "flashmimic.algorithms.actors:build_resrms_actor",
             "kwargs": {
-                "goal_dim": 32,
+                "goal_dim": G1.goal_dim,
                 "hidden_dim": 64,
                 "num_blocks": 2,
                 "hyperspherical_norm": True,
             },
-            "obs_dim": 96,
-            "action_dim": 12,
+            "obs_dim": G1.actor_dim,
+            "action_dim": G1.dof,
             "action_transform": "tanh",
         },
         "actor": actor.state_dict(),
@@ -76,7 +87,7 @@ def test_canonical_actor_pack_loading_and_strict_rejection_of_retired_identifier
     torch.save(canonical_pack, clean_path)
 
     restored = load_actor_checkpoint(clean_path, device="cpu")
-    x = torch.randn(8, 96)
+    x = torch.randn(8, G1.actor_dim)
     with torch.inference_mode():
         norm_x = (x - obs_norm_sd["_mean"]) / (obs_norm_sd["_std"] + 1e-2)
         mean_ref, _ = actor.get_mean_and_std(norm_x, training=False)
@@ -100,7 +111,7 @@ def test_canonical_actor_pack_loading_and_strict_rejection_of_retired_identifier
     # Retired scene URI in embedded config must fail loudly.
     bad_uri_cfg = load_config("configs/g1_default.yaml")
     bad_uri_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
-        goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
     )
     bad_uri_cfg["env"]["scene"]["model_file"] = "sonic://scene_sonic.xml"
     bad_uri_pack = {**canonical_pack, "portable_run_config": {"config": bad_uri_cfg}}
@@ -194,10 +205,10 @@ def test_checkpoint_and_onnx_reject_block_count_mismatch_strictly(tmp_path: Path
 def test_full_learner_checkpoint_ema_loading_and_swa_average(tmp_path: Path) -> None:
     actor_raw, obs_norm_sd = _make_synthetic_actor_and_norm()
     actor_ema = build_resrms_actor(
-        obs_dim=96,
-        action_dim=12,
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
         device="cpu",
-        goal_dim=32,
+        goal_dim=G1.goal_dim,
         hidden_dim=64,
         num_blocks=2,
         hyperspherical_norm=True,
@@ -209,7 +220,7 @@ def test_full_learner_checkpoint_ema_loading_and_swa_average(tmp_path: Path) -> 
 
     cfg = load_config("configs/g1_default.yaml")
     cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
-        goal_dim=32, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=2, hyperspherical_norm=True
     )
 
     ckpt_path = tmp_path / "model_190000.pt"
@@ -221,13 +232,13 @@ def test_full_learner_checkpoint_ema_loading_and_swa_average(tmp_path: Path) -> 
             "actor_semantics": {
                 "builder": "flashmimic.algorithms.actors:build_resrms_actor",
                 "kwargs": {
-                    "goal_dim": 32,
+                    "goal_dim": G1.goal_dim,
                     "hidden_dim": 64,
                     "num_blocks": 2,
                     "hyperspherical_norm": True,
                 },
-                "obs_dim": 96,
-                "action_dim": 12,
+                "obs_dim": G1.actor_dim,
+                "action_dim": G1.dof,
             },
             "actor_ema": {
                 "half_lives": [8000.0],
@@ -241,7 +252,7 @@ def test_full_learner_checkpoint_ema_loading_and_swa_average(tmp_path: Path) -> 
 
     restored_raw = load_actor_checkpoint(ckpt_path, device="cpu")
     restored_ema = load_actor_checkpoint(ckpt_path, device="cpu", ema_half_life=8000.0)
-    x = torch.randn(4, 96)
+    x = torch.randn(4, G1.actor_dim)
     a_raw = restored_raw.deterministic_action(x)
     a_ema = restored_ema.deterministic_action(x)
     assert float((a_raw - a_ema).abs().max()) > 1e-3
@@ -253,3 +264,212 @@ def test_full_learner_checkpoint_ema_loading_and_swa_average(tmp_path: Path) -> 
     swa, _ = build_swa_actor_state([sd1, sd2, sd3], reproject_unit_linear=False)
     torch.testing.assert_close(swa["w"], torch.tensor([4.0, 5.0]))
     assert int(swa["tag"].item()) == 10
+
+
+def test_checkpoint_and_onnx_unified_strict_metadata_and_normalizer_validation(tmp_path: Path) -> None:
+    """Portable and full checkpoints must reject omitted defaults, cross-robot labels, legacy URIs, and 1-elem norms."""
+    import export_onnx as exporter
+
+    actor_3blk, obs_norm_sd = _make_synthetic_actor_and_norm(
+        obs_dim=G1.actor_dim, action_dim=G1.dof, goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=3
+    )
+
+    # 1. Omitted num_blocks in actor_semantics (effective default=3) vs config num_blocks=1 MUST fail in both!
+    cfg_1blk = load_config("configs/g1_default.yaml")
+    cfg_1blk["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=1, hyperspherical_norm=True
+    )
+    omitted_sem = {
+        "schema_version": 1,
+        "kind": "custom",
+        "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+        "kwargs": {"goal_dim": G1.goal_dim, "hidden_dim": 64, "hyperspherical_norm": True},
+        "obs_dim": G1.actor_dim,
+        "action_dim": G1.dof,
+    }
+    omitted_ckpt = tmp_path / "omitted_num_blocks.pt"
+    torch.save(
+        {
+            "schema": ACTOR_PACK_SCHEMA,
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": omitted_sem,
+            "portable_run_config": {"config": cfg_1blk},
+        },
+        omitted_ckpt,
+    )
+    with pytest.raises(ValueError, match="num_blocks"):
+        load_actor_checkpoint(omitted_ckpt, device="cpu")
+    with pytest.raises(ValueError, match="num_blocks"):
+        exporter.load_actor_and_config(omitted_ckpt, None)
+
+    # 2. G1 actor weights labeled with T800 config MUST fail in both!
+    t800_cfg = load_config("configs/t800_default.yaml")
+    t800_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(hidden_dim=64, num_blocks=3)
+    good_g1_sem = {
+        "schema_version": 1,
+        "kind": "custom",
+        "builder": "flashmimic.algorithms.actors:build_resrms_actor",
+        "kwargs": {
+            "goal_dim": G1.goal_dim,
+            "hidden_dim": 64,
+            "num_blocks": 3,
+            "hyperspherical_norm": True,
+        },
+        "obs_dim": G1.actor_dim,
+        "action_dim": G1.dof,
+    }
+    t800_labeled_ckpt = tmp_path / "g1_labeled_t800.pt"
+    torch.save(
+        {
+            "schema": ACTOR_PACK_SCHEMA,
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+            "portable_run_config": {"config": t800_cfg},
+        },
+        t800_labeled_ckpt,
+    )
+    with pytest.raises(ValueError, match="obs_dim|engineai_t800_25dof"):
+        load_actor_checkpoint(t800_labeled_ckpt, device="cpu")
+    with pytest.raises(ValueError, match="obs_dim|engineai_t800_25dof"):
+        exporter.load_actor_and_config(t800_labeled_ckpt, None)
+
+    # 3. Retired scene URI in portable pack MUST fail in ONNX exporter too!
+    bad_uri_cfg = load_config("configs/g1_default.yaml")
+    bad_uri_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=3, hyperspherical_norm=True
+    )
+    bad_uri_cfg["env"]["scene"]["model_file"] = "sonic://scene_sonic.xml"
+    bad_uri_ckpt = tmp_path / "portable_legacy_uri.pt"
+    torch.save(
+        {
+            "schema": ACTOR_PACK_SCHEMA,
+            "actor": actor_3blk.state_dict(),
+            "obs_normalizer": obs_norm_sd,
+            "actor_semantics": good_g1_sem,
+            "portable_run_config": {"config": bad_uri_cfg},
+        },
+        bad_uri_ckpt,
+    )
+    with pytest.raises(ValueError, match="Unsupported env.scene.model_file URI"):
+        exporter.load_actor_and_config(bad_uri_ckpt, None)
+
+    # 4. Single-element broadcast normalizer MUST fail in both checkpoint loader and ONNX exporter!
+    good_g1_cfg = load_config("configs/g1_default.yaml")
+    good_g1_cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=3, hyperspherical_norm=True
+    )
+    for bad_shape in ((1,), (1, 1)):
+        bad_norm_ckpt = tmp_path / f"bad_norm_{len(bad_shape)}d.pt"
+        torch.save(
+            {
+                "schema": ACTOR_PACK_SCHEMA,
+                "actor": actor_3blk.state_dict(),
+                "obs_normalizer": {
+                    "_mean": torch.zeros(bad_shape, dtype=torch.float32),
+                    "_std": torch.ones(bad_shape, dtype=torch.float32),
+                },
+                "actor_semantics": good_g1_sem,
+                "portable_run_config": {"config": good_g1_cfg},
+            },
+            bad_norm_ckpt,
+        )
+        with pytest.raises(ValueError, match="obs_normalizer._mean must have shape"):
+            load_actor_checkpoint(bad_norm_ckpt, device="cpu")
+        with pytest.raises(ValueError, match="obs_normalizer._mean must have shape"):
+            exporter.load_actor_and_config(bad_norm_ckpt, None)
+
+
+def test_full_learner_checkpoint_save_reload_eval_and_export_end_to_end(tmp_path: Path) -> None:
+    """Save full SonicFlashSACLearner state + sanitized sibling config.json -> reload in eval & export."""
+    cfg = load_config("configs/g1_default.yaml")
+    cfg["algo"]["num_envs"] = 4
+    cfg["algo"]["batch_size"] = 4
+    cfg["algo"]["replay_buffer_n"] = 16
+    cfg["algo"]["learning_starts"] = 1
+    cfg["algo"]["algo_params"]["actor_config"]["kwargs"].update(
+        goal_dim=G1.goal_dim, hidden_dim=64, num_blocks=1, hyperspherical_norm=True
+    )
+    cfg["training"]["log_dir"] = str(tmp_path / "run_out")
+    resolved = validate_training_config(
+        cfg,
+        progress_clock="updates",
+        allow_uniform_fallback=True,
+        require_runnable=True,
+        verify_paths=False,
+    )
+
+    torch.manual_seed(23)
+    learner = SonicFlashSACLearner(
+        obs_dim=G1.actor_dim,
+        action_dim=G1.dof,
+        critic_obs_dim=16,
+        device="cpu",
+        use_amp=False,
+        use_compile=False,
+        obs_normalization=True,
+        actor_config=cfg["algo"]["algo_params"]["actor_config"],
+        actor_ema_half_lives=[8000.0],
+        critic_hidden_dim=64,
+        critic_num_blocks=1,
+    )
+    snap = ClockSnapshot(
+        progress_clock="updates",
+        progress=1.0,
+        env_steps=2,
+        critic_updates=4,
+        actor_updates=4,
+        total_env_steps=2,
+        total_critic_updates=4,
+        total_actor_updates=4,
+        prefill_steps=0,
+        graph_warmup_steps=0,
+        total_collection_calls=2,
+        pure_train_elapsed_s=1.0,
+    )
+    run_out = tmp_path / "run_out"
+    saved = save_run_artifacts(
+        run_out,
+        resolved,
+        snap,
+        learner=learner,
+        swa_actor_states=[{k: v.detach().cpu().clone() for k, v in learner.actor.state_dict().items()}],
+    )
+    final_pt = Path(saved["final_checkpoint"])
+    sibling_cfg = Path(saved["run_config"])
+    assert final_pt.is_file() and sibling_cfg.is_file()
+
+    # Sibling config.json must not emit retired keys outside ALLOWED_TRAINING_KEYS.
+    cfg_doc = json.loads(sibling_cfg.read_text(encoding="utf-8"))
+    assert "trace_output_dir" not in cfg_doc["config"]["training"]
+    assert "nan_guard" not in cfg_doc["config"]["training"]
+
+    # Reload full final.pt via sibling config.json (exact flashmimic-eval & flashmimic-export path).
+    restored = load_actor_checkpoint(final_pt, device="cpu")
+    assert restored.metadata["source_kind"] == "full_learner_checkpoint"
+    assert restored.deterministic_action(torch.zeros((2, G1.actor_dim))).shape == (2, G1.dof)
+
+    # flashmimic-eval CLI parser + config/checkpoint reload succeeds without unknown-field error.
+    eval_args = cli_eval.build_parser().parse_args(
+        [
+            "--checkpoint",
+            str(final_pt),
+            "--manifest",
+            str(tmp_path / "dummy_manifest.json"),
+            "--output-dir",
+            str(tmp_path / "eval_out"),
+        ]
+    )
+    reloaded_for_eval = load_actor_checkpoint(eval_args.checkpoint, config_path=eval_args.config, device="cpu")
+    assert reloaded_for_eval.config["training"]["log_dir"] is None
+
+    # flashmimic-export CLI reloads full final.pt via sibling config.json and passes Gate 1.
+    bundle_dir = tmp_path / "export_full_bundle"
+    rc = cli_export.main(
+        ["--checkpoint", str(final_pt), "--output-dir", str(bundle_dir), "--verify-samples", "4"]
+    )
+    assert rc == 0
+    rep = json.loads((bundle_dir / "export_report.json").read_text(encoding="utf-8"))
+    assert rep["gate1_policy_random"]["gate1_random_pass"] is True
+    assert rep["gate1_decoder_random"]["gate1_random_pass"] is True

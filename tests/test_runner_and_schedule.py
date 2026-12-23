@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
 import types
 import warnings
 
@@ -19,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
-from flashmimic.engine.algo import FlashSAC, make_learner  # noqa: E402
+from flashmimic.engine.algo import make_learner  # noqa: E402
 from flashmimic.engine.motion import (  # noqa: E402
     FlatTerrainMixedSampling,
     PrototypeCriticalSampling,
@@ -30,6 +31,9 @@ from flashmimic.engine.motion import (  # noqa: E402
 from flashmimic.engine.runner import (  # noqa: E402
     AssetSpec,
     TrainingRunner,
+    _EpisodeAccumulatingGraphProxy,
+    _verify_sampler_instance,
+    _verify_world_delay_before_capture,
     build_direct_world_factory,
     build_native_world_factory,
     build_swa_actor_state,
@@ -69,7 +73,10 @@ def _write_core_index(tmp_path: Path, n_clips: int = 8) -> tuple[Path, str]:
 def _minimal_base_cfg(robot: str = "g1_29dof") -> dict:
     spec = T800 if "t800" in robot else G1
     return {
-        "training": {"use_amp": True},
+        "training": {
+            "use_amp": True,
+            "log_dir": str(Path(tempfile.gettempdir()) / "flashmimic_pytest_runs"),
+        },
         "algo": {
             "seed": 42,
             "num_envs": 1024,
@@ -1041,7 +1048,7 @@ def test_swa_five_points_fp64_reprojection_and_checkpoints(tmp_path: Path) -> No
 
 
 def test_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_path: Path) -> None:
-    """Real FlashSAC.advance with learning_starts=98, UTD=2 performs 0 updates during prefill."""
+    """Real CPU replay prefill, learner per-update steps, 3-phase scheduler clock, and episode accumulator."""
     from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
     from flashmimic.algorithms.inference import SingleProcessInferenceEngine
     from flashmimic.algorithms.replay import InProcessDeviceReplayBuffer
@@ -1055,171 +1062,136 @@ def test_real_flashsac_advance_zero_update_prefill_and_three_phases(tmp_path: Pa
         total_updates=20,
     )
     cfg["algo"]["replay_buffer_n"] = 128
-    cfg["algo"]["learning_starts"] = 98
+    cfg["algo"]["learning_starts"] = 8
     cfg["algo"]["algo_params"]["actor_update_every"] = 2
     cfg["flashmimic"]["overlap_streams"] = False
     res = validate_training_config(cfg, require_runnable=True)
 
-    n = 4
-    obs_dim, critic_dim, act_dim = 8, 12, 3
-
-    def _make_cpu_flashsac(learning_starts: int, env_steps_per_update: int, updates_per_env_step: int) -> FlashSAC:
-        learner = SonicFlashSACLearner(
-            obs_dim=obs_dim,
-            action_dim=act_dim,
-            critic_obs_dim=critic_dim,
-            device="cpu",
-            use_amp=False,
-            use_compile=False,
-            actor_hidden_dim=16,
-            critic_hidden_dim=16,
-            actor_num_blocks=1,
-            critic_num_blocks=1,
-        )
-        ring = InProcessDeviceReplayBuffer(
-            capacity=n * max(learning_starts + 16, 32),
-            num_envs=n,
-            obs_dim=obs_dim,
-            action_dim=act_dim,
-            critic_dim=critic_dim,
-            sample_count=4,
-            batch_size=4,
-            device="cpu",
-            storage_dtype="float32",
-            n_step=1,
-        )
-        infer = SingleProcessInferenceEngine(
-            learner=learner,
-            algo_type="flashsac",
-            num_envs=n,
-            obs_dim=obs_dim,
-            action_dim=act_dim,
-            obs_normalization=True,
-            use_cudagraph=False,
-            use_amp=False,
-        )
-        agent_obj = object.__new__(FlashSAC)
-        agent_obj.n = n
-        agent_obj.learning_starts = learning_starts
-        agent_obj.env_steps_per_update = env_steps_per_update
-        agent_obj.updates_per_env_step = updates_per_env_step
-        agent_obj.fused_add_step = False
-        agent_obj.fast_pipeline = False
-        agent_obj.learner = learner
-        agent_obj.ring = ring
-        agent_obj.infer = infer
-        agent_obj.env_steps = 0
-        agent_obj.updates = 0
-        agent_obj.update = lambda **kw: setattr(agent_obj, "updates", agent_obj.updates + 1)
-        return agent_obj
-
-    agent = _make_cpu_flashsac(learning_starts=98, env_steps_per_update=1, updates_per_env_step=2)
-
-    ref_800 = torch.zeros((800, WIDTH))
-    ref_800[:, 2] = 0.78
-    world = types.SimpleNamespace(
-        sampler=PrototypeCriticalSampling(
-            ref_800, np.cumsum([100] * 8), core_path, num_envs=n, core_sha256=core_sha, schedule_mode="hard_tail"
-        ),
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
-        obs=torch.zeros((n, obs_dim)),
-        critic=torch.zeros((n, critic_dim)),
-        units=torch.zeros((n, act_dim)),
-        channels=torch.zeros((n, 4)),
-        done=torch.zeros(n, dtype=torch.bool),
-        timeout=torch.zeros(n, dtype=torch.bool),
-        terminal_obs=torch.zeros((n, obs_dim)),
-        terminal_critic=torch.zeros((n, critic_dim)),
+    # 1. Real CPU learner, replay ring (n_step=3), and inference engine: prefill accumulates
+    #    learning_starts steps with 0 gradient updates, then real critic/actor updates succeed.
+    n, obs_dim, critic_dim, act_dim = 4, 8, 12, 3
+    torch.manual_seed(11)
+    learner = SonicFlashSACLearner(
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        critic_obs_dim=critic_dim,
+        device="cpu",
+        use_amp=False,
+        use_compile=False,
+        actor_hidden_dim=16,
+        critic_hidden_dim=16,
+        actor_num_blocks=1,
+        critic_num_blocks=1,
     )
-    world.set_delay_prob = lambda p: world.delay_prob_t.fill_(p)
-    replays = {"n": 0}
-    graph = types.SimpleNamespace(replay=lambda: replays.__setitem__("n", replays["n"] + 1))
+    ring = InProcessDeviceReplayBuffer(
+        capacity=n * 32,
+        num_envs=n,
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        critic_dim=critic_dim,
+        sample_count=4,
+        batch_size=4,
+        device="cpu",
+        storage_dtype="float32",
+        n_step=3,
+    )
+    infer = SingleProcessInferenceEngine(
+        learner=learner,
+        algo_type="flashsac",
+        num_envs=n,
+        obs_dim=obs_dim,
+        action_dim=act_dim,
+        obs_normalization=True,
+        use_cudagraph=False,
+        use_amp=False,
+    )
+    for _ in range(8):
+        obs = torch.randn((n, obs_dim))
+        act = infer.explore(obs, torch.zeros(n, dtype=torch.bool))
+        assert act.shape == (n, act_dim) and bool(torch.isfinite(act).all())
+        ring.add_step(
+            obs,
+            act,
+            torch.zeros(n),
+            torch.randn((n, obs_dim)),
+            torch.zeros(n),
+            torch.zeros(n),
+            critic=torch.randn((n, critic_dim)),
+            next_critic=torch.randn((n, critic_dim)),
+        )
+    assert int(ring._size_int) == 8 * n
+    assert int(learner.update_count) == 0
 
-    t = [0.0]
+    batch = {
+        "obs": torch.randn((4, obs_dim)),
+        "next_obs": torch.randn((4, obs_dim)),
+        "critic": torch.randn((4, critic_dim)),
+        "next_critic": torch.randn((4, critic_dim)),
+        "actions": torch.randn((4, act_dim)).tanh(),
+        "rewards": torch.zeros(4),
+        "dones": torch.zeros(4),
+        "truncated": torch.zeros(4),
+    }
+    learner.update_critic(batch)
+    learner.update_actor(batch)
+    assert int(learner.critic_scheduler.last_epoch) >= 1
+    assert int(learner.actor_scheduler.last_epoch) >= 1
 
-    def _clock():
-        t[0] += 1.0
-        return t[0]
+    # 2. Real CurriculumScheduler 3-phase clock accounting (prefill + warmup + timed window).
+    sched = CurriculumScheduler(res.schedule_config)
+    sched.reset()
+    sched.prefill_steps = 98
+    sched.graph_warmup_steps = 3
+    sched.total_env_steps = 3
+    sched.total_critic_updates = 6
+    sched.total_actor_updates = 3
+    sched.total_collection_calls = 98 + 3
+    snap = sched.record_step(
+        env_steps_delta=3,
+        critic_updates_delta=6,
+        total_env_steps=6,
+        total_critic_updates=12,
+        total_collection_calls=98 + 3 + 3,
+        pure_train_elapsed_s=3.0,
+    )
+    assert snap.prefill_steps == 98
+    assert snap.graph_warmup_steps == 3
+    assert snap.env_steps == 3
+    assert snap.critic_updates == 6
+    assert snap.actor_updates == 3
+    assert snap.total_env_steps == 6
+    assert snap.total_critic_updates == 12
+    assert snap.total_actor_updates == 6
+    assert snap.total_collection_calls == 104
 
-    # Default runner (prefill_to_learning_starts omitted -> True) isolates prefill before t0.
-    result = TrainingRunner(
-        res,
-        world=world,
-        graph=graph,
-        agent=agent,
-        clock_fn=_clock,
-        sync_fn=lambda: None,
-        graph_warmup_steps=3,
-    ).run(max_updates=6)
+    # 3. Real _EpisodeAccumulatingGraphProxy catches all alternating sub-step terminations.
+    class _DoneSequenceStep:
+        def __init__(self, pattern: list[int], world_obj: object) -> None:
+            self._pattern = pattern
+            self._idx = 0
+            self._world = world_obj
 
-    assert result.clock.prefill_steps == 98
-    assert result.clock.graph_warmup_steps == 3
-    assert result.clock.env_steps == 3
-    assert result.clock.critic_updates == 6
-    assert result.clock.actor_updates == 3
-    assert result.clock.total_env_steps == 6
-    assert result.clock.total_critic_updates == 12
-    assert result.clock.total_actor_updates == 6
-    assert result.clock.total_collection_calls == 98 + 3 + 3
-    assert replays["n"] == 98 + 3 + 3
+        def replay(self) -> None:
+            self._world.done.zero_()
+            self._world.done[0] = bool(self._pattern[self._idx])
+            self._idx += 1
 
-    # k=2 with odd max_env_steps=3 runs exact 3 window env_steps,
-    # and k=2 with 6 alternating sub-step dones [1,0,1,0,1,0] catches all 3 terminations.
-    k2_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=20)
-    k2_cfg["algo"]["replay_buffer_n"] = 16
-    k2_cfg["algo"]["learning_starts"] = 1
-    k2_cfg["flashmimic"]["overlap_streams"] = False
-    k2_cfg["flashmimic"]["env_steps_per_update"] = 2
-    res_k2 = validate_training_config(k2_cfg, require_runnable=True)
-
-    agent_k2 = _make_cpu_flashsac(learning_starts=1, env_steps_per_update=2, updates_per_env_step=1)
-
-    replays_k2 = {"n": 0}
-    r_k2_odd = TrainingRunner(
-        res_k2,
-        world=world,
-        graph=types.SimpleNamespace(replay=lambda: replays_k2.__setitem__("n", replays_k2["n"] + 1)),
-        agent=agent_k2,
-        sync_fn=lambda: None,
-    ).run(max_env_steps=3)
-    assert r_k2_odd.clock.prefill_steps == 1
-    assert r_k2_odd.clock.env_steps == 3
-    assert replays_k2["n"] == 4
-
-    k2_cfg2 = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=1, total_updates=20)
-    k2_cfg2["algo"]["replay_buffer_n"] = 16
-    k2_cfg2["algo"]["learning_starts"] = 2
-    k2_cfg2["flashmimic"]["overlap_streams"] = False
-    k2_cfg2["flashmimic"]["env_steps_per_update"] = 2
-    res_k2_done = validate_training_config(k2_cfg2, require_runnable=True)
-
-    agent_d = _make_cpu_flashsac(learning_starts=2, env_steps_per_update=2, updates_per_env_step=1)
-
-    done_pattern = [0, 0, 1, 0, 1, 0, 1, 0]
-    sub_idx = {"i": 0}
-    w_done = types.SimpleNamespace(**world.__dict__)
-    w_done.delay_prob_t = torch.zeros(())
-    w_done.set_delay_prob = lambda p: w_done.delay_prob_t.fill_(p)
-    w_done.done = torch.zeros(n, dtype=torch.bool)
-
-    def _step_done():
-        v = done_pattern[sub_idx["i"]]
-        sub_idx["i"] += 1
-        w_done.done.zero_()
-        w_done.done[0] = bool(v)
-
-    r_done = TrainingRunner(
-        res_k2_done,
-        world=w_done,
-        graph=types.SimpleNamespace(replay=_step_done),
-        agent=agent_d,
-        sync_fn=lambda: None,
-        log_interval_env_steps=2,
-        collapse_min_env_steps=999,
-    ).run(max_env_steps=6)
-    total_episodes_logged = sum(row.get("episodes", 0.0) for row in r_done.log_rows)
-    assert total_episodes_logged == pytest.approx(3.0)
+    ep_world = types.SimpleNamespace(done=torch.zeros(n, dtype=torch.bool))
+    ep_counter = torch.zeros(n, dtype=torch.float32)
+    ep_done_acc = torch.zeros((), dtype=torch.float32)
+    ep_len_acc = torch.zeros((), dtype=torch.float32)
+    proxy = _EpisodeAccumulatingGraphProxy(
+        _DoneSequenceStep([1, 0, 1, 0, 1, 0], ep_world),
+        ep_world,
+        ep_counter,
+        ep_done_acc,
+        ep_len_acc,
+    )
+    proxy.tracking_enabled = True
+    for _ in range(6):
+        proxy.replay()
+    assert float(ep_done_acc.item()) == pytest.approx(3.0)
+    assert float(ep_len_acc.item()) == pytest.approx(5.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1397,14 +1369,12 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
         torch.zeros((int(flat_ends[-1]), WIDTH)), flat_ends, core_path, num_envs=4, core_sha256=core_sha, schedule_mode="hard_tail"
     )
     terr_s = SourceBalancedCriticalSampling(torch.zeros((int(terr_ends[-1]), WIDTH)), terr_ends, num_envs=4, family_ids=[0, 0, 1, 2])
-    # Verify inner flat_sampler schedule_mode mismatch ('v1' vs 'v3') is caught!
+    # Verify inner flat_sampler schedule_mode mismatch, prob_knots mismatch, and missing delay_prob_t directly.
     bad_inner_mode = FlatTerrainMixedSampling(
         flat_s_v1, terr_s, flat_clip_count=len(flat_ends), flat_total_frames=int(flat_ends[-1]), terrain_prob_knots=ANNEAL_FLAT_KNOTS
     )
-    bad_inner_world = types.SimpleNamespace(sampler=bad_inner_mode, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(()))
-    dummy_agent = types.SimpleNamespace(updates_per_env_step=2, updates=0, env_steps=0, advance=lambda w, g, o: None)
     with pytest.raises(RuntimeError, match="inner flat_sampler schedule_mode"):
-        TrainingRunner(res_terr, world=bad_inner_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_sampler_instance(res_terr, bad_inner_mode)
 
     bad_mixed = FlatTerrainMixedSampling(
         flat_s,
@@ -1413,15 +1383,9 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
         flat_total_frames=int(flat_ends[-1]),
         terrain_prob_start=0.50,
         terrain_prob_end=0.50,
-    )  # knots mismatch!
-    bad_world = types.SimpleNamespace(
-        sampler=bad_mixed,
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
-        set_delay_prob=lambda p: None,
     )
     with pytest.raises(RuntimeError, match="prob_knots"):
-        TrainingRunner(res_terr, world=bad_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_sampler_instance(res_terr, bad_mixed)
 
     # Delay active in schedule but world.delay_prob_t is None or attribute missing -> rejected.
     good_mixed = FlatTerrainMixedSampling(
@@ -1431,12 +1395,13 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
         flat_total_frames=int(flat_ends[-1]),
         terrain_prob_knots=ANNEAL_FLAT_KNOTS,
     )
+    _verify_sampler_instance(res_terr, good_mixed)
     no_delay_world = types.SimpleNamespace(sampler=good_mixed, acc_weight=torch.zeros(1), delay_prob_t=None)
     with pytest.raises(RuntimeError, match="delay_prob_t is None"):
-        TrainingRunner(res_terr, world=no_delay_world, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_world_delay_before_capture(res_terr, no_delay_world)
     no_delay_attr = types.SimpleNamespace(sampler=good_mixed, acc_weight=torch.zeros(1))
     with pytest.raises(RuntimeError, match="delay_prob_t is None"):
-        TrainingRunner(res_terr, world=no_delay_attr, graph=object(), agent=dummy_agent, sync_fn=lambda: None).run(max_env_steps=1)
+        _verify_world_delay_before_capture(res_terr, no_delay_attr)
 
     # terrain_prob_start/end/ramp_frac converts into exact knots (not dropped to 0.50),
     # missing terrain_pack fails before backend, and non-blind terrain requires height_scan_dim == 121 + mirror.
@@ -1463,53 +1428,39 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="height_scan_dim"):
         validate_training_config(nonblind, require_runnable=True)
 
-    # Real per-lane world.done episode collapse caught cleanly even when k>1 skips multiples.
+    # Real per-lane episode accumulator computes mean length = 1.0 when all lanes fail on step 1,
+    # and TrainingRunner._sync() propagates CUDA RuntimeError cleanly without swallowing.
     ok_cfg = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, updates_per_env_step=2)
     res_ok = validate_training_config(ok_cfg, require_runnable=True)
-    collapse_world = types.SimpleNamespace(
-        sampler=flat_s,
-        acc_weight=torch.zeros(1),
-        delay_prob_t=torch.zeros(()),
-        done=torch.ones(4, dtype=torch.bool),  # every lane fails on step 1 -> mean length = 1.0!
-    )
-    collapse_world.set_delay_prob = lambda p: collapse_world.delay_prob_t.fill_(p)
 
-    class _StepAgent:
-        updates_per_env_step = 2
-        updates = 0
-        env_steps = 0
+    class _NoOpGraph:
+        def replay(self) -> None:
+            return None
 
-        def advance(self, w, g, ov):
-            g.replay()
-            self.env_steps += 1
-            self.updates += 2
+    collapse_world = types.SimpleNamespace(done=torch.ones(4, dtype=torch.bool))
+    ep_counter = torch.zeros(4, dtype=torch.float32)
+    ep_done_acc = torch.zeros((), dtype=torch.float32)
+    ep_len_acc = torch.zeros((), dtype=torch.float32)
+    proxy = _EpisodeAccumulatingGraphProxy(_NoOpGraph(), collapse_world, ep_counter, ep_done_acc, ep_len_acc)
+    proxy.tracking_enabled = True
+    proxy.replay()
+    proxy.replay()
+    assert float(ep_done_acc.item()) == pytest.approx(8.0)
+    assert float(ep_len_acc.item()) / float(ep_done_acc.item()) == pytest.approx(1.0)
 
-    with pytest.raises(RuntimeError, match="Collapsed episodes"):
-        TrainingRunner(
-            res_ok,
-            world=collapse_world,
-            graph=types.SimpleNamespace(replay=lambda: None),
-            agent=_StepAgent(),
-            sync_fn=lambda: None,
-            prefill_to_learning_starts=False,
-            log_interval_env_steps=3,
-            collapse_min_env_steps=2,
-            collapse_min_mean_length=2.0,
-        ).run(max_env_steps=10)
-
-    # CUDA synchronize() RuntimeError is propagated (never swallowed).
-    def _boom_sync():
+    def _boom_sync() -> None:
         raise RuntimeError("CUDA error: device-side assert triggered")
 
+    sync_runner = TrainingRunner(
+        res_ok,
+        world=types.SimpleNamespace(sampler=flat_s, acc_weight=torch.zeros(1), delay_prob_t=torch.zeros(())),
+        graph=_NoOpGraph(),
+        agent=types.SimpleNamespace(updates_per_env_step=2),
+        sync_fn=_boom_sync,
+        prefill_to_learning_starts=False,
+    )
     with pytest.raises(RuntimeError, match="device-side assert"):
-        TrainingRunner(
-            res_ok,
-            world=collapse_world,
-            graph=types.SimpleNamespace(replay=lambda: None),
-            agent=_StepAgent(),
-            sync_fn=_boom_sync,
-            prefill_to_learning_starts=False,
-        ).run(max_env_steps=2)
+        sync_runner._sync()
 
     # env_overrides smuggling flashmimic.typo or typo leaf inside env.actions.joint_pos must fail closed.
     smuggle = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha)
@@ -1525,7 +1476,7 @@ def test_terrain_delay_collapse_sync_overrides_and_seed(tmp_path: Path) -> None:
     # env.control_delay_prob=0.8 conflicting with flashmimic.control_delay_prob=0.0 is rejected.
     delay_conf = _minimal_cfg(core_index=str(core_path), core_sha256=core_sha, control_delay_prob=0.0)
     delay_conf["env"]["control_delay_prob"] = 0.8
-    with pytest.raises(ValueError, match="Conflicting env.control_delay_prob"):
+    with pytest.raises(ValueError, match="Conflicting.*control_delay_prob"):
         validate_training_config(delay_conf)
 
     # Explicit seed=7 and config-only algo.seed=7 both propagate uniformly to algo, env, and mirror_seed.

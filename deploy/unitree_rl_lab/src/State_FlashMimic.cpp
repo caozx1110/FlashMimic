@@ -138,9 +138,14 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
 
 void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cfg)
 {
-    step_dt_ = deploy_cfg["step_dt"] ? deploy_cfg["step_dt"].as<float>() : 0.02f;
-    if (!std::isfinite(step_dt_) || step_dt_ <= 0.0f) {
-        throw std::runtime_error("State_FlashMimic deploy.yaml 'step_dt' must be finite and positive");
+    step_dt_ = deploy_cfg["step_dt"]
+                   ? yaml_to_finite_float(deploy_cfg["step_dt"], "step_dt")
+                   : flashmimic::kExpectedControlDtS;
+    step_dt_ns_ = flashmimic::validate_step_dt_ns(step_dt_);
+    if (step_dt_ns_ <= 0) {
+        throw std::runtime_error(
+            "State_FlashMimic deploy.yaml 'step_dt' must be finite and within the 50 Hz control "
+            "contract (0.02 +/- 1e-4 s)");
     }
 
     decoder_params_.kp_sdk =
@@ -374,6 +379,25 @@ void State_FlashMimic::enter()
         target_q_sdk_ = init_safe.joint_pos_target_sdk;
     }
 
+    const int64_t validated_dt_ns = flashmimic::validate_step_dt_ns(step_dt_);
+    if (validated_dt_ns <= 0) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Invalid step_dt={} violated 50 Hz timing contract; entering Passive.",
+            state_name_, step_dt_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+    const auto steady_dt =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::nanoseconds(validated_dt_ns));
+    if (steady_dt <= std::chrono::steady_clock::duration::zero()) {
+        spdlog::error(
+            "[State_FlashMimic:{}] Resolved non-positive steady_clock tick duration; entering Passive.",
+            state_name_);
+        fault_triggered_.store(true, std::memory_order_release);
+        return;
+    }
+
     const double configured_steps_d =
         std::round(static_cast<double>(lead_in_duration_s_) / static_cast<double>(step_dt_));
     if (!std::isfinite(configured_steps_d) || configured_steps_d < 0.0 ||
@@ -388,10 +412,9 @@ void State_FlashMimic::enter()
     telemetry_.reserve(static_cast<size_t>(motion_pack_.num_frames()) + configured_lead_in_steps + 256);
 
     policy_thread_running_.store(true, std::memory_order_release);
-    policy_thread_ = std::thread([this, configured_lead_in_steps]() {
+    policy_thread_ = std::thread([this, configured_lead_in_steps, steady_dt]() {
         using clock = std::chrono::steady_clock;
-        const auto dt = std::chrono::duration_cast<clock::duration>(
-            std::chrono::duration<double>(step_dt_));
+        const auto dt = steady_dt;
         auto next_tick = clock::now() + dt;
 
         auto read_state = [&](std::array<float, 4>& quat_wxyz,

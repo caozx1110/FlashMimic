@@ -15,7 +15,7 @@ flashmimic:
   total_updates: 267840
   schedule_steps: 267840
   swa_clock: updates
-  swa_update_steps: [243734, 249761, 255787, 261814]
+  swa_update_steps: [243734, 249762, 255788, 261814]
   lr_scale: 0.95
   fast_env: true
   direct_mirror: true

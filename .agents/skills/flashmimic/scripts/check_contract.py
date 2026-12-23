@@ -20,13 +20,17 @@ YAML configs and NumPy for .npz motion scanning.
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Mapping
 from copy import deepcopy
 import hashlib
+import importlib
+import importlib.util
 import json
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -75,6 +79,14 @@ _ALLOWED_TRAINING_KEYS = frozenset({
     "log_interval", "replay_storage_dtype", "single_process_1g",
 })
 _ALLOWED_SINGLE_PROCESS_KEYS = frozenset({"overlap_streams"})
+_ALLOWED_RUNTIME_KEYS = frozenset({
+    "fast_param_ops",
+    "fast_learner",
+    "freeze_critic_in_actor",
+    "critic_half_predictor",
+    "fused_vector_c51",
+    "fused_learner_steps",
+})
 _ALLOWED_ENGINE_NAMES = frozenset({"flashmimic.engine"})
 _CANONICAL_ACTOR_BUILDERS = frozenset({
     "flashmimic.algorithms.actors:build_resrms_actor",
@@ -86,7 +98,194 @@ _CANONICAL_TASK_NAMES = frozenset({
     "FlashMimicDirectT800Tracking",
 })
 _CANONICAL_SCENE_URI = "flashmimic://scene_flashmimic.xml"
-_VALID_TRITON_N_STEPS = frozenset({1, 3})
+_VALID_TRITON_N_STEPS = frozenset({3})
+_CANONICAL_TARGET_ROOTS = frozenset({"flashmimic", "unilab", "unisim", "torch"})
+_DOTTED_TARGET_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)+(:[A-Za-z_][A-Za-z0-9_.]*)?$"
+)
+_TARGET_KEY_NAMES = frozenset({"_target_", "func", "target"})
+
+
+def _ast_module_defines_symbol(source_path: Path, symbol: str) -> bool:
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return False
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+            return True
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == symbol:
+                    return True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
+            return True
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if (alias.asname or alias.name) == symbol:
+                    return True
+    return False
+
+
+def _validate_dotted_target_value(value: str, path: str, errors: list[str]) -> None:
+    spec_str = value.strip()
+    if not _DOTTED_TARGET_RE.match(spec_str):
+        errors.append(f"Invalid dotted target syntax at {path}: {value!r}")
+        return
+    root_pkg = spec_str.split(".", 1)[0]
+    if root_pkg not in _CANONICAL_TARGET_ROOTS:
+        errors.append(
+            f"Non-canonical dotted target at {path}: {value!r} "
+            f"(root package must be one of {sorted(_CANONICAL_TARGET_ROOTS)})"
+        )
+        return
+    if ":" in spec_str:
+        mod_name, attr_path = spec_str.split(":", 1)
+    else:
+        mod_name, attr_path = spec_str.rsplit(".", 1)
+    attrs = [part for part in attr_path.split(".") if part]
+    if not attrs:
+        errors.append(f"Missing target symbol name at {path}: {value!r}")
+        return
+
+    # Support source-checkout invocation without PYTHONPATH while preferring installed wheel.
+    added_src: str | None = None
+    if root_pkg == "flashmimic":
+        try:
+            has_pkg = importlib.util.find_spec("flashmimic") is not None
+        except (ModuleNotFoundError, ValueError):
+            has_pkg = False
+        if not has_pkg:
+            candidate_src = Path(__file__).resolve().parents[4] / "src"
+            if (candidate_src / "flashmimic" / "__init__.py").is_file():
+                added_src = str(candidate_src)
+                sys.path.insert(0, added_src)
+    try:
+        try:
+            mod_spec = importlib.util.find_spec(mod_name)
+        except (ModuleNotFoundError, ValueError):
+            mod_spec = None
+        if mod_spec is None:
+            errors.append(f"Nonexistent dotted target module at {path}: {value!r}")
+            return
+        try:
+            mod = importlib.import_module(mod_name)
+        except ImportError as exc:
+            origin = getattr(mod_spec, "origin", None)
+            if origin and origin.endswith(".py") and Path(origin).is_file():
+                if _ast_module_defines_symbol(Path(origin), attrs[0]):
+                    return
+            errors.append(f"Unimportable dotted target at {path}: {value!r} ({exc})")
+            return
+        obj: Any = mod
+        for part in attrs:
+            if not hasattr(obj, part):
+                errors.append(f"Nonexistent dotted target symbol at {path}: {value!r}")
+                return
+            obj = getattr(obj, part)
+    finally:
+        if added_src is not None and added_src in sys.path:
+            sys.path.remove(added_src)
+
+
+def _validate_dotted_targets(cfg: Mapping[str, Any], errors: list[str]) -> None:
+    def _is_target_key(key: Any) -> bool:
+        if not isinstance(key, str):
+            return False
+        if key in _TARGET_KEY_NAMES:
+            return True
+        return key.rsplit(".", 1)[-1] in _TARGET_KEY_NAMES
+
+    def _walk(obj: Any, path: str = "") -> None:
+        if isinstance(obj, Mapping):
+            for k, v in obj.items():
+                child = f"{path}.{k}" if path else str(k)
+                if _is_target_key(k) and isinstance(v, str) and ("." in v or ":" in v):
+                    _validate_dotted_target_value(v, child, errors)
+                _walk(v, child)
+        elif isinstance(obj, (list, tuple)):
+            for idx, item in enumerate(obj):
+                _walk(item, f"{path}[{idx}]")
+
+    _walk(cfg)
+
+
+def _check_explicit_motion_param_conflicts(raw: Mapping[str, Any], errors: list[str]) -> None:
+    """Detect conflicts across ALL explicit declarations BEFORE merging/override expansion."""
+    docs: list[tuple[str, Mapping[str, Any]]] = [("", raw)]
+    if isinstance(raw.get("config"), Mapping):
+        docs.append(("config.", raw["config"]))
+
+    def _collect(key: str) -> list[tuple[str, Any]]:
+        sources: list[tuple[str, Any]] = []
+        dotted = f"env.commands.motion.params.{key}"
+        for prefix, doc in docs:
+            fm = doc.get("flashmimic")
+            if isinstance(fm, Mapping) and fm.get(key) is not None:
+                sources.append((f"{prefix}flashmimic.{key}", fm[key]))
+            ov = doc.get("env_overrides")
+            if isinstance(ov, Mapping) and dotted in ov and ov[dotted] is not None:
+                sources.append((f"{prefix}env_overrides.{dotted}", ov[dotted]))
+            env_blk = doc.get("env")
+            if isinstance(env_blk, Mapping):
+                cmds = env_blk.get("commands")
+                mot = cmds.get("motion") if isinstance(cmds, Mapping) else None
+                mp = mot.get("params") if isinstance(mot, Mapping) else None
+                if isinstance(mp, Mapping) and key in mp and mp[key] is not None:
+                    sources.append((f"{prefix}env.commands.motion.params.{key}", mp[key]))
+            if key == "source_schedule_mode":
+                sched = doc.get("schedule")
+                if isinstance(sched, Mapping) and sched.get("sampler_schedule_mode") is not None:
+                    sources.append((f"{prefix}schedule.sampler_schedule_mode", sched["sampler_schedule_mode"]))
+        return sources
+
+    storage_sources = _collect("motion_table_storage")
+    if len(storage_sources) > 1:
+        norm = {str(v).strip().lower() for _, v in storage_sources}
+        if len(norm) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in storage_sources)
+            errors.append(f"Conflicting motion_table_storage declarations: {detail}")
+
+    offset_sources = _collect("future_frame_offsets")
+    if len(offset_sources) > 1:
+        norm_off = {tuple(v) if isinstance(v, (list, tuple)) else (v,) for _, v in offset_sources}
+        if len(norm_off) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in offset_sources)
+            errors.append(f"Conflicting future_frame_offsets declarations: {detail}")
+
+    mode_sources = _collect("source_schedule_mode")
+    if len(mode_sources) > 1:
+        norm_mode = {str(v) for _, v in mode_sources}
+        if len(norm_mode) > 1:
+            detail = ", ".join(f"{src}={val!r}" for src, val in mode_sources)
+            errors.append(f"Conflicting source_schedule_mode declarations: {detail}")
+
+    for dk in ("control_delay_prob", "control_delay_prob_start", "control_delay_ramp"):
+        delay_sources: list[tuple[str, Any]] = []
+        for prefix, doc in docs:
+            fm = doc.get("flashmimic")
+            if isinstance(fm, Mapping) and fm.get(dk) is not None:
+                delay_sources.append((f"{prefix}flashmimic.{dk}", fm[dk]))
+            ov = doc.get("env_overrides")
+            if isinstance(ov, Mapping) and f"env.{dk}" in ov and ov[f"env.{dk}"] is not None:
+                delay_sources.append((f"{prefix}env_overrides.env.{dk}", ov[f"env.{dk}"]))
+            env_blk = doc.get("env")
+            if isinstance(env_blk, Mapping) and dk in env_blk and env_blk[dk] is not None:
+                delay_sources.append((f"{prefix}env.{dk}", env_blk[dk]))
+        if len(delay_sources) > 1:
+            first = delay_sources[0][1]
+            conflict = False
+            for _, val in delay_sources[1:]:
+                if isinstance(first, (list, tuple)) or isinstance(val, (list, tuple)):
+                    if list(first) != list(val):
+                        conflict = True
+                        break
+                elif _is_real(first) and _is_real(val) and abs(float(first) - float(val)) > 1e-9:
+                    conflict = True
+                    break
+            if conflict:
+                detail = ", ".join(f"{src}={val!r}" for src, val in delay_sources)
+                errors.append(f"Conflicting {dk} declarations: {detail}")
 _ALLOWED_ENGINE_KEYS = frozenset({
     "robot", "arm", "variant", "checkpoint_selection", "engine", "progress_clock",
     "wall_clock_minutes", "updates_per_minute", "schedule_steps", "total_updates",
@@ -326,6 +525,8 @@ def _runnable_missing_fields(
     training = doc.get("training")
     if not isinstance(training, Mapping) or not isinstance(training.get("use_amp"), bool):
         missing.append("training.use_amp (strict bool)")
+    if not isinstance(training, Mapping) or not isinstance(training.get("log_dir"), str) or not training["log_dir"].strip():
+        missing.append("training.log_dir (explicit non-empty output directory required)")
     algo = doc.get("algo") if isinstance(doc.get("algo"), Mapping) else {}
     for k in ("num_envs", "batch_size", "replay_buffer_n", "learning_starts", "gamma", "tau", "actor_lr", "critic_lr", "critic_hidden_dim", "num_atoms", "obs_normalization"):
         if algo.get(k) is None:
@@ -542,6 +743,8 @@ def check_config(
     warnings: list[str] = []
     raw = _load_structured(path)
     _check_unknown("top-level", raw, _ALLOWED_TOP_KEYS, errors)
+    _check_explicit_motion_param_conflicts(raw, errors)
+    _validate_dotted_targets(raw, errors)
 
     if base_config is not None:
         base_raw = _load_structured(base_config)
@@ -648,6 +851,18 @@ def check_config(
                             errors.append(f"Key {dk!r} in {bname} must start with {prefix!r}")
                         else:
                             _set_dotted(doc, dk, dv)
+
+    _validate_dotted_targets(doc, errors)
+
+    runtime_doc = doc.get("runtime")
+    if runtime_doc is not None:
+        if not isinstance(runtime_doc, Mapping):
+            errors.append(f"runtime must be a mapping, got {type(runtime_doc).__name__}")
+        else:
+            _check_unknown("runtime", runtime_doc, _ALLOWED_RUNTIME_KEYS, errors)
+            for rk, rv in runtime_doc.items():
+                if rv is not None and not isinstance(rv, bool):
+                    errors.append(f"runtime.{rk} must be a strict bool, got {rv!r}")
 
     if isinstance(doc.get("env"), Mapping):
         _check_unknown("env", doc["env"], _ALLOWED_ENV_KEYS, errors)

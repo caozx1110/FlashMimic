@@ -16,7 +16,7 @@
 #include "FlashMimicMotionPack.h"
 #include "onnxruntime_cxx_api.h"
 
-class State_FlashMimic : public FSMState
+class State_FlashMimic final : public FSMState
 {
 public:
     State_FlashMimic(int state_mode, std::string state_string);
@@ -33,7 +33,8 @@ private:
         float& out_infer_ms);
 
     std::string state_name_;
-    float step_dt_ = 0.02f;
+    float step_dt_ = flashmimic::kExpectedControlDtS;
+    int64_t step_dt_ns_ = 20000000LL;
     float lead_in_duration_s_ = 1.5f;
     std::filesystem::path log_output_dir_;
 
