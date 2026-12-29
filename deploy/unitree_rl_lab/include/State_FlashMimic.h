@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "FSM/State_RLBase.h"
 #include "FlashMimicControllerCore.h"
@@ -35,17 +36,28 @@ private:
     std::string state_name_;
     float step_dt_ = flashmimic::kExpectedControlDtS;
     int64_t step_dt_ns_ = 20000000LL;
-    float lead_in_duration_s_ = 1.5f;
+    float lead_in_duration_s_ = 0.0f;
+    float closed_loop_lead_in_s_ = 0.5f;
+    float settle_duration_s_ = 1.5f;
+    int ort_intra_op_threads_ = 2;
+    bool ort_graph_opt_all_ = true;
+    std::vector<int> cpu_affinity_cores_;
+    float kd_scale_parallel_roll_ = 1.0f;
+    float kd_scale_parallel_pitch_ = 1.0f;
+    float action_ema_alpha_ = 1.0f;
     std::filesystem::path log_output_dir_;
 
     flashmimic::MotionPack motion_pack_;
     flashmimic::DecoderParams decoder_params_;
+    std::array<float, flashmimic::kNumJoints> cmd_kd_sdk_{};
     std::unique_ptr<flashmimic::FlashMimicControllerCore> controller_;
     flashmimic::TelemetryLogger telemetry_;
 
-    // ONNX Runtime (single-threaded deterministic CPU execution)
+    // ONNX Runtime (pre-allocated memory info & run options for deterministic low-latency CPU execution)
     Ort::Env ort_env_{ORT_LOGGING_LEVEL_WARNING, "flashmimic_policy"};
     Ort::SessionOptions ort_opts_;
+    Ort::MemoryInfo ort_mem_info_{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
+    Ort::RunOptions ort_run_opts_{nullptr};
     std::unique_ptr<Ort::Session> ort_session_;
     std::string input_name_ = "obs";
     std::string output_name_ = "actions";

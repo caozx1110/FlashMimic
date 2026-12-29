@@ -56,4 +56,7 @@ Reports joint tracking RMSE, IMU tilt, peak torque utilization (`%` of actuator 
 
 ## 4. C++17 `unitree_rl_lab` Onboard Adapter
 
-See [`deploy/unitree_rl_lab/INTEGRATION.md`](../deploy/unitree_rl_lab/INTEGRATION.md) for the drop-in file mapping into `unitreerobotics/unitree_rl_lab`, FSM YAML configuration, hardware safety guardrails, and `make cpp-test` standalone verification.
+See [`deploy/unitree_rl_lab/INTEGRATION.md`](../deploy/unitree_rl_lab/INTEGRATION.md) for:
+- Drop-in file mapping into `unitreerobotics/unitree_rl_lab` (including the required `#include "State_FlashMimic.h"` registration and fail-closed `rt/lowcmd` channel guard in [`main_example.cpp`](../deploy/unitree_rl_lab/src/main_example.cpp)),
+- Real-G1 `Velocity -> FlashMimic -> Velocity` FSM config ([`fsm_config_snippet.yaml`](../deploy/unitree_rl_lab/config/fsm_config_snippet.yaml)) with closed-loop pre-roll (`0.5 s`), closed-loop upright `FixStand` settle (`1.5 s`), ONNX Runtime optimization + CPU core pinning, parallel 2-DoF roll damping compensation (`kd_scale_parallel_roll`), and non-blocking `/dev/shm` telemetry logging,
+- Optional deployment helpers ([`run_g1_ctrl.sh`](../deploy/unitree_rl_lab/scripts/run_g1_ctrl.sh), [`ram_telemetry_uploader.py`](../deploy/unitree_rl_lab/scripts/ram_telemetry_uploader.py)) and standalone `make cpp-test` verification.

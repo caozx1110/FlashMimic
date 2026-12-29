@@ -1,5 +1,14 @@
 # Merge into unitree_rl_lab/deploy/robots/g1_29dof/config/config.yaml under FSM:
-# Keep Passive (LT + B) as the unconditional emergency stop from every FlashMimic state.
+#
+# Notes from real Unitree G1 29-DoF deployment:
+#   - Trigger FlashMimic states from active Velocity balance (not open-loop FixStand) using
+#     closed_loop_lead_in_s (0.5 s) + settle_duration_s (1.5 s) -> finish_state: Velocity.
+#   - Use hold-based trigger syntax (e.g. `LT(2s) + right`) rather than `.on_pressed` so
+#     simultaneous trigger+button holds work reliably on the Unitree wireless controller.
+#   - Avoid pairing `RB` with `X` or `Y` as entry triggers in Velocity, because `RB + X`
+#     (Velocity) and `RB + Y` (FixStand) are exit chords inside FlashMimic states.
+#   - Keep `Passive: LT + B` bound as the unconditional emergency stop from every state.
+#   - Write 50 Hz telemetry to `/dev/shm/flashmimic` (RAM tmpfs) to avoid NVMe stalls on Orin.
 
 FSM:
   _:
@@ -13,40 +22,75 @@ FSM:
       id: 203
       type: FlashMimic
 
+  Passive:
+    transitions:
+      FixStand: LT + up
+
   FixStand:
     transitions:
-      Passive: LT + B.on_pressed
-      Velocity: RB + X.on_pressed
-      FlashMimic_Walk: LT(2s) + down.on_pressed
-      FlashMimic_Dance: LT(2s) + left.on_pressed
-      FlashMimic_Medley45s: LT(2s) + right.on_pressed
+      Passive: LT + B
+      Velocity: RB + X
+
+  Velocity:
+    transitions:
+      Passive: LT + B
+      FlashMimic_Walk: LT(2s) + right
+      FlashMimic_Dance: LT(2s) + left
+      FlashMimic_Medley45s: LT(2s) + down
 
   FlashMimic_Walk:
     transitions:
-      Passive: LT + B.on_pressed
-      FixStand: RB + Y.on_pressed
+      Passive: LT + B
+      FixStand: RB + Y
+      Velocity: RB + X
     policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/01_walk_turn_steady.bin
-    lead_in_duration_s: 1.5
-    finish_state: FixStand
-    log_output_dir: logs/flashmimic
+    lead_in_duration_s: 0.0
+    closed_loop_lead_in_s: 0.5
+    settle_duration_s: 1.5
+    ort_graph_opt_all: true
+    ort_intra_op_threads: 2
+    cpu_affinity_cores: [4, 5]
+    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_pitch: 1.0
+    action_ema_alpha: 1.0
+    finish_state: Velocity
+    log_output_dir: /dev/shm/flashmimic
 
   FlashMimic_Dance:
     transitions:
-      Passive: LT + B.on_pressed
-      FixStand: RB + Y.on_pressed
+      Passive: LT + B
+      FixStand: RB + Y
+      Velocity: RB + X
     policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/05_dance_wholebody_coord.bin
-    lead_in_duration_s: 1.5
-    finish_state: FixStand
-    log_output_dir: logs/flashmimic
+    lead_in_duration_s: 0.0
+    closed_loop_lead_in_s: 0.5
+    settle_duration_s: 1.5
+    ort_graph_opt_all: true
+    ort_intra_op_threads: 2
+    cpu_affinity_cores: [4, 5]
+    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_pitch: 1.0
+    action_ema_alpha: 1.0
+    finish_state: Velocity
+    log_output_dir: /dev/shm/flashmimic
 
   FlashMimic_Medley45s:
     transitions:
-      Passive: LT + B.on_pressed
-      FixStand: RB + Y.on_pressed
+      Passive: LT + B
+      FixStand: RB + Y
+      Velocity: RB + X
     policy_dir: config/policy/flashmimic/g1_default/
     motion_file: config/policy/flashmimic/motions/08_medley_45s_continuous.bin
-    lead_in_duration_s: 1.5
-    finish_state: FixStand
-    log_output_dir: logs/flashmimic
+    lead_in_duration_s: 0.0
+    closed_loop_lead_in_s: 0.5
+    settle_duration_s: 1.5
+    ort_graph_opt_all: true
+    ort_intra_op_threads: 2
+    cpu_affinity_cores: [4, 5]
+    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_pitch: 1.0
+    action_ema_alpha: 1.0
+    finish_state: Velocity
+    log_output_dir: /dev/shm/flashmimic

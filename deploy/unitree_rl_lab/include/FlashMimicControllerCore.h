@@ -57,6 +57,20 @@ constexpr std::array<float, kNumJoints> kDefaultJointPosSdk = {
      0.2f,  -0.2f, 0.0f, 0.6f,    0.0f,   0.0f, 0.0f
 };
 
+// Official unitree_rl_lab FixStand upright stance (SDK order, rad), used by closed-loop settle
+// to minimize leg-pose discontinuity when handing back to the Velocity policy.
+constexpr std::array<float, kNumJoints> kFixStandJointPosSdk = {
+    -0.1f, 0.0f, 0.0f, 0.3f, -0.2f, 0.0f,
+    -0.1f, 0.0f, 0.0f, 0.3f, -0.2f, 0.0f,
+     0.0f, 0.0f, 0.0f,
+     0.0f,  0.25f, 0.0f, 0.97f,  0.15f, 0.0f, 0.0f,
+     0.0f, -0.25f, 0.0f, 0.97f, -0.15f, 0.0f, 0.0f
+};
+
+// Parallel 2-DoF linkage joint indices in SDK order (L/R ankle and waist roll/pitch).
+constexpr std::array<size_t, 3> kParallelRollJointsSdk = {5, 11, 13};
+constexpr std::array<size_t, 3> kParallelPitchJointsSdk = {4, 10, 14};
+
 // Canonical G1 training PD gains from g1_flashmimic.xml (SDK order).
 constexpr std::array<float, kNumJoints> kSonicKpSdk = {
     99.098f, 99.098f, 40.179f, 99.098f, 28.501f, 28.501f,
@@ -203,6 +217,17 @@ inline std::array<float, 3> quat_to_rpy_xyz(const std::array<float, 4>& q)
     return {roll, pitch, yaw};
 }
 
+inline float tilt_rad_from_quat(const std::array<float, 4>& quat_wxyz)
+{
+    const auto q = quat_normalize(quat_wxyz);
+    const auto g = quat_apply_inverse(q, {0.0f, 0.0f, -1.0f});
+    if (!std::isfinite(g[2])) {
+        return std::numeric_limits<float>::infinity();
+    }
+    const float gz = std::clamp(-g[2], -1.0f, 1.0f);
+    return std::fabs(std::acos(gz));
+}
+
 // ---------------------------------------------------------------------------
 // Fixed-capacity chronological ring buffer (oldest -> newest, backfill on reset)
 // ---------------------------------------------------------------------------
@@ -347,7 +372,91 @@ struct DecoderParams
     std::array<float, kNumJoints> joint_limit_high_sdk = kJointLimitHighSdk;
     std::array<float, kNumJoints> torque_limit_model12_sdk = kTorqueLimitModel12Sdk;
     std::array<float, kNumJoints> torque_limit_g1_hw_sdk = kTorqueLimitG1HwSdk;
+    std::array<int, 10> future_frame_offsets = {1, 2, 3, 5, 8, 12, 18, 26, 37, 50};
 };
+
+// ---------------------------------------------------------------------------
+// Closed-Loop Pre-Roll & Upright Stand-Up Settle Helpers
+// ---------------------------------------------------------------------------
+
+// Build a synthetic closed-loop pre-roll MotionFrameView that smoothly cosine-blends the
+// reference joints and 10-frame lookahead goals from q_start_pol to motion_pack.frame(0).
+inline MotionFrameView fill_closed_loop_preroll_frame(
+    const MotionPack& pack,
+    const std::array<int, 10>& future_frame_offsets,
+    const std::array<float, kNumJoints>& q_start_pol,
+    uint32_t step_idx,
+    uint32_t preroll_steps,
+    std::array<float, kNumJoints>& out_q_pol,
+    const std::array<float, kNumJoints>& zero_dq_pol,
+    std::array<float, kGoalDim>& out_goal)
+{
+    const auto frame0 = pack.frame(0);
+    const float pi_f = static_cast<float>(kPiDouble);
+    const float u = static_cast<float>(step_idx + 1u) / static_cast<float>(preroll_steps);
+    const float w = 0.5f * (1.0f - std::cos(pi_f * u));
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        out_q_pol[i] = (1.0f - w) * q_start_pol[i] + w * frame0.q_ref_policy[i];
+    }
+    out_goal.fill(0.0f);
+    for (size_t fi = 0; fi < 10; ++fi) {
+        const size_t base = fi * 73;
+        const uint32_t off = static_cast<uint32_t>(future_frame_offsets[fi]);
+        if (step_idx + off < preroll_steps) {
+            out_goal[base + 3] = 1.0f;  // upright rot6 R00
+            out_goal[base + 6] = 1.0f;  // upright rot6 R11
+            const float uf = static_cast<float>(step_idx + off + 1u) / static_cast<float>(preroll_steps);
+            const float wf = 0.5f * (1.0f - std::cos(pi_f * uf));
+            for (size_t i = 0; i < kNumJoints; ++i) {
+                out_goal[base + 15 + i] = (1.0f - wf) * q_start_pol[i] + wf * frame0.q_ref_policy[i];
+            }
+        } else {
+            const uint32_t idx_f = std::min<uint32_t>(
+                step_idx + off - preroll_steps,
+                pack.num_frames() - 1u);
+            const auto future_frame = pack.frame(idx_f);
+            for (size_t k = 0; k < 73; ++k) {
+                out_goal[base + k] = frame0.goal_vec[base + k];
+            }
+            for (size_t i = 0; i < kNumJoints; ++i) {
+                out_goal[base + 15 + i] = future_frame.q_ref_policy[i];
+                out_goal[base + 44 + i] = future_frame.dq_ref_policy[i] * 0.1f;
+            }
+        }
+    }
+    return MotionFrameView{
+        out_q_pol.data(), zero_dq_pol.data(), frame0.root_quat_ref_wxyz, out_goal.data()};
+}
+
+// Build a stationary upright FixStand goal vector (all 10 lookahead slots upright at target pose)
+// and lock the reference quaternion yaw to the robot's current heading under q_align.
+inline void fill_fixstand_settle_buffers(
+    const std::array<float, 4>& current_quat_wxyz,
+    const std::array<float, 4>& q_align,
+    bool enable_yaw_alignment,
+    std::array<float, kNumJoints>& out_settle_pol,
+    std::array<float, kNumJoints>& out_zero_dq,
+    std::array<float, 4>& out_ref_q_stand,
+    std::array<float, kGoalDim>& out_stand_goal)
+{
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        out_settle_pol[i] = kFixStandJointPosSdk[kJointIdsMap[i]];
+        out_zero_dq[i] = 0.0f;
+    }
+    out_stand_goal.fill(0.0f);
+    for (size_t f = 0; f < 10; ++f) {
+        const size_t base = f * 73;
+        out_stand_goal[base + 3] = 1.0f;  // upright rot6 R00
+        out_stand_goal[base + 6] = 1.0f;  // upright rot6 R11
+        for (size_t i = 0; i < kNumJoints; ++i) {
+            out_stand_goal[base + 15 + i] = out_settle_pol[i];
+        }
+    }
+    const auto q_yaw_cur = yaw_only_quat(quat_normalize(current_quat_wxyz));
+    out_ref_q_stand = enable_yaw_alignment
+                          ? quat_normalize(quat_mul(quat_conjugate(q_align), q_yaw_cur))
+                          : q_yaw_cur;
+}
 
 struct SafeTargetResult
 {

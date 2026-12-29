@@ -328,6 +328,100 @@ void test_motion_pack_binary_io()
     std::filesystem::remove(tmp_nan);
 }
 
+void test_preroll_and_fixstand_settle_helpers()
+{
+    using namespace flashmimic;
+
+    // 1. tilt_rad_from_quat: upright, 45 deg pitch, and NaN fail-closed.
+    require(near(tilt_rad_from_quat({1.0f, 0.0f, 0.0f, 0.0f}), 0.0f, 1e-5f), "upright tilt == 0");
+    const float ang45 = 0.25f * static_cast<float>(kPiDouble);
+    const std::array<float, 4> q_p45{std::cos(0.5f * ang45), 0.0f, std::sin(0.5f * ang45), 0.0f};
+    require(near(tilt_rad_from_quat(q_p45), ang45, 1e-4f), "45 deg pitch tilt");
+    require(!std::isfinite(tilt_rad_from_quat({std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f, 0.0f})),
+            "NaN quat tilt must be non-finite");
+
+    // 2. Closed-loop pre-roll frame builder: smooth blend from startup pose -> clip frame 0,
+    //    upright pre-roll lookahead slots, and spliced clip lookahead slots.
+    const auto tmp = std::filesystem::temp_directory_path() / "flashmimic_preroll_test.bin";
+    Fbm1Header hdr{};
+    std::memcpy(hdr.magic, "FBM1", 4);
+    hdr.version = 1;
+    hdr.num_frames = 20;
+    hdr.num_joints = kNumJoints;
+    hdr.goal_dim = kGoalDim;
+    hdr.record_floats = kRecordFloats;
+    hdr.fps = 50.0f;
+    hdr.safe_lead_in_frames = 50;
+    hdr.flags = 3;
+
+    std::vector<float> payload(20 * kRecordFloats, 0.0f);
+    for (size_t f = 0; f < 20; ++f) {
+        float* row = payload.data() + f * kRecordFloats;
+        for (size_t i = 0; i < kNumJoints; ++i) {
+            row[i] = 0.25f + 0.01f * static_cast<float>(f);           // q_ref_policy
+            row[kNumJoints + i] = 1.0f + 0.1f * static_cast<float>(f);  // dq_ref_policy
+        }
+        row[2 * kNumJoints] = 1.0f;  // quat w
+    }
+    {
+        std::ofstream ofs(tmp, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(payload.data()),
+                  static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    }
+    MotionPack pack;
+    std::string err;
+    require(pack.load(tmp.string(), &err), err.c_str());
+
+    std::array<float, kNumJoints> q_start_pol{};
+    q_start_pol.fill(-0.15f);
+    std::array<float, kNumJoints> pr_q{}, zero_dq{};
+    std::array<float, kGoalDim> pr_goal{};
+    const DecoderParams dp{};
+
+    // Step 0 of 25: early lookahead offsets (<25) stay upright; far offsets (>=25) splice clip frames.
+    const auto f_first = fill_closed_loop_preroll_frame(
+        pack, dp.future_frame_offsets, q_start_pol, 0u, 25u, pr_q, zero_dq, pr_goal);
+    require(f_first.q_ref_policy[0] > -0.15f && f_first.q_ref_policy[0] < 0.25f,
+            "preroll step 0 blends between start and frame 0");
+    require(near(f_first.goal_vec[3], 1.0f) && near(f_first.goal_vec[6], 1.0f),
+            "early preroll lookahead slot stays upright");
+    // Offset index 7 is 26 -> 0 + 26 - 25 = clip frame 1 -> q_ref=0.26, scaled dq=0.1*1.1=0.11.
+    const size_t slot7 = 7 * 73;
+    require(near(f_first.goal_vec[slot7 + 15], 0.26f, 1e-5f), "spliced clip lookahead q_ref");
+    require(near(f_first.goal_vec[slot7 + 44], 0.11f, 1e-5f), "spliced clip lookahead dq_ref*0.1");
+
+    // Final preroll step (24 of 25): cosine weight == 1.0 -> exact frame 0 pose.
+    const auto f_last = fill_closed_loop_preroll_frame(
+        pack, dp.future_frame_offsets, q_start_pol, 24u, 25u, pr_q, zero_dq, pr_goal);
+    require(near(f_last.q_ref_policy[0], 0.25f, 1e-5f), "final preroll step reaches clip frame 0");
+    std::filesystem::remove(tmp);
+
+    // 3. FixStand settle buffers: locks yaw to current heading under arbitrary q_align.
+    const float yaw_align = 0.9f;
+    const float yaw_cur = -1.1f;
+    const std::array<float, 4> q_align{std::cos(0.5f * yaw_align), 0.0f, 0.0f, std::sin(0.5f * yaw_align)};
+    const std::array<float, 4> q_cur{std::cos(0.5f * yaw_cur), 0.0f, 0.0f, std::sin(0.5f * yaw_cur)};
+    std::array<float, kNumJoints> settle_pol{}, settle_zero_dq{};
+    std::array<float, 4> ref_q_stand{};
+    std::array<float, kGoalDim> stand_goal{};
+    fill_fixstand_settle_buffers(q_cur, q_align, true, settle_pol, settle_zero_dq, ref_q_stand, stand_goal);
+
+    // Verify aligned stand reference heading matches q_cur (relative rot6 == identity).
+    const auto q_aligned = quat_mul(q_align, ref_q_stand);
+    const auto rot6 = quat_to_rot6(quat_mul(quat_conjugate(q_cur), q_aligned));
+    const std::array<float, 6> id_rot6{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    for (size_t i = 0; i < 6; ++i) {
+        require(near(rot6[i], id_rot6[i], 1e-4f), "settle yaw lock identity rot6");
+    }
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        require(near(settle_pol[i], kFixStandJointPosSdk[kJointIdsMap[i]], 1e-6f),
+                "settle joint target matches FixStand");
+        require(near(stand_goal[9 * 73 + 15 + i], settle_pol[i], 1e-6f),
+                "all settle goal lookahead slots hold FixStand");
+    }
+}
+
 }  // namespace
 
 int main()
@@ -338,6 +432,7 @@ int main()
     test_safety_guards();
     test_cosine_lead_in_peak_velocity();
     test_motion_pack_binary_io();
+    test_preroll_and_fixstand_settle_helpers();
     std::cout << "[PASS] All FlashMimic C++17 controller core & motion pack checks succeeded.\n";
     return 0;
 }
