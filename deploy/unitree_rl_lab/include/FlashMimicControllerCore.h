@@ -632,6 +632,18 @@ public:
         last_physical_action_policy_.fill(0.0f);
     }
 
+    // Re-lock at clip frame zero without resetting pre-roll histories or guard state.
+    void realign_yaw(const std::array<float, 4>& pelvis_quat_wxyz, const float* ref_root_quat_wxyz)
+    {
+        if (params_.enable_yaw_alignment) {
+            q_align_ = compute_yaw_alignment_quat(pelvis_quat_wxyz, {
+                ref_root_quat_wxyz[0], ref_root_quat_wxyz[1],
+                ref_root_quat_wxyz[2], ref_root_quat_wxyz[3]});
+        } else {
+            q_align_ = {1.0f, 0.0f, 0.0f, 0.0f};
+        }
+    }
+
     void reset(
         const std::array<float, 4>& pelvis_quat_wxyz,
         const std::array<float, 3>& pelvis_ang_vel_b,
@@ -646,11 +658,7 @@ public:
             ref_frame.root_quat_ref_wxyz[2],
             ref_frame.root_quat_ref_wxyz[3],
         };
-        if (params_.enable_yaw_alignment) {
-            q_align_ = compute_yaw_alignment_quat(pelvis_quat_wxyz, ref_q);
-        } else {
-            q_align_ = {1.0f, 0.0f, 0.0f, 0.0f};
-        }
+        realign_yaw(pelvis_quat_wxyz, ref_q.data());
         last_physical_action_policy_.fill(0.0f);
         reset_safety_guard_state();
 

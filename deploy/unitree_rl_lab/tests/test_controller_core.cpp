@@ -70,8 +70,8 @@ void test_obs_builder_and_decoder()
     params.gain_max_g1 = 4.5f;
     params.vff_tau = 0.0637f;
     params.action_clip_value = 20.0f;
-    params.enable_joint_limit_clamp = false;
-    params.enable_torque_guard = false;
+    require(!params.enable_joint_limit_clamp && !params.enable_torque_guard,
+            "joint clamp and torque guard are opt-in");
 
     FlashMimicControllerCore core(params);
 
@@ -124,6 +124,21 @@ void test_obs_builder_and_decoder()
     for (size_t i = 0; i < kNumJoints; ++i) {
         require(near(obs2[newest_act_offset + i], cmd.clipped_physical_action_policy[i], 1e-5f),
                 "last_action history stores clipped physical action");
+    }
+
+    // The pelvis drifted during pre-roll, and the clip starts at a different heading.
+    const std::array<float, 4> drifted{std::cos(0.1f), 0.0f, 0.0f, std::sin(0.1f)};
+    q_ref_quat = {std::cos(-0.3f), 0.0f, 0.0f, std::sin(-0.3f)};
+    core.realign_yaw(drifted, frame.root_quat_ref_wxyz);
+    core.build_observation(drifted, ang_vel, q_sdk, dq_sdk, frame, obs2);
+    const std::array<float, 6> identity{1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    for (size_t i = 0; i < identity.size(); ++i) {
+        require(near(obs2[930 + 9 * 6 + i], identity[i]), "frame zero re-locks relative yaw");
+    }
+    for (size_t i = 0; i < kNumJoints; ++i) {
+        require(near(obs2[newest_act_offset + i], cmd.clipped_physical_action_policy[i]) &&
+                near(obs2[newest_act_offset - kNumJoints + i], cmd.clipped_physical_action_policy[i]),
+                "yaw re-lock preserves both last action and pre-roll history");
     }
 
     // Negative or excessive (> action_clip_value) atanh_bound fails closed in decode_action.

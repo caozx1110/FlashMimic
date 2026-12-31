@@ -228,15 +228,36 @@ void test_warn_not_block_banner_and_overrides(const std::filesystem::path& tmp)
                 "warns joint limit clamp disabled with standardized [WARNING] marker");
     }
 
-    // 4. Missing safety: section falls back cleanly to safe defaults with warning (never blocks!).
+    // 4. Missing safety section keeps both guards opt-in.
     make_bundle(tmp, "b_nosafety", make_deploy_yaml(""));
     spdlog::clear_mock_logs();
     set_fsm_config(tmp, "FM_NoSafe", "b_nosafety", "clip.bin");
     {
         State_FlashMimic st(204, "FM_NoSafe");
         require(mock_log_contains("WARN", "flashmimic_decoder.safety omitted"),
-                "warns when safety section omitted and falls back to safe defaults");
+                "warns when safety section omitted");
+        require(mock_log_contains("WARN", "TORQUE GUARD DISABLED") &&
+                mock_log_contains("WARN", "JOINT LIMIT CLAMP DISABLED"),
+                "omitted safety section preserves disabled guard defaults");
     }
+}
+
+void test_shared_ort_warmup(const std::filesystem::path& tmp)
+{
+    write_motion_pack(tmp / "shared.bin");
+    make_bundle(tmp, "shared", make_deploy_yaml());
+    const int sessions = Ort::Session::created;
+    const int runs = Ort::Session::runs;
+    set_fsm_config(tmp, "Walk", "shared", "shared.bin");
+    State_FlashMimic walk(220, "Walk");
+    set_fsm_config(tmp, "Dance", "./shared", "shared.bin");
+    State_FlashMimic dance(221, "Dance");
+    require(Ort::Session::created == sessions + 1 && Ort::Session::runs == runs + 3,
+            "same policy and options share a session warmed up exactly three times");
+    set_fsm_config(tmp, "Single", "shared", "shared.bin", "    ort_intra_op_threads: 1\n");
+    State_FlashMimic single(222, "Single");
+    require(Ort::Env::created == 1 && Ort::Session::created == sessions + 2 &&
+            Ort::Session::runs == runs + 6, "different thread counts share only the environment");
 }
 
 void test_basic_sanity_and_50hz_rejections(const std::filesystem::path& tmp)
@@ -445,6 +466,8 @@ void test_runtime_imu_flip_and_passive_fault_frames(const std::filesystem::path&
         st.lowstate = &lowstate_holder;
         reset_healthy();
         lowstate_holder.msg_.imu_state().quaternion() = {0.0f, 1.0f, 0.0f, 0.0f};
+        // At this velocity only scaled damping reaches the torque guard at enter().
+        lowstate_holder.msg_.motor_state()[5].dq() = 11.0f;
 
         st.enter();
         require(!st.registered_checks.front().first(),
@@ -454,6 +477,10 @@ void test_runtime_imu_flip_and_passive_fault_frames(const std::filesystem::path&
         // Verify parallel 2-DoF roll kd scaling (1.70x ONLY on SDK {5, 11, 13}).
         require(std::fabs(lowcmd_holder.msg_.motor_cmd()[5].kd_ - flashmimic::kSonicKdSdk[5] * 1.70f) < 1e-4f,
                 "parallel roll joint 5 gets 1.70x kd");
+        const auto& roll = lowcmd_holder.msg_.motor_cmd()[5];
+        const float tau = roll.kp_ * (roll.q_ - flashmimic::kDefaultJointPosSdk[5]) - roll.kd_ * 11.0f;
+        require(std::fabs(tau + 0.90f * flashmimic::kTorqueLimitG1HwSdk[5]) < 1e-4f,
+                "controller torque guard uses exactly the commanded scaled kd");
         require(std::fabs(lowcmd_holder.msg_.motor_cmd()[4].kd_ - flashmimic::kSonicKdSdk[4]) < 1e-4f,
                 "parallel pitch joint 4 keeps 1.0x kd");
         st.run();
@@ -517,6 +544,11 @@ void test_runtime_imu_flip_and_passive_fault_frames(const std::filesystem::path&
         st.enter();
         require(!st.registered_checks.front().first(), "healthy enter() arms cleanly before transient NaN test");
         st.run();
+        for (size_t j = 0; j < flashmimic::kNumJoints; ++j) {
+            const auto& motor = lowcmd_holder.msg_.motor_cmd()[j];
+            require(motor.kp_ == flashmimic::kSonicKpSdk[j] && motor.kd_ == flashmimic::kSonicKdSdk[j],
+                    "default PD gains match training on every joint");
+        }
         require(lowcmd_holder.msg_.motor_cmd()[0].kp_ > 0.0f, "healthy run() publishes active kp");
 
         // Inject single-tick NaN gyro and invoke run() IMMEDIATELY with ZERO sleep.
@@ -585,9 +617,21 @@ void test_runtime_imu_flip_and_passive_fault_frames(const std::filesystem::path&
         st.lowstate = &lowstate_holder;
         reset_healthy();
         spdlog::clear_mock_logs();
+        // Simulate yaw drift between the final pre-roll sample and the first clip sample.
+        int tick = 0;
+        float frame_zero_cos = 0.0f;
+        Ort::Session::observe = [&](const float* obs) {
+            ++tick;
+            if (tick == 3) {
+                std::lock_guard<std::mutex> lock(lowstate_holder.mutex_);
+                lowstate_holder.msg_.imu_state().quaternion() = {std::cos(0.1f), 0, 0, std::sin(0.1f)};
+            } else if (tick == 4) {
+                frame_zero_cos = obs[930 + 9 * 6];  // newest root rotation R00
+            }
+        };
         st.enter();
         for (int wait_i = 0; wait_i < 40; ++wait_i) {
-            if (mock_log_contains("INFO", "Closed-loop pre-roll done")) {
+            if (st.registered_checks.back().first()) {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -596,6 +640,9 @@ void test_runtime_imu_flip_and_passive_fault_frames(const std::filesystem::path&
                 mock_log_contains("INFO", " | 3 | "),
                 "0.06 s closed-loop pre-roll executes exact 3 steps (not 4)");
         st.exit();
+        Ort::Session::observe = {};
+        require(std::fabs(frame_zero_cos - 1.0f) < 1e-5f,
+                "first clip inference sees yaw re-locked to the latest IMU sample");
     }
 
     // Case 8: Startup NaN motor position -> Passive zero-gain finite frame.
@@ -654,6 +701,7 @@ int main()
     std::filesystem::create_directories(tmp);
 
     test_non_virtual_destructor_contract();
+    test_shared_ort_warmup(tmp);
     test_warn_not_block_banner_and_overrides(tmp);
     test_basic_sanity_and_50hz_rejections(tmp);
     test_runtime_imu_flip_and_passive_fault_frames(tmp);

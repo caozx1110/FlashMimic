@@ -1,9 +1,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -40,7 +42,8 @@ namespace Ort
 
 struct Env
 {
-    Env(OrtLoggingLevel, const char*) {}
+    static inline int created = 0;
+    Env(OrtLoggingLevel, const char*) { ++created; }
 };
 
 struct SessionOptions
@@ -107,7 +110,10 @@ struct Session
 {
     static inline std::array<float, 29> next_action{};
 
-    Session(Env&, const char*, SessionOptions&) {}
+    static inline std::atomic<int> created{0};
+    static inline std::atomic<int> runs{0};
+    static inline std::function<void(const float*)> observe;
+    Session(Env&, const char*, SessionOptions&) { ++created; }
 
     size_t GetInputCount() const { return 1; }
     size_t GetOutputCount() const { return 1; }
@@ -128,12 +134,14 @@ struct Session
     void Run(
         const RunOptions&,
         const char* const*,
-        const Value*,
+        const Value* inputs,
         size_t,
         const char* const*,
         Value* out_tensors,
         size_t out_count)
     {
+        ++runs;
+        if (observe) observe(inputs[0].ptr);
         if (out_count > 0 && out_tensors && out_tensors[0].ptr && out_tensors[0].count >= 29) {
             std::memcpy(out_tensors[0].ptr, next_action.data(), 29 * sizeof(float));
         }

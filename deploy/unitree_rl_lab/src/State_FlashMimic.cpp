@@ -12,8 +12,10 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 
 #ifdef __linux__
 #include <pthread.h>
@@ -316,7 +318,6 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
 
     // Build commanded motor kd array: adjust ONLY the 6 parallel 2-DoF joints
     // (L/R ankle pitch/roll and waist pitch/roll); leave hip/knee/arm/wrist untouched.
-    // Keep decoder_params_.kd_sdk nominal so torque estimates reflect true physical damping.
     cmd_kd_sdk_ = decoder_params_.kd_sdk;
     for (size_t j : flashmimic::kParallelRollJointsSdk) {
         cmd_kd_sdk_[j] = decoder_params_.kd_sdk[j] * kd_scale_parallel_roll_;
@@ -332,6 +333,9 @@ State_FlashMimic::State_FlashMimic(int state_mode, std::string state_string)
                 std::to_string(j));
         }
     }
+
+    // Use the commanded damping for both telemetry and the torque guard.
+    decoder_params_.kd_sdk = cmd_kd_sdk_;
 
     if (cfg["log_output_dir"]) {
         log_output_dir_ = cfg["log_output_dir"].as<std::string>();
@@ -627,16 +631,6 @@ void State_FlashMimic::load_decoder_params_from_yaml(const YAML::Node& deploy_cf
         }
     }
 
-    if (safety_section_missing_) {
-        // Fall back cleanly to safe Rev 1.0 Mode 5 defaults (with prominent banner warning).
-        decoder_params_.enable_joint_limit_clamp = true;
-        decoder_params_.enable_torque_guard = true;
-        decoder_params_.torque_guard_ratio = 0.90f;
-        decoder_params_.use_hw_88nm_hip_pitch_limit = true;
-        decoder_params_.use_sim_mode12_torque_profile = false;
-        decoder_params_.bad_orientation_limit_rad = 1.0f;
-    }
-
     // Essential basic sanity checks only (no bureaucratic schema/mode rejections).
     if (!std::isfinite(decoder_params_.gain_g0) || decoder_params_.gain_g0 <= 0.0f) {
         throw std::runtime_error("State_FlashMimic deploy.yaml 'normalized_action_gain' must be finite and > 0");
@@ -699,9 +693,8 @@ void State_FlashMimic::log_safety_banner(const char* phase) const
 
     if (safety_section_missing_) {
         spdlog::warn(
-            "  [WARNING] flashmimic_decoder.safety omitted in deploy.yaml; "
-            "falling back to safe Unitree G1 Rev 1.0 Mode 5 defaults "
-            "(clamp=ON, torque_guard=ON@0.90, bad_orientation=1.00 rad).");
+            "  [WARNING] flashmimic_decoder.safety omitted in deploy.yaml. "
+            "Using defaults (clamp=OFF, torque_guard=OFF, bad_orientation=1.00 rad).");
     }
 
     // 1. Orientation Guard (prominently remind users about flips / ground get-up in BOTH states)
@@ -853,13 +846,34 @@ void State_FlashMimic::write_passive_safe_lowcmd(
 
 void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
 {
-    ort_opts_.SetIntraOpNumThreads(ort_intra_op_threads_);
-    ort_opts_.SetInterOpNumThreads(1);
-    ort_opts_.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    ort_opts_.SetGraphOptimizationLevel(
+    struct CachedSession {
+        std::shared_ptr<Ort::Session> session;
+        std::string input_name;
+        std::string output_name;
+    };
+    using Key = std::tuple<std::filesystem::path, int, bool, std::vector<int>>;
+    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "flashmimic_policy");
+    static std::mutex cache_mutex;
+    static std::map<Key, CachedSession> cache;
+    const Key key{std::filesystem::canonical(onnx_path), ort_intra_op_threads_,
+                  ort_graph_opt_all_, cpu_affinity_cores_};
+    // Serialize construction through warmup so concurrent states create only one worker pool.
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    if (const auto it = cache.find(key); it != cache.end()) {
+        ort_session_ = it->second.session;
+        input_name_ = it->second.input_name;
+        output_name_ = it->second.output_name;
+        return;
+    }
+
+    Ort::SessionOptions opts;
+    opts.SetIntraOpNumThreads(ort_intra_op_threads_);
+    opts.SetInterOpNumThreads(1);
+    opts.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    opts.SetGraphOptimizationLevel(
         ort_graph_opt_all_ ? GraphOptimizationLevel::ORT_ENABLE_ALL
                            : GraphOptimizationLevel::ORT_ENABLE_EXTENDED);
-    ort_opts_.AddConfigEntry("session.intra_op.allow_spinning", "1");
+    opts.AddConfigEntry("session.intra_op.allow_spinning", "1");
 
     // Temporarily pin the calling thread during Session creation so ORT intra-op workers
     // inherit the requested dedicated CPU cores, then restore the caller's original affinity.
@@ -873,7 +887,7 @@ void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
     }
 #endif
     try {
-        ort_session_ = std::make_unique<Ort::Session>(ort_env_, onnx_path.c_str(), ort_opts_);
+        ort_session_ = std::make_shared<Ort::Session>(env, onnx_path.c_str(), opts);
     } catch (...) {
 #ifdef __linux__
         if (saved_orig) {
@@ -911,6 +925,7 @@ void State_FlashMimic::init_onnx_session(const std::filesystem::path& onnx_path)
     for (int w = 0; w < 3; ++w) {
         (void)run_onnx_inference(dummy_obs, warmup_ms);
     }
+    cache.emplace(key, CachedSession{ort_session_, input_name_, output_name_});
 }
 
 std::array<float, flashmimic::kNumJoints> State_FlashMimic::run_onnx_inference(
@@ -939,6 +954,8 @@ std::array<float, flashmimic::kNumJoints> State_FlashMimic::run_onnx_inference(
     return action;
 }
 
+// FSMState holds the lowcmd lock across enter() and run(), including Passive fault writes.
+// The policy thread only updates target_q_sdk_ under cmd_mtx_.
 void State_FlashMimic::enter()
 {
     motion_finished_.store(false, std::memory_order_release);
@@ -1301,6 +1318,9 @@ void State_FlashMimic::enter()
                     read_state(quat_wxyz, gyro_b, q_sdk, dq_sdk);
                     if (!check_imu_or_fault(quat_wxyz, gyro_b, "clip", step_idx)) {
                         break;
+                    }
+                    if (step_idx == 0u) {
+                        controller_->realign_yaw(quat_wxyz, ref_frame.root_quat_ref_wxyz);
                     }
                     controller_->build_observation(quat_wxyz, gyro_b, q_sdk, dq_sdk, ref_frame, obs);
                 } else if (!check_imu_or_fault(quat_wxyz, gyro_b, "clip", step_idx)) {

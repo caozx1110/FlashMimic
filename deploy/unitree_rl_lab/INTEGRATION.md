@@ -13,11 +13,15 @@ Assuming `unitreerobotics/unitree_rl_lab` is cloned at `$UNITREE_RL_LAB`:
 | `include/State_FlashMimic.h` | `deploy/robots/g1_29dof/include/State_FlashMimic.h` | `REGISTER_FSM(State_FlashMimic)` FSM state header (non-virtual destructor matching `unitree_rl_lab` `FSMState`) |
 | `src/State_FlashMimic.cpp` | `deploy/robots/g1_29dof/src/State_FlashMimic.cpp` | 50 Hz real-time ONNXRuntime loop with closed-loop pre-roll, closed-loop FixStand settle, ORT optimization/pinning, parallel 2-DoF damping compensation, prominent safety banner, Passive zero-gain fault frames, and non-blocking async telemetry flush |
 | `src/main_example.cpp` | `deploy/robots/g1_29dof/main.cpp` (reference) | Shows required `#include "State_FlashMimic.h"` linker registration and fail-closed `rt/lowcmd` channel guard |
+| `framework_patches/FSM/{BaseState,CtrlFSM,FSMState}.h` | `deploy/include/FSM/` | Install together. The FSM locks `lowcmd` before each `enter()` and `run()` and calls `unlockAndPublish()` afterward, including initial entry and transitions. |
+| `framework_patches/isaaclab/devices/keyboard/keyboard.h` | `deploy/include/isaaclab/devices/keyboard/keyboard.h` | Skips the reader thread on non-TTY stdin so detached launches with `</dev/null` leave CPU core 4 available for inference. |
 | `config/fsm_config_snippet.yaml` | `deploy/robots/g1_29dof/config/config.yaml` (merge) | Conflict-free `Velocity -> FlashMimic -> Velocity` FSM configuration |
 | `scripts/run_g1_ctrl.sh` | `deploy/robots/g1_29dof/scripts/run_g1_ctrl.sh` (optional) | Duplicate-process-safe launcher with optional relocatable `libs/` and `/dev/shm` console logging |
 | `scripts/ram_telemetry_uploader.py` | `deploy/robots/g1_29dof/scripts/ram_telemetry_uploader.py` (optional) | Zero-disk-IO RAM CSV uploader to a workstation HTTP receiver |
 | `exported/policy.onnx` + `params/deploy.yaml` | `deploy/robots/g1_29dof/config/policy/flashmimic/g1_default/` | Exported policy & canonical G1 PD / decoder config |
 | `motions/*.bin` | `deploy/robots/g1_29dof/config/policy/flashmimic/motions/` | 50 Hz binary motion packs |
+
+Copy the contents of `framework_patches/` into `$UNITREE_RL_LAB/deploy/include/` and rebuild all FSM states together. State callbacks write commands under the framework lock. Do not lock or publish `lowcmd` again inside them.
 
 ## 2. Critical Interface Contracts & Real-G1 Lessons
 
@@ -26,9 +30,11 @@ Assuming `unitreerobotics/unitree_rl_lab` is cloned at `$UNITREE_RL_LAB`:
 3. **Closed-Loop Pre-Roll & Settle for `Velocity` Handover**:
    - On a standing floor, avoid open-loop PD interpolation (`lead_in_duration_s: 0.0`) toward asymmetric mid-stride clip frames, which lacks active balance feedback.
    - Instead, trigger FlashMimic states from active `Velocity` balance with `closed_loop_lead_in_s: 0.5` (smoothly cosine-blending reference joints and lookahead goals from measured stance to clip frame 0 under active 50 Hz RL balance) and `settle_duration_s: 1.5` (closed-loop upright stand-up to the official `FixStand` stance with locked current yaw) before returning to `finish_state: Velocity`.
-4. **Onboard Latency & Parallel 2-DoF Damping Compensation**:
-   - Enabling `ort_graph_opt_all: true`, `ort_intra_op_threads: 2`, and `cpu_affinity_cores: [4, 5]` (with constructor warmup and pre-allocated ORT memory info) reduces Jetson Orin NX inference time from ~5.3 ms to ~2.6 ms.
-   - Real G1 parallel 2-DoF ankle/waist linkages exhibit lower effective roll damping than serial URDF defaults. Set `kd_scale_parallel_roll: 1.70` and `kd_scale_parallel_pitch: 1.0` to compensate only SDK joints `{5, 11, 13}` in `lowcmd` while leaving hip, knee, yaw, and arm gains untouched. Note that the torque-guard PD model uses the nominal `damping` table from `deploy.yaml` (`decoder_params_.kd_sdk`), whereas parallel damping scaling is applied at motor command publication (`lowcmd`) after validating that all scaled `kd` values remain finite.
+   - At clip frame 0 after pre-roll, `realign_yaw()` uses the latest IMU reading and the clip heading. It preserves the last physical action and all ten frames of observation history.
+4. **Shared inference and motor gains**
+   - States share one ORT environment. Matching policy paths, thread counts, graph optimization levels and CPU affinity settings share one session and three warmup runs. The snippet pins workers to cores `[4, 5]` on Linux.
+   - Keep `kd_scale_parallel_roll` and `kd_scale_parallel_pitch` at `1.0` for training PD gains. Overrides apply to roll joints `{5, 11, 13}` and pitch joints `{4, 10, 14}`. Both `tau_est` and the torque guard use the commanded damping.
+   - In `params/deploy.yaml`, `flashmimic_decoder.safety.enable_joint_limit_clamp` and `enable_torque_guard` default to `false`, including when the safety section is omitted. The orientation guard remains enabled by default.
 5. **Non-Blocking Zero-Disk-IO Telemetry**:
    - `State_FlashMimic::exit()` moves the pre-allocated RAM telemetry buffer to a detached background writer so the `FlashMimic -> Velocity` handover never blocks on CSV I/O.
    - Point `log_output_dir` to `/dev/shm/flashmimic` (RAM tmpfs) on Jetson Orin to avoid NVMe writeback stalls during continuous testing, and optionally stream completed CSVs off the robot with `scripts/ram_telemetry_uploader.py`.

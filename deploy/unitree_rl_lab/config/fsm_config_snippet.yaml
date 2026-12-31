@@ -8,6 +8,9 @@
 #   - Avoid pairing `RB` with `X` or `Y` as entry triggers in Velocity, because `RB + X`
 #     (Velocity) and `RB + Y` (FixStand) are exit chords inside FlashMimic states.
 #   - Keep `Passive: LT + B` bound as the unconditional emergency stop from every state.
+#   - Install all four framework_patches headers under deploy/include before building.
+#   - Keep training PD gains (1.0x). In deploy.yaml, flashmimic_decoder.safety defaults
+#     to enable_joint_limit_clamp: false and enable_torque_guard: false.
 #   - Write 50 Hz telemetry to `/dev/shm/flashmimic` (RAM tmpfs) to avoid NVMe stalls on Orin.
 
 FSM:
@@ -51,7 +54,7 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
     finish_state: Velocity
@@ -70,7 +73,7 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
     finish_state: Velocity
@@ -89,7 +92,7 @@ FSM:
     ort_graph_opt_all: true
     ort_intra_op_threads: 2
     cpu_affinity_cores: [4, 5]
-    kd_scale_parallel_roll: 1.70
+    kd_scale_parallel_roll: 1.0
     kd_scale_parallel_pitch: 1.0
     action_ema_alpha: 1.0
     finish_state: Velocity

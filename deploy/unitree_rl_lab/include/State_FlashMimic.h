@@ -61,12 +61,10 @@ private:
     std::unique_ptr<flashmimic::FlashMimicControllerCore> controller_;
     flashmimic::TelemetryLogger telemetry_;
 
-    // ONNX Runtime (pre-allocated memory info & run options for deterministic low-latency CPU execution)
-    Ort::Env ort_env_{ORT_LOGGING_LEVEL_WARNING, "flashmimic_policy"};
-    Ort::SessionOptions ort_opts_;
+    // Only the session is shared across states. Each state owns its inference buffers.
     Ort::MemoryInfo ort_mem_info_{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
     Ort::RunOptions ort_run_opts_{nullptr};
-    std::unique_ptr<Ort::Session> ort_session_;
+    std::shared_ptr<Ort::Session> ort_session_;
     std::string input_name_ = "obs";
     std::string output_name_ = "actions";
 
