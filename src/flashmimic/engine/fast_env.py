@@ -577,6 +577,28 @@ def fused_critic_2d(
             c += 32
 
 
+@wp.kernel
+def write_critic_time_left(
+    ends: IntVector, clip: IntVector, frame: IntVector,
+    critic: F, terminal_critic: F, done: wp.array(dtype=wp.uint8),
+    col: int, inv_time_scale: float, mode: int,
+):
+    """Append opt-in asymmetric Critic-only ``exp(-time_left / scale)`` scalar feature.
+
+    Strictly writes column ``col`` of ``critic`` (and ``terminal_critic`` when
+    ``mode == 1 and done``). Actor observation is never modified.
+    """
+    i = wp.tid()
+    is_done = done[i] != wp.uint8(0)
+    if mode == 2 and not is_done:
+        return
+    save = mode == 1 and is_done
+    last = ends[clip[i]] - 1
+    rem_s = 0.02 * float(wp.max(0, last - frame[i]))
+    val = wp.exp(-rem_s * inv_time_scale)
+    _wc(critic, terminal_critic, i, col, val, save)
+
+
 def reference_kernels(kernel):
     return wp.overload(kernel, {"table": F}), wp.overload(kernel, {"table": RefWindow})
 

@@ -202,7 +202,7 @@ def _build_mirror_layout(
                 support_names = body_names if support_body_names is None else support_body_names
                 for _ in range(support_feature_groups(support_include_log_force)):
                     layout.bodies(support_names, (1.0,), spec=spec)
-            elif name in ("reward_group_sum", "supermimic_root_height"):
+            elif name in ("reward_group_sum", "supermimic_root_height", "critic_time_left"):
                 layout.block((1.0,))
             elif name == "terrain_height_scan":
                 from flashmimic.tasks.analytical_terrain import height_scan_mirror_perm

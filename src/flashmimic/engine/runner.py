@@ -476,8 +476,11 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
                         f"({sup_log!r} != env body_support.include_log_force {bs['include_log_force']!r})"
                     )
 
+            extra_c_dim = (
+                1 if env.get("critic_time_left_scale", fm.get("critic_time_left_scale")) is not None else 0
+            )
             exp_a = spec.actor_dim + (121 if (terr_on and not actor_blind) else 0)
-            exp_c = spec.critic_dim(len(bs["body_names"])) + ((121 + 13 * slots) if terr_on else 0)
+            exp_c = spec.critic_dim(len(bs["body_names"])) + ((121 + 13 * slots) if terr_on else 0) + extra_c_dim
             try:
                 from flashmimic.algorithms.mirror import ReplayMirrorTransform
 
@@ -510,7 +513,7 @@ def check_runnable_completeness(cfg: Mapping[str, Any], spec: RobotSpec) -> list
                     "sonic_future_command": int(rkw.get("future_frames", 10)) * 2 * spec.dof,
                     "robot_body_pos_b": 3 * len(rkw["body_names"]), "robot_body_ori_b": 6 * len(rkw["body_names"]),
                     "robot_body_support": (3 if eff_sup_log else 2) * len(eff_sup_bodies),
-                    "reward_group_sum": 1, "supermimic_root_height": 1,
+                    "reward_group_sum": 1, "supermimic_root_height": 1, "critic_time_left": 1,
                     "terrain_height_scan": hgrid[0] * hgrid[1], "terrain_boxes": 12 * 13,
                 }
                 for lbl, seq_t, exp_w in (("actor", _short_terms(rkw["actor_terms"]), exp_a), ("critic", _short_terms(rkw["critic_terms"]), exp_c)):
@@ -1304,10 +1307,22 @@ def validate_training_config(
         "control_delay_prob", "control_delay_prob_start", "control_delay_ramp",
         "wrist_load_dr", "mjwarp_nconmax", "mjwarp_njmax",
         "acceleration_gate", "physics_feasible_dr", "excitation_sampling",
-        "upper_body_lead", "hardware_dr",
+        "upper_body_lead", "hardware_dr", "critic_time_left_scale",
     ):
         if key in fm and fm[key] is not None:
             env_cfg[key] = deepcopy(fm[key])
+    raw_tl = env_cfg.get("critic_time_left_scale")
+    if raw_tl is not None:
+        if isinstance(raw_tl, bool) or not isinstance(raw_tl, (int, float)) or float(raw_tl) <= 0.0:
+            raise ValueError(f"critic_time_left_scale must be > 0 or null, got {raw_tl!r}")
+    # Ensure asymmetric critic time_left mirror term is synced when passed directly without merge_overlay.
+    rbt_sync = ap.get("replay_batch_transform")
+    if isinstance(rbt_sync, dict) and isinstance(rbt_sync.get("kwargs"), dict):
+        ct_sync = rbt_sync["kwargs"].get("critic_terms")
+        if isinstance(ct_sync, list):
+            c_names_s = {t[0] for t in ct_sync if isinstance(t, (list, tuple)) and len(t) == 2}
+            if raw_tl is not None and "critic_time_left" not in c_names_s:
+                ct_sync.append(["critic_time_left", 1])
     if offsets is not None:
         motion_params["future_frame_offsets"] = list(offsets)
 
@@ -1332,7 +1347,10 @@ def validate_training_config(
     )
     eff_critic_dim: int | None = None
     if isinstance(bs_names, list) and bs_names:
-        eff_critic_dim = spec.critic_dim(len(bs_names)) + (121 + 13 * terrain_slots if terrain_enabled else 0)
+        extra_c = 1 if env_cfg.get("critic_time_left_scale") is not None else 0
+        eff_critic_dim = (
+            spec.critic_dim(len(bs_names)) + (121 + 13 * terrain_slots if terrain_enabled else 0) + extra_c
+        )
 
     dist_map = {
         "Sampling": "failure_bins_plus_inv_sqrt_coverage",

@@ -43,9 +43,36 @@ def apply_configured_critic_expansion(
             temperature_lr=temp_lr,
             temperature_lr_end=temp_lr_end,
         )
+    from .equiv_critic import (
+        apply_critic_split_first_layer,
+        apply_equivariant_critic,
+        resolve_critic_reflection_tables,
+    )
     from .value_heads import apply_critic_expansion
 
-    apply_critic_expansion(learner, _algo_param(algo_cfg, "critic_expansion", 4))
+    expansion = _algo_param(algo_cfg, "critic_expansion", 4)
+    equiv_mode = str(_algo_param(algo_cfg, "critic_equivariant_mode", "none") or "none").strip().lower()
+    split_first = bool(_algo_param(algo_cfg, "critic_split_first_layer", False))
+    if equiv_mode != "none":
+        c_perm, c_sign, a_perm, a_sign = resolve_critic_reflection_tables(
+            algo_cfg,
+            critic_obs_dim=int(learner.critic_obs_dim),
+            action_dim=int(learner.action_dim),
+            spec=getattr(learner, "robot_spec", None),
+        )
+        apply_equivariant_critic(
+            learner,
+            mode=equiv_mode,
+            expansion=int(4 if expansion is None else expansion),
+            obs_perm=c_perm,
+            obs_sign=c_sign,
+            act_perm=a_perm,
+            act_sign=a_sign,
+        )
+    else:
+        apply_critic_expansion(learner, expansion)
+        if split_first:
+            apply_critic_split_first_layer(learner)
     vec_spec = _algo_param(algo_cfg, "vector_c51", None)
     if vec_spec is not None:
         from omegaconf import OmegaConf

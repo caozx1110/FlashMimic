@@ -38,6 +38,7 @@ ALLOWED_FLASHMIMIC_KEYS = frozenset({
     "exact_reflection_equivariance", "disable_sensors", "prune_self_collision",
     "ema_half_life_ratio", "acceleration_gate", "physics_feasible_dr",
     "excitation_sampling", "upper_body_lead", "hardware_dr",
+    "critic_time_left_scale",
 })
 
 ALLOWED_ALGO_KEYS = frozenset({
@@ -53,7 +54,7 @@ ALLOWED_ALGO_PARAMS_KEYS = frozenset({
     "actor_num_blocks", "critic_num_blocks", "actor_bc_alpha", "actor_noise_zeta_mu",
     "actor_noise_zeta_max", "actor_config", "actor_update_every", "actor_ema_half_lives",
     "actor_normalize_parameters", "critic_normalize_parameters", "actor_log_std_bounds",
-    "critic_single_batch_bn",
+    "critic_single_batch_bn", "critic_equivariant_mode", "critic_split_first_layer", "muon",
     "critic_min_v", "critic_max_v", "critic_target_reduction", "q_aggregation",
     "temp_initial_value", "temp_target_sigma", "temp_target_entropy",
     "temp_target_entropy_anneal", "temperature_lr", "temperature_lr_end",
@@ -84,6 +85,10 @@ ALLOWED_SUB_KEYS: dict[str, frozenset[str]] = {
         "entropy_channel_weights", "channel_v_bounds", "loss_reduction",
         "channel_gammas", "channel_reward_scales", "per_channel_weights",
     }),
+    "muon": frozenset({
+        "enabled", "lr", "critic_lr", "momentum", "nesterov", "ns_steps",
+        "weight_decay", "apply_to", "include_in_proj", "compile_ns",
+    }),
     "temp_target_entropy_anneal": frozenset({"start", "end", "final", "final_sigma"}),
     "gamma_ramp": frozenset({"start_iteration", "end_iteration", "final_gamma", "initial_gamma"}),
     "residual_action_acc_ramp": frozenset({"start", "end", "terms"}),
@@ -103,7 +108,7 @@ ALLOWED_ENV_KEYS = frozenset({
     "terrain_slip_force_n", "terrain_slip_vel_mps", "terrain_slip_streak_steps",
     "terrain_dz_limit", "terrain_min_pelvis_height",
     "acceleration_gate", "physics_feasible_dr", "excitation_sampling",
-    "upper_body_lead", "hardware_dr",
+    "upper_body_lead", "hardware_dr", "critic_time_left_scale",
 })
 
 ALLOWED_ACTION_JOINT_POS_KEYS = frozenset({

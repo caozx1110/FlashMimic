@@ -1,10 +1,11 @@
 # FlashMimic — Unitree G1 29-DoF Single-GPU H200 (141 GB) Fast 10-Minute Preset
 # Inherits configs/g1_default.yaml with strictly opt-in fast-training controls:
-#   - Compact deduplicated FP16 replay (E=20,480, R=512, B=4,096, UTD=10, ~110.4 GiB VRAM)
-#   - Single-batch BatchNorm critic + Hadamard block-diagonal paired_1x equivariant actor
+#   - Compact deduplicated FP16 replay (E=24,576, R=512, B=4,096, UTD=10, ~132.5 GiB VRAM)
+#   - Z2 reflection-equivariant paired_1x critic (+ action-only first-layer backward) & paired_1x actor
+#   - Batched actor-only Muon optimizer (lr=0.02, wd=0.0) + asymmetric critic time_left (2044D, 1749D actor unchanged)
 #   - Wall-clock-indexed LR/PER/entropy/gamma schedules + two-stage aerial-inversion curriculum
 # Verified (3-seed EMA, 10 min on 1x H200):
-#   99.95% Uni | 92.84% Strict | 9.84 mm L | 78.4 mm drift | 56.46% LAFAN1 Strict | 49.7/58 flips.
+#   99.94% Uni | 93.79% Strict | 9.40 mm L (11.17 mm MPJPE-L) | 71.0 mm drift | 60.09% LAFAN1 Strict | 50.3/58 flips.
 
 base_config: g1_default.yaml
 
@@ -17,6 +18,7 @@ flashmimic:
   swa_clock: wall_clock
   swa_wall_clock_minutes: [8.4, 8.72, 9.04, 9.36, 9.68]
   updates_per_env_step: 10
+  critic_time_left_scale: 2.0
   source_schedule_mode: sprint_air_10m
   excitation_sampling:
     enabled: true
@@ -44,12 +46,12 @@ flashmimic:
     inverted_tier_uniform_blend: 0.20
 
 algo:
-  num_envs: 20480
+  num_envs: 24576
   batch_size: 4096
   replay_buffer_n: 512
   updates_per_step: 1
   updates_per_env_step: 10
-  learning_starts: 29
+  learning_starts: 24
   critic_hidden_dim: 1024
   critic_expansion: 2
   num_atoms: 201
@@ -65,6 +67,15 @@ algo:
     actor_ema_half_lives: [1351]
     compact_replay: true
     critic_single_batch_bn: true
+    critic_equivariant_mode: paired_1x
+    muon:
+      enabled: true
+      apply_to: actor
+      lr: 0.02
+      momentum: 0.95
+      nesterov: true
+      ns_steps: 5
+      weight_decay: 0.0
     learning_rate_init: 0.00031667
     learning_rate_peak: 0.00095
     learning_rate_end: 1.0e-05

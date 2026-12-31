@@ -1,11 +1,11 @@
 # FlashMimic — Unitree G1 29-DoF Single-GPU RTX 4090 (24 GB) Fast 10-Minute Preset
 # Inherits configs/g1_rtx4090_24gb.yaml with strictly opt-in fast-training controls:
-#   - Compact deduplicated FP16 replay (E=8,192, R=256, B=4,096, UTD=3, <20 GiB VRAM)
-#   - Single-batch BatchNorm critic + Hadamard block-diagonal paired_1x equivariant actor
+#   - Compact deduplicated FP16 replay (E=8,192, R=256, B=4,096, UTD=3, ~19.3 GiB VRAM)
+#   - Z2 reflection-equivariant paired_1x critic (+ action-only first-layer backward) & paired_1x actor
 #   - 64-frame per-env GPU reference window cache over the host-pinned UVA motion table
 #   - Wall-clock-indexed LR/PER/entropy/gamma schedules + pure-physics aerial-inversion curriculum
-# Verified (2-seed EMA, 10 min on 1x RTX 4090 24 GB):
-#   99.77% Uni | 88.50% Strict | 11.79 mm L | 109.1 mm drift | 45.54% LAFAN1 Strict | up to 50/58 flips (28/28 backflips).
+# Verified (3-seed EMA, 10 min on 1x RTX 4090 24 GB):
+#   99.82% Uni | 89.53% Strict | 11.47 mm L (14.49 mm MPJPE-L) | 97.0 mm drift | 45.51% LAFAN1 Strict | 49.0/58 flips (26.7/28 backflips), 19.3 GiB VRAM.
 
 base_config: g1_rtx4090_24gb.yaml
 
@@ -68,6 +68,7 @@ algo:
     actor_ema_half_lives: [349]
     compact_replay: true
     critic_single_batch_bn: true
+    critic_equivariant_mode: paired_1x
     learning_rate_init: 0.00024375
     learning_rate_peak: 0.00073125
     learning_rate_end: 7.8125e-06

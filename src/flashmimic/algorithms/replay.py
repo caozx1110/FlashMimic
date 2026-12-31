@@ -195,8 +195,8 @@ class InProcessDeviceReplayBuffer:
         self._packed_width = 2 * self._obs_dim + self._action_dim + 3 + 2 * self._critic_dim
         self._storage_width = self._packed_width
         self._dedup_g1 = compact_replay and (
-            self._obs_dim, self._critic_dim, self._action_dim
-        ) == (1749, 2043, 29)
+            (self._obs_dim, self._action_dim) == (1749, 29) and self._critic_dim >= 2043
+        )
         self._critic_store_dim = self._critic_dim - (1020 if self._dedup_g1 else 0)
         self._state_width = self._obs_dim + self._critic_store_dim
         if compact_replay:

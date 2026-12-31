@@ -1022,11 +1022,21 @@ class TrainingEngine(Engine):
             if self.terrain is not None:
                 from .terrain import terrain_critic_obs_dim
 
-                self.critic_dim = terrain_critic_obs_dim(
+                base_critic_dim = terrain_critic_obs_dim(
                     spec, self.contacts.num_support, num_slots=self.terrain.num_slots
                 )
             else:
-                self.critic_dim = spec.critic_dim(self.contacts.num_support)
+                base_critic_dim = spec.critic_dim(self.contacts.num_support)
+            fm_meta_c = cfg.get("flashmimic") or {}
+            raw_tl = env_cfg.get("critic_time_left_scale", fm_meta_c.get("critic_time_left_scale"))
+            if raw_tl is not None:
+                if isinstance(raw_tl, bool) or not isinstance(raw_tl, (int, float)) or float(raw_tl) <= 0.0:
+                    raise ValueError(f"critic_time_left_scale must be > 0 or None, got {raw_tl!r}")
+                self.critic_time_left_scale: float | None = float(raw_tl)
+            else:
+                self.critic_time_left_scale = None
+            self._critic_base_dim = int(base_critic_dim)
+            self.critic_dim = self._critic_base_dim + (1 if self.critic_time_left_scale is not None else 0)
             self.critic = self.q.new_zeros(n, self.critic_dim)
             self.prev_critic, self.terminal_critic = torch.zeros_like(self.critic), torch.empty_like(self.critic)
             if self.fast_env:
@@ -1111,6 +1121,25 @@ class TrainingEngine(Engine):
             self.error, self.obs, self.critic, self.terminal_obs, self.terminal_critic,
             self.done.view(torch.uint8),
         ])]
+        self._fe_critic_time_left_args = (
+            [
+                *map(
+                    wp.from_torch,
+                    [
+                        self.ends,
+                        self.clip,
+                        self.frame,
+                        self.critic,
+                        self.terminal_critic,
+                        self.done.view(torch.uint8),
+                    ],
+                ),
+                self._critic_base_dim,
+                1.0 / self.critic_time_left_scale,
+            ]
+            if getattr(self, "critic_time_left_scale", None) is not None
+            else None
+        )
 
     def _fast_transition(self, initial):
         from . import fast_env
@@ -1152,10 +1181,18 @@ class TrainingEngine(Engine):
             )
 
     def _fast_critic(self, mode):
+        from . import fast_env
+
         wp.launch(
             self._fe_critic_kernel, (self.n, 32),
             inputs=self._fe_critic_args + [self.spec.dof, self.contacts.num_support, mode],
         )
+        if getattr(self, "_fe_critic_time_left_args", None) is not None:
+            wp.launch(
+                fast_env.write_critic_time_left,
+                self.n,
+                inputs=self._fe_critic_time_left_args + [mode],
+            )
 
     def reset(self):
         with self._lock():
@@ -1272,6 +1309,10 @@ class TrainingEngine(Engine):
                     self.terrain.env_box_active,
                 )
             )
+        if self.critic_time_left_scale is not None:
+            last = self.ends.index_select(0, self.clip.long()) - 1
+            rem_s = 0.02 * (last - self.frame).clamp_min(0).float()
+            parts.append(torch.exp(-rem_s / self.critic_time_left_scale).unsqueeze(-1))
         return torch.cat(parts, dim=1)
 
     def rewards(self, frame):

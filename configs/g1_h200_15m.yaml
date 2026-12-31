@@ -1,11 +1,12 @@
 # FlashMimic — Unitree G1 29-DoF Single-GPU H200 (141 GB) Fast 15-Minute Preset
 # Inherits configs/g1_default.yaml with strictly opt-in fast-training controls:
-#   - Compact deduplicated FP16 replay (E=24,576, R=512, B=8,192, UTD=12, ~124.6 GiB VRAM)
-#   - Single-batch BatchNorm critic + Hadamard block-diagonal paired_1x equivariant actor
+#   - Compact deduplicated FP16 replay (E=24,576, R=512, B=8,192, UTD=12, ~133.4 GiB VRAM)
+#   - Z2 reflection-equivariant paired_1x critic (+ action-only first-layer backward) & paired_1x actor
+#   - Batched actor-only Muon optimizer (lr=0.02, wd=0.0) + asymmetric critic time_left (2044D, 1749D actor unchanged)
 #   - Wall-clock-indexed LR/PER/entropy/gamma/acc schedules + drift-weighted Vector-C51 PER
 #   - Two-stage pure-physics aerial-inversion curriculum
 # Verified (3-seed EMA, 15 min on 1x H200):
-#   99.95% Uni | 94.22% Strict | 9.16 mm L (10.84 mm MPJPE-L) | 70.4 mm drift | 59.82% LAFAN1 Strict | 50.7/58 flips (28/28 backflips).
+#   99.95% Uni | 94.45% Strict | 9.03 mm L (10.61 mm MPJPE-L) | 65.7 mm drift | 62.10% LAFAN1 Strict | 50.7/58 flips (28/28 backflips).
 
 base_config: g1_default.yaml
 
@@ -18,6 +19,7 @@ flashmimic:
   swa_clock: wall_clock
   swa_wall_clock_minutes: [13.0, 13.4, 13.8, 14.2, 14.6]
   updates_per_env_step: 12
+  critic_time_left_scale: 2.0
   source_schedule_mode: sprint_air_10m
   excitation_sampling:
     enabled: true
@@ -66,6 +68,15 @@ algo:
     actor_ema_half_lives: [945]
     compact_replay: true
     critic_single_batch_bn: true
+    critic_equivariant_mode: paired_1x
+    muon:
+      enabled: true
+      apply_to: actor
+      lr: 0.02
+      momentum: 0.95
+      nesterov: true
+      ns_steps: 5
+      weight_decay: 0.0
     learning_rate_init: 0.00038333
     learning_rate_peak: 0.00115
     learning_rate_end: 8.0e-06

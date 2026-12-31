@@ -463,11 +463,35 @@ class SonicFlashSACLearner(FlashSACLearner):
         obs_cache = getattr(self, "_obs_norm_cycle_cache", None)
         if obs_cache is not None:
             obs_cache.clear()
-        if self.n_step != 1:
-            return self._n_step_update_critic(batch, **kwargs)
-        if self._c51_per_enabled:
-            raise ValueError("C51-PER requires vector_c51 with n_step >= 2")
-        return super().update_critic(batch, **kwargs)
+        from .muon import HybridMuonAdamW
+
+        def _run() -> dict[str, float]:
+            if self.n_step != 1:
+                return self._n_step_update_critic(batch, **kwargs)
+            if self._c51_per_enabled:
+                raise ValueError("C51-PER requires vector_c51 with n_step >= 2")
+            return super(SonicFlashSACLearner, self).update_critic(batch, **kwargs)
+
+        if (
+            not isinstance(getattr(self, "critic_optimizer", None), HybridMuonAdamW)
+            or self.scaler is not None
+        ):
+            return _run()
+
+        # Default to rejected until _arm_optimizer_finite_gate verifies both loss and gradients,
+        # so a non-finite loss or gradient skips critic parameter projection and target Polyak update.
+        self._critic_update_finite.zero_()
+        raw_norm = self.critic.normalize_parameters
+
+        def _guarded_norm() -> None:
+            skipped_t = torch.logical_not(self._critic_update_finite.detach())
+            self._normalize_critic_parameters_if_not_skipped(raw_norm, skipped_t)
+
+        self.critic.normalize_parameters = _guarded_norm  # type: ignore[method-assign]
+        try:
+            return _run()
+        finally:
+            self.critic.normalize_parameters = raw_norm  # type: ignore[method-assign]
 
     def _critic_objective(
         self,
@@ -1146,7 +1170,8 @@ class SonicFlashSACLearner(FlashSACLearner):
                 if wc_step is not None:
                     lr = self._lr_for_scheduler_step(sched, wc_step)
                     for group in opt.param_groups:
-                        group["lr"] = float(lr)
+                        ratio = float(group.get("lr_ratio", 1.0))
+                        group["lr"] = float(lr) * ratio
 
     # -- compile runtime ---------------------------------------------------
 
@@ -1551,6 +1576,30 @@ class SonicFlashSACLearner(FlashSACLearner):
 
     def _fill_update_cycle_lr_specs(self, *, zero: bool) -> None:
         self._fill_lr_specs(self._update_cycle_lr_specs, zero=zero)
+
+    def _stage_update_cycle_lr(self, optimizer: torch.optim.Optimizer) -> None:
+        """Bind preallocated LR tensor during CUDA-graph capture, supporting multi-group Muon."""
+        if not self._capture_update_cycle:
+            return
+        if hasattr(optimizer, "stage_lr_tensor"):
+            cursor = self._update_cycle_lr_cursors.get(id(optimizer), 0)
+            specs = [spec for spec in self._update_cycle_lr_specs if spec[0] is optimizer]
+            if cursor >= len(specs):
+                raise RuntimeError("FlashSAC update-cycle LR staging exhausted")
+            optimizer.stage_lr_tensor(specs[cursor][2])
+            self._update_cycle_lr_cursors[id(optimizer)] = cursor + 1
+            return
+        super()._stage_update_cycle_lr(optimizer)
+
+    @staticmethod
+    def _restore_optimizer_groups(
+        optimizers: tuple[torch.optim.Optimizer, ...],
+        saved_groups: Sequence[dict[str, Any]],
+    ) -> None:
+        FlashSACLearner._restore_optimizer_groups(optimizers, saved_groups)
+        for optimizer in optimizers:
+            if hasattr(optimizer, "clear_staged_lr"):
+                optimizer.clear_staged_lr()
 
     @staticmethod
     def _advance_schedulers_for_specs(
@@ -1966,9 +2015,27 @@ class SonicFlashSACLearner(FlashSACLearner):
         loss: torch.Tensor,
     ) -> None:
         super()._arm_optimizer_finite_gate(optimizer, loss)
+        from .muon import HybridMuonAdamW
+
+        is_critic_muon = optimizer is getattr(self, "critic_optimizer", None) and isinstance(
+            optimizer, HybridMuonAdamW
+        )
         if self._host_finite_checks or self._device_type != "cuda":
+            if is_critic_muon:
+                loss_ok = bool(torch.isfinite(loss.detach()).all().item())
+                grads_ok = loss_ok and all(
+                    bool(torch.isfinite(p.grad.detach()).all().item())
+                    for group in optimizer.param_groups
+                    for p in group["params"]
+                    if p.grad is not None
+                )
+                self._optimizer_found_inf.fill_(0.0 if grads_ok else 1.0)
+                self._critic_update_finite.fill_(1 if grads_ok else 0)
+                setattr(optimizer, "grad_scale", self._optimizer_grad_scale)
+                setattr(optimizer, "found_inf", self._optimizer_found_inf)
             return
-        if optimizer is getattr(self, "actor_optimizer", None) and self._gradient_sync is None:
+        is_actor = optimizer is getattr(self, "actor_optimizer", None)
+        if (is_actor or is_critic_muon) and self._gradient_sync is None:
             gradients = [
                 p.grad
                 for group in optimizer.param_groups
@@ -1976,11 +2043,50 @@ class SonicFlashSACLearner(FlashSACLearner):
                 if p.grad is not None
             ]
             if gradients:
-                torch._amp_foreach_non_finite_check_and_unscale_(
-                    gradients,
-                    self._optimizer_found_inf,
-                    self._optimizer_grad_scale,
+                if gradients[0].is_cuda:
+                    torch._amp_foreach_non_finite_check_and_unscale_(
+                        gradients,
+                        self._optimizer_found_inf,
+                        self._optimizer_grad_scale,
+                    )
+                else:
+                    all_finite = torch.ones(
+                        (), device=self._optimizer_found_inf.device, dtype=torch.bool
+                    )
+                    for g in gradients:
+                        all_finite = all_finite & torch.isfinite(g).all()
+                    self._optimizer_found_inf.copy_(
+                        torch.where(
+                            all_finite,
+                            self._optimizer_found_inf,
+                            torch.ones_like(self._optimizer_found_inf),
+                        )
+                    )
+            if is_critic_muon:
+                self._critic_update_finite.copy_(
+                    torch.logical_not(self._optimizer_found_inf.detach())
                 )
+
+    def _normalize_critic_parameters_if_not_skipped(
+        self,
+        raw_normalize: Any,
+        skipped_t: torch.Tensor,
+    ) -> None:
+        """Normalize critic parameters only when the critic Muon step was not skipped."""
+        if not self._capture_update_cycle:
+            if not bool(skipped_t.detach().item()):
+                raw_normalize()
+            return
+        from .fast_learner_ops import SonicRowRenormalizer
+
+        if isinstance(raw_normalize, SonicRowRenormalizer) and raw_normalize.supports_skip_flag:
+            raw_normalize(skip_flag=skipped_t)
+            return
+        saved = [p.detach().clone() for p in self.critic.parameters()]
+        raw_normalize()
+        with torch.no_grad():
+            for p, prev in zip(self.critic.parameters(), saved, strict=True):
+                p.copy_(torch.where(skipped_t, prev, p))
 
     def _normalize_actor_parameters_if_not_skipped(self, skipped_t: torch.Tensor) -> None:
         """Normalize actor parameters only when the actor step was not skipped."""

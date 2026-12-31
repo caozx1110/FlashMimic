@@ -137,6 +137,8 @@ def critic_trunk_forward(
     training: bool,
 ) -> torch.Tensor:
     """Run ``embedder + encoder`` on the supplied B or joint 2B rows."""
+    if hasattr(critic, "trunk_forward"):
+        return cast(torch.Tensor, critic.trunk_forward(observations, actions, training=training))
     x = torch.cat((observations, actions), dim=-1)
     num_qs = critic.predictor.logit_w.weight.shape[0]
     x = x.unsqueeze(0).expand(num_qs, -1, -1)

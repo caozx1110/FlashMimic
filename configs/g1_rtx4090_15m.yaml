@@ -1,11 +1,12 @@
 # FlashMimic — Unitree G1 29-DoF Single-GPU RTX 4090 (24 GB) Fast 15-Minute Preset
 # Inherits configs/g1_rtx4090_24gb.yaml with strictly opt-in fast-training controls:
-#   - Compact deduplicated FP16 replay (E=8,192, R=256, B=4,096, UTD=2, <20 GiB VRAM)
-#   - Single-batch BatchNorm critic + Hadamard block-diagonal paired_1x equivariant actor
+#   - Compact deduplicated FP16 replay (E=8,192, R=256, B=4,096, UTD=2, ~19.5 GiB VRAM)
+#   - Z2 reflection-equivariant paired_1x critic (+ action-only first-layer backward) & paired_1x actor
+#   - Batched actor-only Muon optimizer (lr=0.005, wd=0.0)
 #   - 64-frame per-env GPU reference window cache over the host-pinned UVA motion table
 #   - Wall-clock-indexed LR/PER/entropy/gamma schedules + pure-physics aerial-inversion curriculum
-# Verified (seed=42 EMA, 15 min on 1x RTX 4090 24 GB):
-#   99.86% Uni | 90.03% Strict | 10.96 mm L | 92.4 mm drift | 48.38% LAFAN1 Strict | 50/58 flips (28/28 backflips).
+# Verified (3-seed EMA, 15 min on 1x RTX 4090 24 GB):
+#   99.90% Uni | 91.42% Strict | 10.53 mm L (13.01 mm MPJPE-L) | 83.7 mm drift | 50.93% LAFAN1 Strict | 49.7/58 flips (28/28 backflips), 19.5 GiB VRAM.
 
 base_config: g1_rtx4090_24gb.yaml
 
@@ -68,6 +69,15 @@ algo:
     actor_ema_half_lives: [405]
     compact_replay: true
     critic_single_batch_bn: true
+    critic_equivariant_mode: paired_1x
+    muon:
+      enabled: true
+      apply_to: actor
+      lr: 0.005
+      momentum: 0.95
+      nesterov: true
+      ns_steps: 5
+      weight_decay: 0.0
     learning_rate_init: 0.00025625
     learning_rate_peak: 0.00076875
     learning_rate_end: 6.25e-06

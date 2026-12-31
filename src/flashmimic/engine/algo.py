@@ -22,6 +22,7 @@ def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None, device="cuda:0"):
     from flashmimic.algorithms.flashsac_learner import SonicFlashSACLearner
     from flashmimic.algorithms.fast_learner_ops import install_fast_learner_ops
     from flashmimic.algorithms.fast_param_ops import install_fast_param_ops
+    from flashmimic.algorithms.muon import apply_muon_optimizer
     from flashmimic.algorithms.straight_through import install_tanh_gradient, parse_tanh_gradient
 
     spec = from_cfg(cfg if spec is None else spec)
@@ -55,6 +56,7 @@ def make_learner(cfg, critic_dim, obs_dim=None, *, spec=None, device="cuda:0"):
         "actor_log_std_bounds", "q_aggregation", "critic_target_reduction",
     )
     apply_fastsac_paper_options(learner, **{k: ap.get(k) for k in opt_keys})
+    apply_muon_optimizer(learner, ap.get("muon"))
     install_tanh_gradient(learner, parse_tanh_gradient(ap.get("tanh_gradient")))
     install_fast_param_ops(learner)
     install_fast_learner_ops(learner)
@@ -87,7 +89,10 @@ class FlashSAC:
         self.spec = from_cfg(cfg if spec is None else spec)
         if critic_dim is None:
             sup = cfg["env"]["observations"]["critic"]["terms"]["body_support"]["params"]["body_names"]
-            critic_dim = self.spec.critic_dim(len(sup))
+            env_c = cfg.get("env") or {}
+            fm_c = cfg.get("flashmimic") or {}
+            extra_c = 1 if env_c.get("critic_time_left_scale", fm_c.get("critic_time_left_scale")) is not None else 0
+            critic_dim = self.spec.critic_dim(len(sup)) + extra_c
         eff_obs_dim = self.spec.actor_dim if obs_dim is None else int(obs_dim)
         act_dim = self.spec.dof
         algo = cfg["algo"]

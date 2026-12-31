@@ -407,7 +407,10 @@ def apply_overlay_sections(
             ] = str(ov_fm["motion_table_storage"]).strip().lower()
             if isinstance(cfg.get("env_overrides"), dict):
                 cfg["env_overrides"].pop("env.commands.motion.params.motion_table_storage", None)
-    for pk in ("acceleration_gate", "physics_feasible_dr", "excitation_sampling", "upper_body_lead", "hardware_dr"):
+    for pk in (
+        "acceleration_gate", "physics_feasible_dr", "excitation_sampling",
+        "upper_body_lead", "hardware_dr", "critic_time_left_scale",
+    ):
         if pk in ov_fm:
             env_cfg[pk] = copy.deepcopy(ov_fm[pk])
     # Synchronize opt-in exact_reflection_equivariance flag into actor_config.kwargs
@@ -464,6 +467,13 @@ def apply_overlay_sections(
             bs_params = body_support.get("params", {})
             kwargs.setdefault("support_body_names", list(bs_params.get("body_names", GROUND_SUPPORT_BODY_NAMES)))
             kwargs.setdefault("support_include_log_force", bool(bs_params.get("include_log_force", True)))
+        # Auto-append asymmetric critic-only time_left mirror term when enabled.
+        c_terms = kwargs.get("critic_terms")
+        if isinstance(c_terms, list):
+            c_names = {t[0] for t in c_terms if isinstance(t, (list, tuple)) and len(t) == 2}
+            tl_scale = env_cfg.get("critic_time_left_scale", ov_fm.get("critic_time_left_scale"))
+            if tl_scale is not None and "critic_time_left" not in c_names:
+                c_terms.append(["critic_time_left", 1])
 
     if sync_save_interval and "max_iterations" in cfg.get("algo", {}):
         max_it = int(cfg["algo"]["max_iterations"])

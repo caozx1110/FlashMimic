@@ -14,7 +14,7 @@
 
 **FlashMimic** trains generalist whole-body humanoid motion tracking policies with pure **Model-Free RL** — pairing **FlashSAC** with GPU-native **MuJoCo Warp** on [UniLab](https://github.com/Motphys/UniLab). **No World Model, no BPTT, just RL** directly inside rigid-body physics, scaling from a 10-minute single-GPU sprint to a 1.5-hour flagship policy across **129,430** whole-body motions.
 
-- **Fast Single-GPU Training**: Reaches **99.77%** survival in 10 min on a single **RTX 4090 (24 GB)**, **99.95% / 92.84%** strict in 10 min and **99.95% / 94.22% / 9.16 mm** in 15 min on **H200**; a **1.50 h** run on **1× H200** reaches **99.97%** survival, **95.12%** strict completion, **8.34 mm** local error, and **56.0 mm** global drift across 129,430 clips.
+- **Fast Single-GPU Training**: Reaches **99.82% / 89.53%** strict in 10 min and **99.90% / 91.42%** strict in 15 min on a single **RTX 4090 (24 GB)**, **99.94% / 93.79%** strict in 10 min and **99.95% / 94.45% / 9.03 mm** in 15 min on **H200**; a **1.50 h** run on **1× H200** reaches **99.97%** survival, **95.12%** strict completion, **8.34 mm** local error, and **56.0 mm** global drift across 129,430 clips.
 - **1.9×–3.3× Lower Global Drift**: Optimizing directly in rigid-body physics eliminates surrogate dynamics error — cutting root drift by **58.9%** vs. equal-budget PartyMimic (`56.0 mm` vs. `136.3 mm`) and **1.9×–3.3×** across general benchmarks *(while world models retain higher survival on supine floor recovery)*.
 - **Terrain, Strong Disturbances & Multi-Robot**: Extends cleanly to terrain (`FlashMimic-Terrain`, **97.5%** GRAIL-20 / **95.8%** unseen), strong disturbances (`+Strong-DR`), and **EngineAI T800 (25-DoF)** (**99.68%** survival).
 - **Sim-to-Real on Unitree G1**: Deploys zero-shot onto a physical Unitree G1 with static ONNX export, CPU MuJoCo Sim2Sim verification (`< 2×10⁻⁶` parity), an interactive Viser viewer, and a C++17 `unitree_rl_lab` FSM validated across **40/40** fall-free hardware trials (`2.65 ms` onboard CPU).
@@ -105,16 +105,16 @@
 
 ### 3. Fast 10–15 Minute Presets (`1× H200` & `1× RTX 4090 24 GB`, Opt-In)
 
-Four opt-in presets pair compact deduplicated FP16 replay, single-batch BatchNorm critics, `paired_1x` Hadamard equivariant actors, wall-clock schedules, and an aerial-inversion curriculum (all off by default in standard presets):
+Four opt-in presets pair compact deduplicated FP16 replay, Z2 reflection-equivariant `paired_1x` actors and critics (with action-only first-layer critic backward), batched actor-only Muon (on H200 10m/15m and RTX 4090 15m), asymmetric critic `time_left` (on H200 10m/15m, keeping the `1749D` actor & ONNX ABI unchanged), wall-clock schedules, and an aerial-inversion curriculum (all off by default in standard presets):
 
 | Preset | HW · Wall | `n` | VRAM | Uni (%) | Strict (%) | L | Drift | LAFAN Str. | Flips | Sim2Sim |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `124.6G` | `99.95` | `94.22` | `9.16` | `70.4` | `59.82%` | `50.7/58` | `8/8` (`<2e-6`) |
-| [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `110.4G` | `99.95` | `92.84` | `9.84` | `78.4` | `56.46%` | `49.7/58` | `8/8` (`<2e-6`) |
-| [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 1 | `18.6G` | `99.86` | `90.03` | `10.96` | `92.4` | `48.38%` | `50/58` | `8/8` (`1.4e-6`) |
-| [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 2 | `18.7G` | `99.77` | `88.50` | `11.88` | `105.4` | `45.54%` | `46.0/58`* | `8/8` (`1.3e-6`) |
+| [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `133.4G` | `99.95` | `94.45` | `9.03` | `65.7` | `62.10%` | `50.7/58` | `8/8` (`<1.8e-6`) |
+| [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `132.5G` | `99.94` | `93.79` | `9.40` | `71.0` | `60.09%` | `50.3/58` | `8/8` (`<2.2e-6`) |
+| [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 3 | `19.5G` | `99.90` | `91.42` | `10.53` | `83.7` | `50.93%` | `49.7/58` | `8/8` (`<1.8e-6`) |
+| [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 3 | `19.3G` | `99.82` | `89.53` | `11.47` | `97.0` | `45.51%` | `49.0/58` | `8/8` (`<1.0e-6`) |
 
-*\*`g1_rtx4090_10m.yaml` reaches up to `50/58` flips (`28/28` backflips on both seeds); `g1_h200_15m.yaml` achieves `28/28` backflips and `42/42` flip42 across all 3 seeds with `93.08%` LAFAN1 survival. Swap `--config` below to run `g1_rtx4090_15m.yaml`, `g1_h200_10m.yaml`, or `g1_h200_15m.yaml`.*
+*All four fast presets are 3-seed EMA verified with `3/3` ONNX Gate 1 (`< 1e-5` on exact `[1, 1749] -> [1, 29]` ABI) and `8/8` raw CPU MuJoCo Sim2Sim; both 15-minute presets hit `28/28` backflips on all 3 seeds, and `g1_rtx4090_10m.yaml` reaches `26.7/28` backflips while staying under `20 GiB` VRAM. Swap `--config` below to run `g1_rtx4090_15m.yaml`, `g1_h200_10m.yaml`, or `g1_h200_15m.yaml`.*
 
 ```bash
 uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
