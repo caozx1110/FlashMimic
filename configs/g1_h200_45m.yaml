@@ -1,0 +1,104 @@
+# FlashMimic — Unitree G1 29-DoF Single-GPU H200 (141 GB) 45-Minute Flagship Preset
+# Inherits configs/g1_default.yaml with high-throughput opt-in controls:
+#   - Compact deduplicated FP16 replay (E=24,576, R=512, B=8,192, UTD=12, ~182k upd in 45 min)
+#   - Full-width Dense Critic (critic_equivariant_mode: none, H=1024, exp=2) + paired_1x Actor
+#   - Batched actor-only Muon optimizer (lr=0.011, 20.0x peak Adam LR, wd=0.0) + asymmetric critic time_left (2044D; 1749D actor unchanged)
+#   - Wall-clock-indexed flagship-precision schedules (lr 5.5e-4 -> 2.0e-5, tau=0.020, hard_tail, excitation 0.45->0.75 / inv 0.06->0.02)
+# Verified (3-seed EMA, 45 min on 1x H200):
+#   99.98% Uni | 95.36% Strict (95.39% SWA) | 8.29 mm L (9.63 mm MPJPE-L) | 56.0 mm drift |
+#   65.24% LAFAN1 Strict (203.1 mm drift) | 52.3/58 flips (28/28 backflips on 3/3 seeds) |
+#   3/3 ONNX Gate 1 (<2.8e-6) & 8/8 CPU Sim2Sim.
+
+base_config: g1_default.yaml
+
+flashmimic:
+  variant: g1_h200_45m
+  wall_clock_minutes: 45
+  wall_clock_schedules: true
+  updates_per_minute: 4050.0
+  schedule_steps: 182250
+  swa_clock: wall_clock
+  swa_wall_clock_minutes: [40.0, 41.0, 42.0, 43.0, 44.0]
+  updates_per_env_step: 12
+  critic_time_left_scale: 2.0
+  source_schedule_mode: hard_tail
+  excitation_sampling:
+    enabled: true
+    ang_vel_med: 3.0
+    ang_vel_high: 5.5
+    tilt_r22_med: 0.70
+    tilt_r22_air: 0.50
+    tilt_r22_inv: 0.0
+    airborne_foot_z: 0.16
+    power: 0.60
+    max_bin_boost: 200.0
+    blend_with_2d: 0.45
+    late_blend_with_2d: 0.75
+    late_anneal_start_frac: 0.55
+    late_anneal_end_frac: 0.88
+    air_rot_requires_airborne: true
+    propagate_t3_to_clip: true
+    split_inverted_tier: true
+    inverted_root_z_min: 0.70
+    inverted_foot_z_min: 0.30
+    inverted_tier_floor: 0.06
+    inverted_tier_floor_post_blend: true
+    inverted_tier_floor_late: 0.02
+    inverted_tier_uniform: false
+    inverted_tier_uniform_blend: 0.20
+
+algo:
+  num_envs: 24576
+  batch_size: 8192
+  replay_buffer_n: 512
+  updates_per_step: 1
+  updates_per_env_step: 12
+  learning_starts: 24
+  critic_hidden_dim: 1024
+  critic_expansion: 2
+  num_atoms: 201
+  max_iterations: 182250
+  actor_lr: 0.00055
+  critic_lr: 0.00055
+  tau: 0.020
+  algo_params:
+    actor_config:
+      kwargs:
+        equivariant_mode: paired_1x
+    actor_update_every: 1
+    actor_ema_half_lives: [3950]
+    compact_replay: true
+    critic_single_batch_bn: true
+    critic_equivariant_mode: none
+    muon:
+      enabled: true
+      apply_to: actor
+      lr: 0.011
+      momentum: 0.95
+      nesterov: true
+      ns_steps: 5
+      weight_decay: 0.0
+    learning_rate_init: 0.00018333
+    learning_rate_peak: 0.00055
+    learning_rate_end: 2.0e-05
+    learning_rate_warmup_steps: 395
+    learning_rate_decay_steps: 182250
+    lr_cosine_power: 1.25
+    optimizer_betas: [0.9, 0.99]
+    gamma_ramp:
+      start_iteration: 0
+      end_iteration: 182250
+    temp_target_entropy_anneal:
+      start: 54675
+      end: 164025
+    c51_per:
+      alpha_anneal_steps: 63788
+      beta_anneal_steps: 182250
+    residual_action_acc_ramp:
+      start: 136688
+      end: 182250
+    vector_c51:
+      per_channel_weights: [1.20, 1.0, 1.0, 1.0]
+
+training:
+  log_dir: runs/g1_h200_45m

@@ -959,6 +959,17 @@ def terrain_demo_cmd(args):
     print(json.dumps(summary, indent=2), flush=True)
 
 
+def demo_cmd(args):
+    from .demo_pack import build_demo_motion_pack
+
+    build_demo_motion_pack(
+        args.output,
+        window_frames=args.window_frames,
+        csv_dir=args.csv_dir,
+        cache_dir=args.cache_dir,
+    )
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1097,12 +1108,22 @@ def main(argv: list[str] | None = None):
     td.add_argument("--floor-z", type=float, default=0.0)
     td.set_defaults(run=terrain_demo_cmd)
 
+    dm = sub.add_parser(
+        "demo",
+        help="Fetch 3 sample LAFAN1 G1 clips from Hugging Face and build a ready-to-play 50 Hz Sim2Sim/Viser motion pack.",
+    )
+    dm.add_argument("--output", required=True, help="Output directory for the demo motion pack (.bin + .npz + manifest.json)")
+    dm.add_argument("--window-frames", type=int, default=500, help="Frames per 50 Hz demo clip (default: 500 = 10.0 s)")
+    dm.add_argument("--csv-dir", default=None, help="Optional local directory containing LAFAN1 G1 CSVs (skips HF download)")
+    dm.add_argument("--cache-dir", default=None, help="Optional Hugging Face cache directory")
+    dm.set_defaults(run=demo_cmd)
+
     args = parser.parse_args(argv)
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
     if getattr(args, "workers", 1) < 1:
         parser.error("workers must be positive")
-    if args.command in ("verify", "core-index", "terrain-demo"):
+    if args.command in ("verify", "core-index", "terrain-demo", "demo"):
         args.run(args)
     else:
         import fcntl

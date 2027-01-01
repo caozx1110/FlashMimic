@@ -687,6 +687,22 @@ def test_upgraded_fast_presets_contracts():
     assert h15.raw_config["algo"]["algo_params"]["muon"]["apply_to"] == "actor"
     assert h15.raw_config["algo"]["algo_params"]["muon"]["lr"] == pytest.approx(0.02)
 
+    h45 = validate_training_config(load_config("configs/g1_h200_45m.yaml"))
+    assert h45.actor_dim == 1749
+    assert h45.critic_dim == 2044
+    assert h45.num_envs == 24576
+    assert h45.batch_size == 8192
+    assert h45.raw_config["algo"]["updates_per_env_step"] == 12
+    assert h45.raw_config["algo"]["tau"] == pytest.approx(0.020)
+    assert h45.raw_config["algo"]["algo_params"]["compact_replay"] is True
+    assert h45.raw_config["algo"]["algo_params"]["critic_equivariant_mode"] == "none"
+    assert h45.raw_config["algo"]["algo_params"]["actor_config"]["kwargs"]["equivariant_mode"] == "paired_1x"
+    assert h45.raw_config["algo"]["algo_params"]["muon"]["apply_to"] == "actor"
+    assert h45.raw_config["algo"]["algo_params"]["muon"]["lr"] == pytest.approx(0.011)
+    assert h45.raw_config["flashmimic"]["wall_clock_minutes"] == 45
+    assert h45.raw_config["flashmimic"]["source_schedule_mode"] == "hard_tail"
+    assert h45.raw_config["flashmimic"]["critic_time_left_scale"] == pytest.approx(2.0)
+
     r10 = validate_training_config(load_config("configs/g1_rtx4090_10m.yaml"))
     assert r10.actor_dim == 1749
     assert r10.critic_dim == 2043

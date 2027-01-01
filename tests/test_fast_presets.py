@@ -38,6 +38,7 @@ _ALL_PRESETS = (
     "configs/g1_rtx4090_15m.yaml",
     "configs/g1_h200_10m.yaml",
     "configs/g1_h200_15m.yaml",
+    "configs/g1_h200_45m.yaml",
 )
 
 

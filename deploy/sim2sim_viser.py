@@ -17,7 +17,6 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
-import os
 from pathlib import Path
 from queue import Queue
 import sys
@@ -48,6 +47,7 @@ from sim2sim_core import (  # noqa: E402
     default_scene_xml,
     load_decoder_from_deploy_yaml,
     load_motion_clip,
+    resolve_mesh_dir,
     verify_motion_pack_lookahead,
     verify_mujoco_model_contract,
     verify_standalone_motion_agreement,
@@ -514,13 +514,53 @@ def compute_reference_skeleton(
     return np.asarray(links, dtype=np.float32), joints, _arrow_segments(pelvis, heading, 0.26)
 
 
+_PRIMITIVE_GEOM_TYPES: tuple[int, ...] = (
+    int(mujoco.mjtGeom.mjGEOM_SPHERE),
+    int(mujoco.mjtGeom.mjGEOM_CAPSULE),
+    int(mujoco.mjtGeom.mjGEOM_CYLINDER),
+    int(mujoco.mjtGeom.mjGEOM_BOX),
+    int(mujoco.mjtGeom.mjGEOM_ELLIPSOID),
+)
+
+
+def count_renderable_geoms(model: mujoco.MjModel) -> tuple[int, bool]:
+    """Return ``(geom_count, is_mesh_free)`` matching ``extract_visual_meshes``."""
+    mesh_type = int(mujoco.mjtGeom.mjGEOM_MESH)
+    mesh_count = sum(
+        1
+        for i in range(model.ngeom)
+        if int(model.geom_group[i]) == 2 and int(model.geom_type[i]) == mesh_type
+    )
+    if mesh_count > 0:
+        return mesh_count, False
+    prim_count = sum(
+        1
+        for i in range(model.ngeom)
+        if int(model.geom_bodyid[i]) > 0 and int(model.geom_type[i]) in _PRIMITIVE_GEOM_TYPES
+    )
+    return prim_count, True
+
+
 def extract_visual_meshes(model: mujoco.MjModel):
-    """Yield compiled visual triangle meshes from the MuJoCo model."""
+    """Yield compiled visual triangle meshes, falling back to MJCF primitive geometry when mesh-free."""
     import trimesh
 
+    def _apply_silver_pbr(mesh: Any) -> Any:
+        mesh.visual = trimesh.visual.TextureVisuals(
+            material=trimesh.visual.material.PBRMaterial(
+                baseColorFactor=(171, 181, 194, 255),
+                metallicFactor=0.48,
+                roughnessFactor=0.44,
+            )
+        )
+        return mesh
+
+    mesh_type = int(mujoco.mjtGeom.mjGEOM_MESH)
+    found_stl = False
     for i in range(model.ngeom):
-        if model.geom_group[i] != 2 or model.geom_type[i] != mujoco.mjtGeom.mjGEOM_MESH:
+        if int(model.geom_group[i]) != 2 or int(model.geom_type[i]) != mesh_type:
             continue
+        found_stl = True
         mesh_id = int(model.geom_dataid[i])
         v = int(model.mesh_vertadr[mesh_id])
         f = int(model.mesh_faceadr[mesh_id])
@@ -532,13 +572,54 @@ def extract_visual_meshes(model: mujoco.MjModel):
         material = int(model.geom_matid[i])
         dark = material >= 0 and model.material(material).name == "black"
         if not dark:
-            mesh.visual = trimesh.visual.TextureVisuals(
-                material=trimesh.visual.material.PBRMaterial(
-                    baseColorFactor=(171, 181, 194, 255),
-                    metallicFactor=0.48,
-                    roughnessFactor=0.44,
-                )
+            _apply_silver_pbr(mesh)
+        yield i, mesh, dark
+
+    if found_stl:
+        return
+
+    for i in range(model.ngeom):
+        if int(model.geom_bodyid[i]) <= 0:
+            continue
+        gtype = int(model.geom_type[i])
+        size = model.geom_size[i]
+        if gtype == int(mujoco.mjtGeom.mjGEOM_SPHERE):
+            if float(size[0]) <= 0.0:
+                continue
+            mesh = trimesh.creation.icosphere(subdivisions=2, radius=float(size[0]))
+        elif gtype == int(mujoco.mjtGeom.mjGEOM_CAPSULE):
+            if float(size[0]) <= 0.0:
+                continue
+            mesh = trimesh.creation.capsule(
+                height=max(2.0 * float(size[1]), 1e-4),
+                radius=float(size[0]),
+                count=[12, 16],
             )
+        elif gtype == int(mujoco.mjtGeom.mjGEOM_CYLINDER):
+            if float(size[0]) <= 0.0 or float(size[1]) <= 0.0:
+                continue
+            mesh = trimesh.creation.cylinder(
+                radius=float(size[0]),
+                height=2.0 * float(size[1]),
+                sections=16,
+            )
+        elif gtype == int(mujoco.mjtGeom.mjGEOM_BOX):
+            if np.any(size[:3] <= 0.0):
+                continue
+            mesh = trimesh.creation.box(extents=2.0 * np.asarray(size[:3], dtype=np.float64))
+        elif gtype == int(mujoco.mjtGeom.mjGEOM_ELLIPSOID):
+            if np.any(size[:3] <= 0.0):
+                continue
+            mesh = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+            mesh.apply_scale(np.asarray(size[:3], dtype=np.float64))
+        else:
+            continue
+
+        gname = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, i) or "").lower()
+        bname = (mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, int(model.geom_bodyid[i])) or "").lower()
+        dark = ("head" in gname) or ("foot" in gname) or ("ankle_roll" in bname) or ("hand" in gname)
+        if not dark:
+            _apply_silver_pbr(mesh)
         yield i, mesh, dark
 
 
@@ -837,9 +918,12 @@ def run_headless(player: InteractiveSim2SimPlayer, *, max_steps: int | None = No
         if res.completed:
             last_reason = "completed"
             break
+    render_geom_count, mesh_free = count_renderable_geoms(player.model)
     return {
         "clip": player.name,
         "motion_manifest_verified": bool(player.motion_manifest_verified),
+        "mesh_free": bool(mesh_free),
+        "rendered_geom_count": int(render_geom_count),
         "steps": player.frame,
         "total_steps": player.clip.num_frames,
         "seconds": round(player.frame * DT, 3),
@@ -935,9 +1019,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mesh-dir",
-        type=Path,
+        type=str,
         default=None,
-        help="Path to Unitree G1 STL mesh directory (or set FLASHMIMIC_G1_MESH_DIR)",
+        help="Optional path to Unitree G1 STL mesh directory (or set FLASHMIMIC_G1_MESH_DIR; runs mesh-free if omitted)",
     )
     parser.add_argument("--yaw-deg", type=float, default=0.0, help="Initial world heading yaw offset in degrees")
     parser.add_argument("--friction", type=float, default=1.0, help="Sliding friction coefficient (default: 1.0)")
@@ -992,11 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.headless_steps is not None and args.headless_steps < 1:
         parser.error("--headless-steps must be >= 1.")
 
-    mesh_dir = args.mesh_dir
-    if mesh_dir is None:
-        env_mesh = os.environ.get("FLASHMIMIC_G1_MESH_DIR")
-        if env_mesh:
-            mesh_dir = Path(env_mesh)
+    mesh_dir = resolve_mesh_dir(args.mesh_dir)
 
     motions, initial_idx = discover_motions(args.motion, args.motions_dir)
     manifest_path = resolve_motion_manifest(args.motion, args.motions_dir)

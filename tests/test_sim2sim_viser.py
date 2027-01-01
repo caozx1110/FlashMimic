@@ -677,3 +677,228 @@ def test_p1_4_and_p2_2_gate3_push_safety_orientation_and_viser_manifest_checks(t
         capture_output=True, text=True, check=False,
     )
     assert proc_warn.returncode == 0, f"Viser deprecation warning or startup error:\n{proc_warn.stdout}\n{proc_warn.stderr}"
+
+
+def test_mesh_free_fallback_empty_mesh_dir_viser_primitives_and_push_clip_fallback(tmp_path: Path) -> None:
+    """Verify bundled G1 XML runs mesh-free with Viser primitive rendering and push-clip fallback."""
+    import hashlib
+    import os
+
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+
+    def _sha(p: Path) -> str:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    offs = [1, 2, 3, 5, 8, 12, 18, 26, 37, 50]
+    bundled_scene = REPO_ROOT / "src/flashmimic/assets/g1/scene_flashmimic.xml"
+    bundle_dir = tmp_path / "bundle"
+    _write_constant_zero_onnx(bundle_dir / "exported/policy.onnx", future_frame_offsets=offs)
+    deploy_yaml = bundle_dir / "params/deploy.yaml"
+    deploy_yaml.parent.mkdir(parents=True, exist_ok=True)
+    deploy_yaml.write_text(
+        (REPO_ROOT / "deploy/unitree_rl_lab/config/deploy_flashmimic_template.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+
+    mdir = tmp_path / "motions"
+    b0, n0 = _write_synthetic_motion_pair(mdir, "custom_demo_clip", num_frames=16, future_frame_offsets=offs)
+    (mdir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "fps": 50.0,
+                "future_frame_offsets": offs,
+                "clips": [
+                    {
+                        "name": "custom_demo_clip",
+                        "bin_file": b0.name,
+                        "npz_file": n0.name,
+                        "bin_sha256": _sha(b0),
+                        "npz_sha256": _sha(n0),
+                        "num_frames": 16,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Isolate HOME / XDG_CACHE_HOME / FLASHMIMIC_G1_MESH_DIR so no host STL cache interferes.
+    clean_env = dict(os.environ)
+    clean_env["FLASHMIMIC_G1_MESH_DIR"] = ""
+    clean_env["HOME"] = str(tmp_path / "empty_home")
+    clean_env["XDG_CACHE_HOME"] = str(tmp_path / "empty_cache")
+
+    # 1. Pure zero-trust probe: mesh-free XML compilation, resolve_mesh_dir, and Viser primitive extraction.
+    probe = f"""
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+import sys
+import mujoco
+sys.path.insert(0, {str(DEPLOY_DIR)!r})
+import sim2sim_core as sc
+import sim2sim_viser as vis
+
+sc.assert_zero_trust_imports()
+assert sc.resolve_mesh_dir(None) is None
+assert sc.resolve_mesh_dir('') is None
+assert sc.resolve_mesh_dir('   ') is None
+
+# Local cache discovery via pure filesystem check (still zero-trust, no unilab).
+cache_dir = Path({str(tmp_path / 'empty_cache/flashmimic/g1_meshes')!r})
+cache_dir.mkdir(parents=True, exist_ok=True)
+(cache_dir / 'pelvis.STL').write_bytes(b'solid dummy\\nendsolid dummy\\n')
+assert sc.resolve_mesh_dir('') == cache_dir
+(cache_dir / 'pelvis.STL').unlink()
+assert sc.resolve_mesh_dir('') is None
+
+out_xml = sc.build_native_scene_xml(Path({str(bundled_scene)!r}), '', Path({str(tmp_path / 'mf.xml')!r}))
+model = mujoco.MjModel.from_xml_path(str(out_xml))
+_, _, kp_sdk, kd_sdk = sc.load_decoder_from_deploy_yaml(Path({str(deploy_yaml)!r}))
+sc.verify_mujoco_model_contract(model, kp_sdk, kd_sdk)
+count, is_mf = vis.count_renderable_geoms(model)
+assert is_mf is True and count >= 30, (count, is_mf)
+
+try:
+    import trimesh  # noqa: F401
+    meshes = list(vis.extract_visual_meshes(model))
+    assert len(meshes) == count
+    motions, idx = vis.discover_motions(Path({str(mdir / 'manifest.json')!r}))
+    player = vis.InteractiveSim2SimPlayer(
+        onnx_path=Path({str(bundle_dir / 'exported/policy.onnx')!r}),
+        deploy_yaml=Path({str(deploy_yaml)!r}),
+        motions=motions,
+        initial_index=idx,
+        robot_xml=Path({str(bundled_scene)!r}),
+        mesh_dir=None,
+        policy_dir=Path({str(bundle_dir)!r}),
+        motion_manifest_path=Path({str(mdir / 'manifest.json')!r}),
+    )
+    scene = Mock()
+    for fn in (scene.add_line_segments, scene.add_frame, scene.add_point_cloud, scene.add_grid):
+        fn.side_effect = lambda *a, **kw: SimpleNamespace()
+    server = SimpleNamespace(scene=scene, on_client_connect=Mock(), atomic=Mock(side_effect=nullcontext))
+    ws = vis.WebScene(server, player)
+    assert len(ws.bodies) >= 15, len(ws.bodies)
+except ImportError:
+    pass
+
+sc.assert_zero_trust_imports()
+print('MESH_FREE_VISER_OK')
+"""
+    proc_probe = subprocess.run(
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    )
+    assert proc_probe.returncode == 0 and "MESH_FREE_VISER_OK" in proc_probe.stdout, (
+        proc_probe.stdout + proc_probe.stderr
+    )
+    assert "Running mesh-free using MJCF primitive geometry" in proc_probe.stderr
+
+    # 2. Viser CLI --headless-steps with bundled scene_flashmimic.xml and empty --mesh-dir "".
+    proc_vis = subprocess.run(
+        [
+            sys.executable,
+            str(DEPLOY_DIR / "sim2sim_viser.py"),
+            "--policy-dir",
+            str(bundle_dir),
+            "--motion",
+            str(mdir / "manifest.json"),
+            "--mesh-dir",
+            "",
+            "--headless-steps",
+            "5",
+        ],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    )
+    assert proc_vis.returncode == 0, proc_vis.stdout + proc_vis.stderr
+    vis_out = json.loads(proc_vis.stdout)
+    assert vis_out["mesh_free"] is True and vis_out["rendered_geom_count"] >= 30
+    assert "Running mesh-free using MJCF primitive geometry" in proc_vis.stderr
+
+    # 3. sim2sim_mujoco CLI: empty --mesh-dir "" + omitted --push-clip gracefully falls back to first clip.
+    out_fb = tmp_path / "out_fallback"
+    proc_fb = subprocess.run(
+        [
+            sys.executable,
+            str(DEPLOY_DIR / "sim2sim_mujoco.py"),
+            "--policy-dir",
+            str(bundle_dir),
+            "--motion-dir",
+            str(mdir),
+            "--mesh-dir",
+            "",
+            "--latency-iters",
+            "5",
+            "--output-dir",
+            str(out_fb),
+        ],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    )
+    assert "Default push clip '01_walk_turn_steady' not in manifest; using first clip 'custom_demo_clip'" in proc_fb.stdout
+    assert "Running mesh-free using MJCF primitive geometry" in proc_fb.stderr
+    assert (out_fb / "sim2sim_results.json").is_file()
+
+    # 4. sim2sim_mujoco CLI: explicit unknown --push-clip MUST fail fast with rc=2.
+    proc_bad_push = subprocess.run(
+        [
+            sys.executable,
+            str(DEPLOY_DIR / "sim2sim_mujoco.py"),
+            "--policy-dir",
+            str(bundle_dir),
+            "--motion-dir",
+            str(mdir),
+            "--push-clip",
+            "nonexistent_clip",
+            "--latency-iters",
+            "5",
+            "--output-dir",
+            str(tmp_path / "out_bad_push"),
+        ],
+        capture_output=True,
+        text=True,
+        env=clean_env,
+        check=False,
+    )
+    assert proc_bad_push.returncode == 2
+    assert "nonexistent_clip" in proc_bad_push.stderr
+
+
+def test_prepare_data_demo_offline_subcommand(tmp_path: Path) -> None:
+    """Verify ``flashmimic-prepare-data demo`` builds a valid 3-clip 50 Hz FBM1 pack offline."""
+    from flashmimic.data.demo_pack import DEMO_CLIPS, DEFAULT_FUTURE_FRAME_OFFSETS
+    from flashmimic.data.motion_store import main as prepare_main
+
+    csv_dir = tmp_path / "csvs" / "g1"
+    csv_dir.mkdir(parents=True, exist_ok=True)
+    # 30 Hz x 3 s = 90 frames -> ~150 frames at 50 Hz.
+    rows = np.zeros((90, 36), dtype=np.float32)
+    rows[:, 2] = 0.793
+    rows[:, 6] = 1.0  # xyzw identity quaternion
+    for _, repo_file, _, _ in DEMO_CLIPS:
+        np.savetxt(csv_dir / Path(repo_file).name, rows, delimiter=",", fmt="%.6f")
+
+    out_dir = tmp_path / "demo_out"
+    prepare_main(["demo", "--output", str(out_dir), "--csv-dir", str(tmp_path / "csvs"), "--window-frames", "60"])
+
+    manifest_path = out_dir / "manifest.json"
+    assert manifest_path.is_file()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["fps"] == pytest.approx(50.0)
+    assert manifest["future_frame_offsets"] == list(DEFAULT_FUTURE_FRAME_OFFSETS)
+    assert [c["name"] for c in manifest["clips"]] == [c[0] for c in DEMO_CLIPS]
+    for entry in manifest["clips"]:
+        assert entry["num_frames"] == 60
+        assert (out_dir / entry["bin_file"]).is_file()
+        assert (out_dir / entry["npz_file"]).is_file()

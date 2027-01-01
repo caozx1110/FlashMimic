@@ -27,6 +27,7 @@
 
 ## News
 
+- **`[2027-01-01]`** Added the 3-seed verified **`configs/g1_h200_45m.yaml`** flagship preset (`45 min` on `1× H200`: `99.98%` survival / `95.36%` strict / `8.29 mm` L / `56.0 mm` drift / `65.24%` LAFAN1 strict / `28/28` backflips — matching/surpassing the `1.50 h` paper baseline in half the wall clock), and shipped a zero-placeholder 1-minute tryout (`flashmimic-prepare-data demo` + automatic mesh-free fallback for CPU Sim2Sim & the interactive Viser viewer).
 - **`[2026-12-31]`** Upgraded all four opt-in `10–15 min` single-GPU fast presets (`H200` & `RTX 4090 24 GB`) with Z2 reflection-equivariant critics, batched actor-only Muon, and asymmetric critic `time_left` (`H200 15m`: `94.45%` strict / `62.10%` LAFAN1 strict; `RTX 4090 15m`: `91.42%` strict & `28/28` backflips under `20 GiB` VRAM), and landed real-G1 C++17 `unitree_rl_lab` deployment fixes (Frame-0 clip yaw re-alignment, synchronized damping, shared ORT sessions).
 - **`[2026-12-30]`** Released paper ([arXiv:2612.45543](https://arxiv.org/abs/2612.45543)), [Project Page](https://flashmimic.github.io), open-source codebase (`main` Direct + `mba` UniLab branches), and pretrained `Unitree G1 H200 1.5h EMA` checkpoint on [Hugging Face](https://huggingface.co/caozx1110/FlashMimic) ready for `flashmimic-sim2sim` and the interactive Viser viewer.
 
@@ -71,19 +72,20 @@ Download the SHA-256-verified **Unitree G1 H200 `1.50 h` EMA** bundle (`actor_em
 git clone https://github.com/caozx1110/FlashMimic.git && cd FlashMimic
 uv sync --extra viewer
 
-# 2. Download & SHA-256 verify the published G1 H200 1.5h EMA bundle (see weights/README.md)
+# 2. Download & SHA-256 verify the published G1 H200 1.5h EMA checkpoint
 uv run flashmimic-download-weights --model flashmimic-g1-default-ema --output-dir weights/downloaded/g1_default_ema
 
-# 3. Verify in CPU MuJoCo Sim2Sim or inspect in the interactive Viser browser viewer
+# 3. Fetch 3 sample LAFAN1 G1 clips and build a ready-to-play 50 Hz motion pack
+uv run flashmimic-prepare-data demo --output data/demo_g1
+
+# 4. Run CPU MuJoCo Sim2Sim or launch the interactive Viser browser viewer (works mesh-free; pass --mesh-dir for STL visuals)
 uv run flashmimic-sim2sim \
   --policy-dir weights/downloaded/g1_default_ema \
-  --motion-dir /path/to/motions \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
-  --output-dir runs/sim2sim_pretrained
+  --motion-dir data/demo_g1 \
+  --output-dir runs/sim2sim_demo
 uv run python deploy/sim2sim_viser.py \
   --policy-dir weights/downloaded/g1_default_ema \
-  --motion /path/to/motions/manifest.json \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
+  --motion data/demo_g1/manifest.json \
   --host 127.0.0.1 --port 8080
 ```
 
@@ -110,6 +112,7 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 
 | Data Pipeline | `flashmimic-prepare-data` Subcommand | Output |
 | :--- | :--- | :--- |
+| **1-Min G1 Demo Pack** | `demo` | 3-clip 50 Hz LAFAN1 FBM1 `.bin`/`.npz` + `manifest.json` |
 | **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap` (`g1_flat_blacklist.json`) |
 | **Custom G1 / T800** | `from-joints` | 50 Hz `.npz` via mesh-free MuJoCo FK |
 | **4,096 Prototypes** | `core-index` | Deterministic `core_index.json` |
@@ -132,7 +135,8 @@ All Unitree G1 presets inherit from [`g1_default.yaml`](configs/g1_default.yaml)
 | | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | `FlashMimic-Terrain` 12-box (`11×11` scan; `--terrain-pack`) | `97.5%` GRAIL-20 / `95.8%` unseen / `94.79%` flat |
 | | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` hardware DR (`1× H200 · 3.0 h`) | `40/40` trials (`0` falls), `2.65 ms`, `4.10°` ([guide](docs/DEPLOYMENT_G1.md)) |
 | | [`t800_default.yaml`](configs/t800_default.yaml) | EngineAI T800 25-DoF declarative `RobotSpec` (`1× H200 · 1.5 h`) | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
-| **Fast 10–15 Min** *(opt-in)* | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min` (Z2 critic, Actor-Muon, `time_left`) | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` backflips |
+| **Fast 10–45 Min** *(opt-in)* | [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `1× H200 · 45 min` (Dense critic, Actor-Muon `0.011`, `time_left`) | `99.98%` Uni / `95.36%` Str / `65.24%` LAFAN / `28/28` backflips |
+| | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min` (Z2 critic, Actor-Muon, `time_left`) | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` backflips |
 | | [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `1× H200 · 10 min` (Z2 critic, Actor-Muon, `time_left`) | `99.94%` Uni / `93.79%` Str / `60.09%` LAFAN |
 | | [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `1× RTX 4090 24 GB · 15 min` (`< 20 GiB` VRAM, Actor-Muon) | `99.90%` Uni / `91.42%` Str / `28/28` backflips |
 | | [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `1× RTX 4090 24 GB · 10 min` (`< 20 GiB` VRAM, Z2 critic) | `99.82%` Uni / `89.53%` Str / `26.7/28` backflips |
@@ -150,7 +154,7 @@ uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_de
 uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
-# Fast 10-15 min preset launch (swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, or g1_h200_15m.yaml)
+# Fast 10–45 min preset launch (swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)
 uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
   --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
@@ -165,18 +169,19 @@ uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
 
 ## Benchmarks
 
-### 1. Fast 10–15 Minute Presets (`1× H200` & `1× RTX 4090 24 GB`, 3-Seed EMA)
+### 1. Fast 10–45 Minute Presets (`1× H200` & `1× RTX 4090 24 GB`, 3-Seed EMA)
 
-Four opt-in presets pair compact deduplicated FP16 replay, Z2 reflection-equivariant `paired_1x` actors and critics (with action-only first-layer critic backward), batched actor-only Muon (on H200 10m/15m and RTX 4090 15m), asymmetric critic `time_left` (on H200 10m/15m, keeping the `1749D` actor & ONNX ABI unchanged), wall-clock schedules, and an aerial-inversion curriculum (all off by default in standard presets):
+Five opt-in fast presets pair compact deduplicated FP16 replay, `paired_1x` Z2-equivariant actors, batched actor-only Muon, asymmetric critic `time_left` (keeping the `1749D` actor & ONNX ABI unchanged), and wall-clock schedules (`10–15 min` sprints use the Z2 `paired_1x` critic; the `45 min` flagship `g1_h200_45m.yaml` keeps the full-width Dense Critic to match/surpass the `1.50 h` baseline in half the wall clock; all off by default in standard presets):
 
 | Preset | HW · Wall | `n` | VRAM | Uni (%) | Strict (%) | L | Drift | LAFAN Str. | Flips | Sim2Sim |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `H200 · 45 m` | 3 | `133.4G` | `99.98` | `95.36` | `8.29` | `56.0` | `65.24%` | `52.3/58` | `8/8` (`<2.8e-6`) |
 | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `133.4G` | `99.95` | `94.45` | `9.03` | `65.7` | `62.10%` | `50.7/58` | `8/8` (`<1.8e-6`) |
 | [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `132.5G` | `99.94` | `93.79` | `9.40` | `71.0` | `60.09%` | `50.3/58` | `8/8` (`<2.2e-6`) |
 | [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 3 | `19.5G` | `99.90` | `91.42` | `10.53` | `83.7` | `50.93%` | `49.7/58` | `8/8` (`<1.8e-6`) |
 | [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 3 | `19.3G` | `99.82` | `89.53` | `11.47` | `97.0` | `45.51%` | `49.0/58` | `8/8` (`<1.0e-6`) |
 
-*All four fast presets are 3-seed EMA verified with `3/3` ONNX Gate 1 (`< 1e-5` on exact `[1, 1749] -> [1, 29]` ABI) and `8/8` raw CPU MuJoCo Sim2Sim; both 15-minute presets hit `28/28` backflips on all 3 seeds, and `g1_rtx4090_10m.yaml` reaches `26.7/28` backflips while staying under `20 GiB` VRAM.*
+*All five fast presets are 3-seed EMA verified with `3/3` ONNX Gate 1 (`< 1e-5` on exact `[1, 1749] -> [1, 29]` ABI) and `8/8` raw CPU MuJoCo Sim2Sim; `g1_h200_45m.yaml` (`95.39%` SWA, `203.1 mm` LAFAN drift) and both 15-minute presets hit `28/28` backflips on all 3 seeds, while `g1_rtx4090_10m.yaml` reaches `26.7/28` backflips under `20 GiB` VRAM.*
 
 ### 2. Single-GPU Consumer & Workstation Scaling (`129,430` Clips, Host-Pinned UVA)
 
@@ -287,7 +292,7 @@ See [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) and [`INTEGRATION.md`](deploy/un
 ```text
 FlashMimic/
 ├── .agents/skills/flashmimic/  # Bundled Agent Skill & 0-GPU contract/eval verifiers
-├── configs/                    # base.yaml + G1 (default/robust/real/terrain/10m/15m/24G/32G/45G/48G) + T800
+├── configs/                    # base.yaml + G1 (default/robust/real/terrain/10m/15m/45m/24G/32G/45G/48G) + T800
 ├── deploy/                     # ONNX export, CPU MuJoCo Sim2Sim + Viser viewer, C++17 unitree_rl_lab FSM
 ├── docs/                       # Installation, data preparation, training/eval, and G1 deployment guides
 ├── src/flashmimic/

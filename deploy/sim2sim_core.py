@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -119,14 +120,79 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+MESH_FREE_NOTICE = (
+    "[sim2sim] Running mesh-free using MJCF primitive geometry (identical physics); "
+    "pass --mesh-dir /path/to/g1_meshes for STL visuals."
+)
+
+
+def resolve_mesh_dir(
+    mesh_dir: Path | str | None = None,
+    *,
+    env_var: str = "FLASHMIMIC_G1_MESH_DIR",
+    marker: str = "pelvis.STL",
+) -> Path | None:
+    """Resolve an optional G1 STL mesh directory without importing training frameworks.
+
+    Normalizes empty/whitespace ``mesh_dir`` and environment variables to ``None``, then
+    checks standard local cache paths for ``marker`` via pure filesystem calls.
+    """
+    if isinstance(mesh_dir, str):
+        raw = mesh_dir.strip()
+        if raw:
+            return Path(raw).expanduser()
+    elif isinstance(mesh_dir, Path):
+        if str(mesh_dir).strip():
+            return mesh_dir.expanduser()
+
+    env_val = os.environ.get(env_var, "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+
+    xdg_cache = Path(os.environ.get("XDG_CACHE_HOME", "").strip() or (Path.home() / ".cache"))
+    candidates = (
+        xdg_cache / "flashmimic" / "g1_meshes",
+        Path.home() / ".cache" / "flashmimic" / "g1_meshes",
+        xdg_cache / "unilab" / "assets" / "robots" / "g1" / "assets",
+        Path.home() / ".cache" / "unilab" / "assets" / "robots" / "g1" / "assets",
+    )
+    for cand in candidates:
+        if (cand / marker).is_file():
+            return cand
+    return None
+
+
+def _strip_missing_meshes(tree: ET.Element) -> bool:
+    """Strip ``<mesh>`` assets and visual mesh geoms so MuJoCo compiles mesh-free with identical physics."""
+    stripped = False
+    for asset in list(tree.findall("asset")):
+        for child in list(asset):
+            if child.tag == "mesh":
+                asset.remove(child)
+                stripped = True
+    if not stripped:
+        return False
+
+    for parent in tree.iter():
+        for child in list(parent):
+            if child.tag == "geom" and (child.get("mesh") is not None or child.get("type") == "mesh"):
+                if parent.tag == "default":
+                    child.set("type", "sphere")
+                    child.set("size", "0.001")
+                    child.attrib.pop("mesh", None)
+                else:
+                    parent.remove(child)
+    return True
+
+
 def build_native_scene_xml(
     scene_xml: Path,
-    mesh_dir: Path | None,
+    mesh_dir: Path | str | None,
     output_xml: Path,
     *,
     sliding_friction: float = 1.0,
 ) -> Path:
-    """Expand MJCF includes with explicit meshdir (when supplied) and sliding friction."""
+    """Expand MJCF includes with explicit meshdir (or mesh-free primitive fallback) and sliding friction."""
 
     def _expand(path: Path, ancestors: tuple[Path, ...] = ()) -> ET.Element:
         resolved = path.resolve(strict=True)
@@ -144,15 +210,31 @@ def build_native_scene_xml(
                     parent.insert(idx + offset, elem)
         return root
 
+    norm_mesh_dir: Path | None = None
+    if isinstance(mesh_dir, str):
+        if mesh_dir.strip():
+            norm_mesh_dir = Path(mesh_dir.strip()).expanduser()
+    elif isinstance(mesh_dir, Path):
+        if str(mesh_dir).strip():
+            norm_mesh_dir = mesh_dir.expanduser()
+
     tree = _expand(scene_xml)
-    if mesh_dir is not None:
+    if norm_mesh_dir is not None:
         compilers = list(tree.iter("compiler"))
         if not compilers:
             compilers = [ET.SubElement(tree, "compiler")]
-        resolved_mesh = str(mesh_dir.resolve())
+        resolved_mesh = str(norm_mesh_dir.resolve())
         for comp in compilers:
             comp.set("meshdir", resolved_mesh)
             comp.set("texturedir", resolved_mesh)
+    else:
+        meshes = [m for m in tree.iter("mesh") if m.get("file")]
+        if meshes:
+            comp = next(iter(tree.iter("compiler")), None)
+            rel_dir = Path(comp.get("meshdir", "")) if comp is not None else Path()
+            first_mesh = scene_xml.resolve().parent / rel_dir / str(meshes[0].get("file"))
+            if not first_mesh.is_file() and _strip_missing_meshes(tree):
+                print(MESH_FREE_NOTICE, file=sys.stderr, flush=True)
 
     if sliding_friction is not None:
         fric_str = f"{sliding_friction:g}"

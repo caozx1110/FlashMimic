@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import platform
 import sys
@@ -56,6 +55,7 @@ from sim2sim_core import (  # noqa: E402
     load_decoder_from_deploy_yaml as _load_decoder_from_deploy_yaml,
     load_motion_clip,
     make_guarded_decoder_config,
+    resolve_mesh_dir,
     sha256_file,
     verify_motion_pack_lookahead,
     verify_mujoco_model_contract as _verify_mujoco_model_contract,
@@ -283,14 +283,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--mesh-dir",
-        type=Path,
+        type=str,
         default=None,
-        help="Path to Unitree G1 29-DoF STL mesh directory (or set FLASHMIMIC_G1_MESH_DIR)",
+        help="Optional path to Unitree G1 29-DoF STL mesh directory (or set FLASHMIMIC_G1_MESH_DIR; runs mesh-free if omitted)",
     )
     parser.add_argument("--output-dir", type=Path, required=True, help="Output directory for Sim2Sim telemetry & summary")
     parser.add_argument("--sliding-friction", type=float, default=1.0, help="Sliding friction coefficient (default: 1.0)")
     parser.add_argument("--push-dv", type=float, default=0.50, help="Instantaneous pelvis push delta-v in m/s (default: 0.50)")
-    parser.add_argument("--push-clip", type=str, default="01_walk_turn_steady", help="Clip name for yaw-offset & 3-dir push tests")
+    parser.add_argument(
+        "--push-clip",
+        type=str,
+        default=None,
+        help="Clip name for yaw-offset & 3-dir push tests (defaults to '01_walk_turn_steady', or first clip in manifest)",
+    )
     parser.add_argument("--latency-iters", type=int, default=2000, help="Single-thread ONNX benchmark iterations")
     parser.add_argument(
         "--safety-guard-mode",
@@ -318,12 +323,7 @@ def main(argv: list[str] | None = None) -> int:
             f"--safety-guard-mode {args.safety_guard_mode}; use 'both' or 'guarded-only'."
         )
 
-    if args.mesh_dir is None:
-        env_mesh = os.environ.get("FLASHMIMIC_G1_MESH_DIR")
-        if env_mesh:
-            args.mesh_dir = Path(env_mesh)
-        else:
-            parser.error("Provide --mesh-dir or set FLASHMIMIC_G1_MESH_DIR to the G1 STL mesh directory.")
+    resolved_mesh_dir = resolve_mesh_dir(args.mesh_dir)
 
     assert_zero_trust_imports()
     policy_dir = args.policy_dir.resolve()
@@ -377,13 +377,31 @@ def main(argv: list[str] | None = None) -> int:
         with tempfile.TemporaryDirectory(prefix="flashmimic_mj_") as tmp:
             expanded_xml = build_native_scene_xml(
                 args.scene_xml,
-                args.mesh_dir,
+                resolved_mesh_dir,
                 Path(tmp) / "scene_native.xml",
                 sliding_friction=args.sliding_friction,
             )
             model = mujoco.MjModel.from_xml_path(str(expanded_xml))
 
         mj_contract = _verify_mujoco_model_contract(model, kp_sdk, kd_sdk)
+
+        clips_by_name = {entry["name"]: entry for entry in manifest["clips"]}
+        if args.push_clip is not None:
+            if args.push_clip not in clips_by_name:
+                raise ValueError(
+                    f"Requested --push-clip {args.push_clip!r} not found in manifest "
+                    f"(available: {list(clips_by_name)})"
+                )
+            push_target_entry = clips_by_name[args.push_clip]
+        elif "01_walk_turn_steady" in clips_by_name:
+            push_target_entry = clips_by_name["01_walk_turn_steady"]
+        else:
+            push_target_entry = manifest["clips"][0]
+            print(
+                f"[sim2sim] Default push clip '01_walk_turn_steady' not in manifest; "
+                f"using first clip {push_target_entry['name']!r} for yaw/push tests.",
+                flush=True,
+            )
     except (ValueError, FileNotFoundError) as exc:
         print(f"ERROR: Sim2Sim pre-rollout contract check failed: {exc}", file=sys.stderr)
         return 2
@@ -393,11 +411,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # Gate 3a: Run all curated clips in native CPU MuJoCo
     clip_results: list[dict[str, Any]] = []
-    push_target_entry: dict[str, Any] | None = None
     for entry in manifest["clips"]:
         name = entry["name"]
-        if name == args.push_clip:
-            push_target_entry = entry
         res = run_single_clip_sim2sim(
             model,
             ort_session,
@@ -431,9 +446,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"fault={res['safety_fault']} reason={res['termination_reason']}",
                 flush=True,
             )
-
-    if push_target_entry is None:
-        push_target_entry = manifest["clips"][0]
 
     # Gate 3b: Arbitrary initial heading yaw invariance (+73 deg) without mocap
     yaw_res = run_single_clip_sim2sim(

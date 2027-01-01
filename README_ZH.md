@@ -27,6 +27,7 @@
 
 ## 最新进展
 
+- **`[2027-01-01]`** 新增经 3 种子验证的 **`configs/g1_h200_45m.yaml`** 旗舰预设（`1× H200` `45 min`：`99.98%` 存活率 / `95.36%` 严格通过率 / `8.29 mm` 局部误差 / `56.0 mm` 全局漂移 / `65.24%` LAFAN1 严格通过率 / `28/28` 后空翻——在减半墙钟下持平并超越 `1.50 h` 论文基线），并上线零占位符 1 分钟开箱体验（`flashmimic-prepare-data demo` + CPU Sim2Sim 与 Viser 自动无网格几何回退）。
 - **`[2026-12-31]`** 全面升级四套可选 `10–15 min` 单卡极速预设（`H200` 与 `RTX 4090 24 GB`），引入 Z2 镜像等变 Critic、批处理 Actor-only Muon 优化器与非对称 Critic `time_left`（`H200 15m`：`94.45%` 严格通过率 / `62.10%` LAFAN1 严格通过率；`RTX 4090 15m`：`91.42%` 严格通过率与 `28/28` 后空翻且显存低于 `20 GiB`），并合入真机 G1 C++17 `unitree_rl_lab` 部署修复（第 0 帧偏航角重对齐、阻尼同步、共享 ORT 会话）。
 - **`[2026-12-30]`** 发布论文（[arXiv:2612.45543](https://arxiv.org/abs/2612.45543)）、[项目主页](https://flashmimic.github.io)、开源代码库（`main` Direct 与 `mba` UniLab 双分支），以及托管于 [Hugging Face](https://huggingface.co/caozx1110/FlashMimic) 的 `Unitree G1 H200 1.5h EMA` 预训练权重，支持开箱运行 `flashmimic-sim2sim` 与交互式 Viser 查看器。
 
@@ -71,19 +72,20 @@ python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.js
 git clone https://github.com/caozx1110/FlashMimic.git && cd FlashMimic
 uv sync --extra viewer
 
-# 2. 下载并校验已发布的 G1 H200 1.5h EMA 权重包（详见 weights/README.md）
+# 2. 下载并校验已发布的 G1 H200 1.5h EMA 权重包
 uv run flashmimic-download-weights --model flashmimic-g1-default-ema --output-dir weights/downloaded/g1_default_ema
 
-# 3. 运行 CPU MuJoCo Sim2Sim 验证或启动交互式 Viser 浏览器查看器
+# 3. 拉取 3 条示例 LAFAN1 G1 动作并构建开箱即用的 50 Hz 动作包
+uv run flashmimic-prepare-data demo --output data/demo_g1
+
+# 4. 运行 CPU MuJoCo Sim2Sim 或启动交互式 Viser 浏览器查看器（默认支持无网格运行；传入 --mesh-dir 可加载 STL 外观）
 uv run flashmimic-sim2sim \
   --policy-dir weights/downloaded/g1_default_ema \
-  --motion-dir /path/to/motions \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
-  --output-dir runs/sim2sim_pretrained
+  --motion-dir data/demo_g1 \
+  --output-dir runs/sim2sim_demo
 uv run python deploy/sim2sim_viser.py \
   --policy-dir weights/downloaded/g1_default_ema \
-  --motion /path/to/motions/manifest.json \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
+  --motion data/demo_g1/manifest.json \
   --host 127.0.0.1 --port 8080
 ```
 
@@ -110,6 +112,7 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 
 | 数据管线 | `flashmimic-prepare-data` 子命令 | 输出 |
 | :--- | :--- | :--- |
+| **1 分钟 G1 示例包** | `demo` | 3 条 50 Hz LAFAN1 FBM1 `.bin`/`.npz` + `manifest.json` |
 | **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap`（配合 `g1_flat_blacklist.json`） |
 | **自定义 G1 / T800** | `from-joints` | 无需 3D 网格的 MuJoCo FK 转换（50 Hz `.npz`） |
 | **4,096 原型索引** | `core-index` | 确定性 `core_index.json` |
@@ -132,7 +135,8 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 | | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | `FlashMimic-Terrain` 12 盒地形（`11×11` 扫描；`--terrain-pack`） | `97.5%` GRAIL-20 / `95.8%` 未见 / `94.79%` 平地 |
 | | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` 真机硬件 DR（`1× H200 · 3.0 h`） | `40/40` 实测（`0` 摔倒），`2.65 ms`，`4.10°`（[指南](docs/DEPLOYMENT_G1.md)） |
 | | [`t800_default.yaml`](configs/t800_default.yaml) | EngineAI T800 25-DoF 声明式 `RobotSpec`（`1× H200 · 1.5 h`） | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
-| **10–15 分钟极速** *（可选）* | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min`（Z2 Critic、Actor-Muon、`time_left`） | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` 后空翻 |
+| **10–45 分钟快训** *（可选）* | [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `1× H200 · 45 min`（全宽 Dense Critic、Actor-Muon `0.011`、`time_left`） | `99.98%` Uni / `95.36%` Str / `65.24%` LAFAN / `28/28` 后空翻 |
+| | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min`（Z2 Critic、Actor-Muon、`time_left`） | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` 后空翻 |
 | | [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `1× H200 · 10 min`（Z2 Critic、Actor-Muon、`time_left`） | `99.94%` Uni / `93.79%` Str / `60.09%` LAFAN |
 | | [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `1× RTX 4090 24 GB · 15 min`（`< 20 GiB` 显存、Actor-Muon） | `99.90%` Uni / `91.42%` Str / `28/28` 后空翻 |
 | | [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `1× RTX 4090 24 GB · 10 min`（`< 20 GiB` 显存、Z2 Critic） | `99.82%` Uni / `89.53%` Str / `26.7/28` 后空翻 |
@@ -150,7 +154,7 @@ uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_de
 uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
-# 10-15 分钟极速预设启动（替换 --config 可运行 g1_rtx4090_15m.yaml、g1_h200_10m.yaml 或 g1_h200_15m.yaml）
+# 10–45 分钟快训预设启动（替换 --config 可运行 g1_rtx4090_15m.yaml、g1_h200_10m.yaml、g1_h200_15m.yaml 或 g1_h200_45m.yaml）
 uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
   --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
   --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
@@ -165,18 +169,19 @@ uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
 
 ## 基准评测
 
-### 1. 10–15 分钟极速预设（`1× H200` / `1× RTX 4090 24 GB`，3 种子 EMA）
+### 1. 10–45 分钟快训预设（`1× H200` / `1× RTX 4090 24 GB`，3 种子 EMA）
 
-四套可选极速预设启用了去重 FP16 紧凑回放、Z2 镜像等变 `paired_1x` Actor 与 Critic（含仅计算动作梯度的首层反传裁剪）、批处理 Actor-only Muon 优化器（H200 10m/15m 与 RTX 4090 15m）、非对称 Critic `time_left` 特征（H200 10m/15m，`1749D` 纯本体 Actor 与 ONNX 接口保持不变）、按墙钟推进的调度器以及空中翻转课程（标准预设中默认不启用）：
+五套可选快训预设启用了去重 FP16 紧凑回放、`paired_1x` Z2 镜像等变 Actor、批处理 Actor-only Muon 优化器、非对称 Critic `time_left` 特征（`1749D` 纯本体 Actor 与 ONNX 接口保持不变）及按墙钟推进的调度器（`10–15 min` 冲刺采用 Z2 `paired_1x` Critic；`45 min` 旗舰 `g1_h200_45m.yaml` 保留全宽 Dense Critic，在减半墙钟下持平并超越 `1.50 h` 基线；标准预设默认不启用）：
 
 | 预设 | 硬件 · 时长 | `n` | 显存 | Uni (%) | Strict (%) | L | Drift | LAFAN Str. | 空翻 | Sim2Sim |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `H200 · 45 m` | 3 | `133.4G` | `99.98` | `95.36` | `8.29` | `56.0` | `65.24%` | `52.3/58` | `8/8` (`<2.8e-6`) |
 | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `133.4G` | `99.95` | `94.45` | `9.03` | `65.7` | `62.10%` | `50.7/58` | `8/8` (`<1.8e-6`) |
 | [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `132.5G` | `99.94` | `93.79` | `9.40` | `71.0` | `60.09%` | `50.3/58` | `8/8` (`<2.2e-6`) |
 | [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 3 | `19.5G` | `99.90` | `91.42` | `10.53` | `83.7` | `50.93%` | `49.7/58` | `8/8` (`<1.8e-6`) |
 | [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 3 | `19.3G` | `99.82` | `89.53` | `11.47` | `97.0` | `45.51%` | `49.0/58` | `8/8` (`<1.0e-6`) |
 
-*四套极速预设均已完成 3 种子 EMA 实测、`3/3` ONNX Gate 1（`[1, 1749] -> [1, 29]` 误差 `< 1e-5`）及 `8/8` 原生 CPU MuJoCo Sim2Sim 验证；两套 15 分钟预设在全部 3 种子上均达成 `28/28` 后空翻，`g1_rtx4090_10m.yaml` 达成 `26.7/28` 后空翻且显存低于 `20 GiB`。*
+*五套快训预设均已完成 3 种子 EMA 实测、`3/3` ONNX Gate 1（`[1, 1749] -> [1, 29]` 误差 `< 1e-5`）及 `8/8` 原生 CPU MuJoCo Sim2Sim 验证；`g1_h200_45m.yaml`（`95.39%` SWA、`203.1 mm` LAFAN 漂移）与两套 15 分钟预设在全部 3 种子上均达成 `28/28` 后空翻，`g1_rtx4090_10m.yaml` 达成 `26.7/28` 后空翻且显存低于 `20 GiB`。*
 
 ### 2. 单卡消费级 / 工作站扩展（`129,430` 条动作，CPU 锁页内存 UVA）
 
@@ -287,7 +292,7 @@ C++17 `unitree_rl_lab` 上机部署与安全预检详见 [`DEPLOYMENT_G1.md`](do
 ```text
 FlashMimic/
 ├── .agents/skills/flashmimic/  # 内置 Agent Skill 与 0-GPU 契约/评测校验脚本
-├── configs/                    # base.yaml + G1 (default/robust/real/terrain/10m/15m/24G/32G/45G/48G) + T800
+├── configs/                    # base.yaml + G1 (default/robust/real/terrain/10m/15m/45m/24G/32G/45G/48G) + T800
 ├── deploy/                     # ONNX 导出、CPU MuJoCo Sim2Sim + Viser、C++17 unitree_rl_lab 状态机
 ├── docs/                       # 安装、数据准备、训练评测与 G1 部署指南
 ├── src/flashmimic/
