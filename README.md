@@ -1,23 +1,38 @@
-# FlashMimic: Fast and Precise General Humanoid Motion Tracking with Model-Free RL
+<div align="center">
+
+# FlashMimic
+
+**Fast and Precise General Humanoid Motion Tracking with Model-Free RL**
 
 [![Project Page](https://img.shields.io/badge/Project_Page-flashmimic.github.io-0ea5e9.svg)](https://flashmimic.github.io)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.45543-b31b1b.svg)](https://arxiv.org/abs/2612.45543)
 [![Hugging Face](https://img.shields.io/badge/Hugging_Face-G1_H200_1.5h_EMA-ffd21e.svg)](https://huggingface.co/caozx1110/FlashMimic)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.11%E2%80%933.13-green.svg)](pyproject.toml)
 [![UniLab](https://img.shields.io/badge/UniLab-TorchEnv-blueviolet.svg)](https://github.com/Motphys/UniLab)
-[![Robots](https://img.shields.io/badge/Robots-G1_29DoF_%7C_T800_25DoF-orange.svg)](configs/)
 
-[**English**](README.md) | [**简体中文**](README_ZH.md)
+[English](README.md) | [简体中文](README_ZH.md)
 
-**Project Page**: [flashmimic.github.io](https://flashmimic.github.io) &middot; **Paper**: [arXiv:2612.45543](https://arxiv.org/abs/2612.45543) &middot; **Checkpoints**: [Hugging Face](https://huggingface.co/caozx1110/FlashMimic)
+[News](#news) · [Agent Skill](#agent-skill) · [Quickstart](#quickstart) · [Presets](#presets) · [Benchmarks](#benchmarks) · [Sim2Sim & Deploy](#sim2sim--real-robot-deployment) · [Repository & Docs](#repository-structure) · [Citation](#citation)
 
-**FlashMimic** trains generalist whole-body humanoid motion tracking policies with pure **Model-Free RL** — pairing **FlashSAC** with GPU-native **MuJoCo Warp** on [UniLab](https://github.com/Motphys/UniLab). **No World Model, no BPTT, just RL** directly inside rigid-body physics, scaling from a 10-minute single-GPU sprint to a 1.5-hour flagship policy across **129,430** whole-body motions.
+</div>
 
-- **Fast Single-GPU Training**: Reaches **99.82% / 89.53%** strict in 10 min and **99.90% / 91.42%** strict in 15 min on a single **RTX 4090 (24 GB)**, **99.94% / 93.79%** strict in 10 min and **99.95% / 94.45% / 9.03 mm** in 15 min on **H200**; a **1.50 h** run on **1× H200** reaches **99.97%** survival, **95.12%** strict completion, **8.34 mm** local error, and **56.0 mm** global drift across 129,430 clips.
-- **1.9×–3.3× Lower Global Drift**: Optimizing directly in rigid-body physics eliminates surrogate dynamics error — cutting root drift by **58.9%** vs. equal-budget PartyMimic (`56.0 mm` vs. `136.3 mm`) and **1.9×–3.3×** across general benchmarks *(while world models retain higher survival on supine floor recovery)*.
-- **Terrain, Strong Disturbances & Multi-Robot**: Extends cleanly to terrain (`FlashMimic-Terrain`, **97.5%** GRAIL-20 / **95.8%** unseen), strong disturbances (`+Strong-DR`), and **EngineAI T800 (25-DoF)** (**99.68%** survival).
-- **Sim-to-Real on Unitree G1**: Deploys zero-shot onto a physical Unitree G1 with static ONNX export, CPU MuJoCo Sim2Sim verification (`< 2×10⁻⁶` parity), an interactive Viser viewer, and a C++17 `unitree_rl_lab` FSM validated across **40/40** fall-free hardware trials (`2.65 ms` onboard CPU).
+**FlashMimic** trains generalist whole-body humanoid motion tracking policies with pure **Model-Free RL** — pairing **FlashSAC** with GPU-native **MuJoCo Warp** on [UniLab](https://github.com/Motphys/UniLab). **No World Model. No BPTT. Just RL.** — optimizing directly inside rigid-body physics from 10-minute single-GPU sprints to a 1.5-hour flagship policy across **129,430** whole-body motions.
+
+- **Fast Single-GPU Training**: Scales from `10–15 min` fast presets on a single **RTX 4090 (24 GB)** or **H200** up to **99.97%** survival, **95.12%** strict completion, and **8.34 mm** local error in `1.50 h` (`1× H200`) across `129,430` clips.
+- **1.9×–3.3× Lower Global Drift**: Direct rigid-body optimization eliminates surrogate dynamics error — cutting root drift by **58.9%** vs. equal-budget PartyMimic (`56.0 mm` vs. `136.3 mm`) *(while world models retain higher survival on supine floor recovery)*.
+- **Terrain, Strong Disturbances & Multi-Robot**: Extends cleanly to `11×11`-scan terrain (**97.5%** GRAIL-20 / **95.8%** unseen), strong disturbances (`+Strong-DR`), and **EngineAI T800 (25-DoF)** (**99.68%** survival).
+- **Sim-to-Real on Unitree G1**: Zero-shot hardware transfer with static ONNX export, CPU MuJoCo Sim2Sim (`< 2×10⁻⁶` parity), an interactive Viser viewer, and a C++17 `unitree_rl_lab` FSM validated across **40/40** fall-free trials (`2.65 ms` onboard CPU).
+
+---
+
+## News
+
+- **`[2026-12-31]`** Upgraded all four opt-in `10–15 min` single-GPU fast presets (`H200` & `RTX 4090 24 GB`) with Z2 reflection-equivariant critics, batched actor-only Muon, and asymmetric critic `time_left` (`H200 15m`: `94.45%` strict / `62.10%` LAFAN1 strict; `RTX 4090 15m`: `91.42%` strict & `28/28` backflips under `20 GiB` VRAM), and landed real-G1 C++17 `unitree_rl_lab` deployment fixes (Frame-0 clip yaw re-alignment, synchronized damping, shared ORT sessions).
+- **`[2026-12-30]`** Released paper ([arXiv:2612.45543](https://arxiv.org/abs/2612.45543)), [Project Page](https://flashmimic.github.io), open-source codebase (`main` Direct + `mba` UniLab branches), and pretrained `Unitree G1 H200 1.5h EMA` checkpoint on [Hugging Face](https://huggingface.co/caozx1110/FlashMimic) ready for `flashmimic-sim2sim` and the interactive Viser viewer.
+
+---
+
+## Agent Skill
 
 > [!TIP]
 > **Using an AI coding agent (Claude Code, Codex, Antigravity, etc.)? Load the bundled Agent Skill first** — [`.agents/skills/flashmimic/SKILL.md`](.agents/skills/flashmimic/SKILL.md). Beyond CLI workflows, it captures our empirical know-how so agents avoid burning GPU hours on known dead ends:
@@ -28,45 +43,167 @@
 > - **Porting & 0-GPU Verification** ([`new-robot.md`](.agents/skills/flashmimic/references/new-robot.md), [`new-task.md`](.agents/skills/flashmimic/references/new-task.md), [`preflight.md`](.agents/skills/flashmimic/references/preflight.md), [`evaluation.md`](.agents/skills/flashmimic/references/evaluation.md)): New-robot & terrain porting rules (mirror equivariance, MJCF sole collision bitmasks, actuator PD alignment) plus 0-GPU `check_contract.py` & `check_eval.py`.
 >
 > **Copy-paste prompt:** *"Read `.agents/skills/flashmimic/SKILL.md` first, run the 0-GPU contract check on my target config/MJCF, check `negative-results.md` before proposing any change, and guide me through setup, data prep, training, and Sim2Sim verification."*
->
-> ```bash
-> # 0-GPU preflight & evaluation sanity scripts shipped with the skill
-> python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_default.yaml --require-runnable
-> python3 .agents/skills/flashmimic/scripts/check_contract.py mjcf src/flashmimic/assets/g1/scene_flashmimic.xml \
->   --foot-bodies left_ankle_roll_link,right_ankle_roll_link \
->   --support-bodies pelvis,left_ankle_roll_link,torso_link
-> python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.json --require-pd-aligned
-> ```
+
+<details>
+<summary>0-GPU preflight & evaluation sanity commands</summary>
+
+```bash
+# 0-GPU preflight & evaluation sanity scripts shipped with the skill
+python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_default.yaml --require-runnable
+python3 .agents/skills/flashmimic/scripts/check_contract.py mjcf src/flashmimic/assets/g1/scene_flashmimic.xml \
+  --foot-bodies left_ankle_roll_link,right_ankle_roll_link \
+  --support-bodies pelvis,left_ankle_roll_link,torso_link
+python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.json --require-pd-aligned
+```
+
+</details>
 
 ---
 
-## Package Overview
+## Quickstart
 
-| Module | Config / Guide | Scope | Paper Result (EMA) |
+### Option A — 1-Minute Zero-Training Tryout (Pretrained Hugging Face Checkpoint)
+
+Download the SHA-256-verified **Unitree G1 H200 `1.50 h` EMA** bundle (`actor_ema.pt`, `exported/policy.onnx`, `params/deploy.yaml`) from [`caozx1110/FlashMimic`](https://huggingface.co/caozx1110/FlashMimic) and run CPU MuJoCo Sim2Sim or the interactive Viser browser viewer without a GPU:
+
+```bash
+# 1. Clone and install (CPU-only + viewer; use `uv sync --extra mjwarp --extra viewer` on GPU hosts)
+git clone https://github.com/caozx1110/FlashMimic.git && cd FlashMimic
+uv sync --extra viewer
+
+# 2. Download & SHA-256 verify the published G1 H200 1.5h EMA bundle (see weights/README.md)
+uv run flashmimic-download-weights --model flashmimic-g1-default-ema --output-dir weights/downloaded/g1_default_ema
+
+# 3. Verify in CPU MuJoCo Sim2Sim or inspect in the interactive Viser browser viewer
+uv run flashmimic-sim2sim \
+  --policy-dir weights/downloaded/g1_default_ema \
+  --motion-dir /path/to/motions \
+  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
+  --output-dir runs/sim2sim_pretrained
+uv run python deploy/sim2sim_viser.py \
+  --policy-dir weights/downloaded/g1_default_ema \
+  --motion /path/to/motions/manifest.json \
+  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
+  --host 127.0.0.1 --port 8080
+```
+
+> **Safety Note**: `flashmimic-g1-default-ema` is a **simulation checkpoint only**. For physical Unitree G1 deployment, train with [`g1_real.yaml`](configs/g1_real.yaml) and follow [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) under an overhead safety hoist.
+
+### Option B — Train From Scratch (4 Commands)
+
+```bash
+# 1. Install from official PyPI with MJWarp GPU support (see docs/INSTALLATION.md)
+uv sync --extra mjwarp
+
+# 2. Prepare 50 Hz motion data (custom trajectories or full BONES-SEED)
+uv run flashmimic-prepare-data from-joints --robot g1 --input /path/to/trajectories --output data/my_g1
+
+# 3. Train on a single GPU (<=5,000 clips load .npz directly; omitting --core-index uses Sampling)
+uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
+
+# 4. Evaluate or export static ONNX + CPU MuJoCo Sim2Sim
+uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1/manifest.json --output-dir evals/my_g1
+uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundles/my_g1
+```
+
+> **Large Corpora**: For full `129k`-clip corpora (BONES-SEED / T800), build an `mmap` sidecar and optional 4,096-prototype `core_index.json` via `flashmimic-prepare-data core-index`, then pass `--mmap-sidecar`, `--core-index`, and `--clip-blacklist configs/data/g1_flat_blacklist.json` to `flashmimic-train`.
+
+| Data Pipeline | `flashmimic-prepare-data` Subcommand | Output |
+| :--- | :--- | :--- |
+| **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap` (`g1_flat_blacklist.json`) |
+| **Custom G1 / T800** | `from-joints` | 50 Hz `.npz` via mesh-free MuJoCo FK |
+| **4,096 Prototypes** | `core-index` | Deterministic `core_index.json` |
+| **LAFAN1 Eval & Pack** | `lafan1 --mode both` | `full-40` & `windows-862` eval stores |
+| **EngineAI T800 EMR** | `retarget-t800` | 25-DoF store via upstream `EMR` |
+| **Synthetic Terrain** | `terrain-demo` | Verified `<=12-box` `TerrainPack` `.npz` |
+
+See [`DATA_PREPARATION.md`](docs/DATA_PREPARATION.md) for copy-paste commands covering BONES-SEED, LAFAN1, T800 EMR retargeting, and terrain packs.
+
+---
+
+## Presets
+
+All Unitree G1 presets inherit from [`g1_default.yaml`](configs/g1_default.yaml). Full hyperparameters, host-RAM requirements, and clock details are documented in [`TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md).
+
+| Category | Preset | Hardware & Scope | Verified Result (EMA) / Notes |
 | :--- | :--- | :--- | :--- |
-| **`FlashMimic`** | [`g1_default.yaml`](configs/g1_default.yaml) | G1 29-DoF flat tracking (`1× H200 · 1.5 h`) | `99.97%` Uni / `95.12%` Str / `8.34` / `56.0 mm` |
-| **`FlashMimic-Real`** | [`g1_real.yaml`](configs/g1_real.yaml) · [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) | Hardware DR, ONNX, Sim2Sim & C++17 FSM | `40/40` trials (`0` falls), `2.65 ms`, `4.10°` |
-| **`FlashMimic-Terrain`** | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | 12-box terrain (`11×11` scan, opt-in) | `97.5%` GRAIL-20 / `95.8%` unseen / `94.79%` flat |
-| **`EngineAI T800`** | [`t800_default.yaml`](configs/t800_default.yaml) | T800 25-DoF declarative `RobotSpec` | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
+| **Flagship & Research** | [`g1_default.yaml`](configs/g1_default.yaml) | G1 29-DoF flat tracking (`1× H200 · 1.5 h`) | `99.97%` Uni / `95.12%` Str / `8.34` / `56.0 mm` |
+| | [`g1_robust.yaml`](configs/g1_robust.yaml) | `+Strong-DR` disturbance & latency robust (`1× H200 · 1.5 h`) | `99.98%` Uni / `94.65%` Str / `519.0` (`C6`) / `305.5` (`C7`) |
+| | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | `FlashMimic-Terrain` 12-box (`11×11` scan; `--terrain-pack`) | `97.5%` GRAIL-20 / `95.8%` unseen / `94.79%` flat |
+| | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` hardware DR (`1× H200 · 3.0 h`) | `40/40` trials (`0` falls), `2.65 ms`, `4.10°` ([guide](docs/DEPLOYMENT_G1.md)) |
+| | [`t800_default.yaml`](configs/t800_default.yaml) | EngineAI T800 25-DoF declarative `RobotSpec` (`1× H200 · 1.5 h`) | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
+| **Fast 10–15 Min** *(opt-in)* | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min` (Z2 critic, Actor-Muon, `time_left`) | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` backflips |
+| | [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `1× H200 · 10 min` (Z2 critic, Actor-Muon, `time_left`) | `99.94%` Uni / `93.79%` Str / `60.09%` LAFAN |
+| | [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `1× RTX 4090 24 GB · 15 min` (`< 20 GiB` VRAM, Actor-Muon) | `99.90%` Uni / `91.42%` Str / `28/28` backflips |
+| | [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `1× RTX 4090 24 GB · 10 min` (`< 20 GiB` VRAM, Z2 critic) | `99.82%` Uni / `89.53%` Str / `26.7/28` backflips |
+| **Consumer & Workstation UVA** | [`g1_rtx5090_32gb.yaml`](configs/g1_rtx5090_32gb.yaml) | `1× RTX 5090 32 GB · 3.0 h` (`cpu_pinned`, `>= 64 GiB` RAM) | `99.95%` Uni / `94.71%` Str / `27.1 GiB` VRAM |
+| | [`g1_rtx4090_24gb.yaml`](configs/g1_rtx4090_24gb.yaml) | `1× RTX 4090 24 GB · 1.5 h` (`cpu_pinned`, `>= 64 GiB` RAM) | `99.89%` Uni / `92.99%` Str / `19.24 GiB` VRAM |
+| | [`g1_l40s_45gb.yaml`](configs/g1_l40s_45gb.yaml) | `1× L40S 45 GB · 4.87 h` (`cpu_pinned`, `>= 96 GiB` RAM) | `99.988%` Uni / `95.064%` Str / `40.19 GiB` VRAM |
+| | [`g1_rtx4090_48gb.yaml`](configs/g1_rtx4090_48gb.yaml) | `1× RTX 4090 48 GB` workstation (`cpu_pinned`, `>= 96 GiB` RAM) | `230,850`-update UVA workstation template |
+
+<details>
+<summary>0-GPU config validation & fast-preset launch commands</summary>
+
+```bash
+# 0-GPU config validation
+uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_default --validate-only
+uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
+uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
+
+# Fast 10-15 min preset launch (swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, or g1_h200_15m.yaml)
+uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
+  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
+  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
+  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --clip-blacklist configs/data/g1_flat_blacklist.json \
+  --output-dir runs/g1_rtx4090_10m
+```
+
+</details>
 
 ---
 
-## Key Design
+## Benchmarks
 
-- **Off-Policy FlashSAC in Rigid-Body Physics**: Combines a batch-independent `SimBaV2 ResRMS` equivariant residual actor (exact left-right symmetry on Unitree G1) with a multi-horizon 4-channel `Vector-C51` distributional critic, `UTD=2`, prioritized replay, `1.0 s` 10-frame multi-scale lookahead, prototype hard-tail sampling, and physics-feasible DR. Full hyperparameters live in [`g1_default.yaml`](configs/g1_default.yaml).
-- **Single-GPU Consumer Scaling (`24–48 GB` VRAM)**: Host-pinned UVA motion streaming ([`pinned_motion_table.py`](src/flashmimic/tasks/pinned_motion_table.py)) trims motion-store VRAM from `42.49` to `0.082 GiB`, running all `129,430` clips unsharded on **RTX 4090 (24 GB)**, **RTX 5090 (32 GB)**, and **L40S (45 GB)**.
-- **UniLab `TorchEnv` Direct (`0.365%` Overhead)**: [`unilab_direct.py`](src/flashmimic/engine/unilab_direct.py) wraps `unisim`'s `MjwarpBackend` in static-shape CUDA Graphs with idempotent `unilab.tasks` registration (`FlashMimicDirectG1Tracking`, `FlashMimicDirectT800Tracking`).
-- **Deployment Parity & Interactive Viewer**: Static ONNX export, zero-trust CPU MuJoCo Sim2Sim verifier ([`sim2sim_mujoco.py`](deploy/sim2sim_mujoco.py), `1.32 ms` CPU, `< 2×10⁻⁶` parity), optional interactive Viser viewer ([`sim2sim_viser.py`](deploy/sim2sim_viser.py)), offline `deploy.yaml` verification, and a real-G1-validated C++17 `unitree_rl_lab` FSM ([`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)).
+### 1. Fast 10–15 Minute Presets (`1× H200` & `1× RTX 4090 24 GB`, 3-Seed EMA)
 
----
+Four opt-in presets pair compact deduplicated FP16 replay, Z2 reflection-equivariant `paired_1x` actors and critics (with action-only first-layer critic backward), batched actor-only Muon (on H200 10m/15m and RTX 4090 15m), asymmetric critic `time_left` (on H200 10m/15m, keeping the `1749D` actor & ONNX ABI unchanged), wall-clock schedules, and an aerial-inversion curriculum (all off by default in standard presets):
 
-## Benchmark Summary
+| Preset | HW · Wall | `n` | VRAM | Uni (%) | Strict (%) | L | Drift | LAFAN Str. | Flips | Sim2Sim |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `133.4G` | `99.95` | `94.45` | `9.03` | `65.7` | `62.10%` | `50.7/58` | `8/8` (`<1.8e-6`) |
+| [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `132.5G` | `99.94` | `93.79` | `9.40` | `71.0` | `60.09%` | `50.3/58` | `8/8` (`<2.2e-6`) |
+| [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 3 | `19.5G` | `99.90` | `91.42` | `10.53` | `83.7` | `50.93%` | `49.7/58` | `8/8` (`<1.8e-6`) |
+| [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 3 | `19.3G` | `99.82` | `89.53` | `11.47` | `97.0` | `45.51%` | `49.0/58` | `8/8` (`<1.0e-6`) |
 
-> **Pretrained Checkpoints**: A verified **Unitree G1 H200 `1.50 h` EMA** checkpoint (`actor_ema.pt`, static `policy.onnx`, and `params/deploy.yaml`) is available on Hugging Face at [`caozx1110/FlashMimic`](https://huggingface.co/caozx1110/FlashMimic), ready for `flashmimic-sim2sim` and the interactive Viser viewer. *(Safety note: simulation checkpoint only — for physical Unitree G1 deployment, train with [`g1_real.yaml`](configs/g1_real.yaml) and follow [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) with an overhead safety hoist.)*
+*All four fast presets are 3-seed EMA verified with `3/3` ONNX Gate 1 (`< 1e-5` on exact `[1, 1749] -> [1, 29]` ABI) and `8/8` raw CPU MuJoCo Sim2Sim; both 15-minute presets hit `28/28` backflips on all 3 seeds, and `g1_rtx4090_10m.yaml` reaches `26.7/28` backflips while staying under `20 GiB` VRAM.*
 
-### 1. Unitree G1 29-DoF Main Comparison (`129,430` Clips & `LAFAN1-862`)
+### 2. Single-GPU Consumer & Workstation Scaling (`129,430` Clips, Host-Pinned UVA)
+
+| Run | Time | `n` | VRAM | Uni (%) | Strict (%) | L (mm) | Drift | LAFAN Str. | LAFAN L / Drift | CPU ms |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`H200 · EMA`** | `1.50 h` | 3 | Resident | `99.97` | `95.12` | `8.34` | `56.0` | `62.45%` | `14.80 / 213.4` | `1.32` |
+| **`L40S · 45 GB EMA`** | `4.87 h` | 1 | `40.19 GiB` | `99.988` | `95.064` | `8.36` | `56.2` | `64.97%` | `14.66 / 203.5` | `1.32` |
+| **`RTX 5090 · EMA`** | `3.00 h` | 2 | `27.1 GiB` | `99.95` | `94.71` | `8.53` | `59.1` | `62.10%` | `15.41 / 231.6` | `1.58/1.92` |
+| `RTX 5090 · SWA` | `3.00 h` | 2 | `27.1 GiB` | `99.95` | `94.75` | `8.58` | `59.0` | `61.72%` | `15.46 / 232.5` | `1.38/1.28` |
+| **`RTX 4090 · 24 GB EMA`** | `1.50 h` | 1 | `19.24 GiB` | `99.89` | `92.99` | `9.70` | `76.6` | `54.29%` | `17.55 / 278.7` | `1.35` |
+
+*Extended `RTX 4090 24 GB` run (`6.11 h`, `19.21 GiB`): `99.98%` Uni / `94.72%` Strict / `8.43 mm` L / `56.4 mm` Drift / `61.91%` LAFAN Strict / `1.14 ms` CPU. See [`TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) for host RAM and preset clock details.*
+
+### 3. Core Flagship Comparison (`129,430` Clips & `LAFAN1-862`)
 
 *Matched budget: `1× H200`, `1.50 h`, deterministic eval (`seed=7`). `L` denotes `body_local_m × 1000` (see [`TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md)).*
+
+| Method | HW · Wall | `n` | LAFAN Pass / Str. | LAFAN L / Drift / Jerk | Uni (%) | Strict (%) | L (mm) | Drift (mm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| *SONIC* | `128×L40 · 168 h` | 1 | `790.0 / 576.0` | `31.51 / 410.7 / 156.7` | `99.83` | `96.23` | `27.33` | `106.9` |
+| *MimicNow (Official)* | `5090 · 0.25 h` | 1 | `827.0 / 411.0` | `28.00 / 271.6 / 164.9` | `99.98` | `93.49` | `20.82` | `76.7` |
+| *PartyMimic* | `H200 · 1.50 h` | 3 | `815.3 / 487.3` | `17.14 / 435.4 / 182.6` | `99.98` | `95.00` | `9.91` | `136.3` |
+| `FlashMimic +Strong-DR` | `H200 · 1.50 h` | 2 | `800.5 / 524.0` | `15.39 / 225.5 / 176.5` | `99.98` | `94.65` | `8.65` | `59.9` |
+| **`FlashMimic` (EMA)** | **`H200 · 1.50 h`** | **3** | **`795.7 / 538.3`** | **`14.80 / 213.4 / 180.8`** | **`99.97`** | **`95.12`** | **`8.34`** | **`56.0`** |
+
+<details>
+<summary>Full 15-method paper comparison table & generalization/stress/world-model details</summary>
 
 | Method | HW · Wall | `n` | LAFAN Pass / Str. | LAFAN L / Drift / Jerk | Uni (%) | Strict (%) | L (mm) | Drift (mm) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -91,39 +228,7 @@
 - **Disturbance Stress (`LAFAN1-862` strict)**: Sustains `545.0/862` under a `0.5 m/s` lateral push (`C1a`, vs. `557.3` nominal); under `60 ms` delay (`C6`) and combined disturbances (`C7`), `+Strong-DR` reaches `519.0` and `305.5` (EMA) / `309.5` (SWA), vs. SONIC (`381.0` and `240.0`).
 - **Same-Engine World-Model Comparison (`1× H200`, `n=2`)**: Relative to flat `0-DR` (`1.00×` 8-step MSE), a learned world-model BPTT baseline reaches `2.73×` MSE on 121-D terrain, `3.77×` on held-out ground contacts (`12.5%` vs. `70.8%` pass), and `5.59×` under strong DR + latency (`7.8%` vs. `53.1%` strict), while retaining higher survival on supine floor recovery.
 
-### 2. Single-GPU Consumer & Workstation Scaling (`129,430` Clips, Host-Pinned UVA)
-
-| Run | Time | `n` | VRAM | Uni (%) | Strict (%) | L (mm) | Drift | LAFAN Str. | LAFAN L / Drift | CPU ms |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`H200 · EMA`** | `1.50 h` | 3 | Resident | `99.97` | `95.12` | `8.34` | `56.0` | `62.45%` | `14.80 / 213.4` | `1.32` |
-| **`L40S · 45 GB EMA`** | `4.87 h` | 1 | `40.19 GiB` | `99.988` | `95.064` | `8.36` | `56.2` | `64.97%` | `14.66 / 203.5` | `1.32` |
-| **`RTX 5090 · EMA`** | `3.00 h` | 2 | `27.1 GiB` | `99.95` | `94.71` | `8.53` | `59.1` | `62.10%` | `15.41 / 231.6` | `1.58/1.92` |
-| `RTX 5090 · SWA` | `3.00 h` | 2 | `27.1 GiB` | `99.95` | `94.75` | `8.58` | `59.0` | `61.72%` | `15.46 / 232.5` | `1.38/1.28` |
-| **`RTX 4090 · 24 GB EMA`** | `1.50 h` | 1 | `19.24 GiB` | `99.89` | `92.99` | `9.70` | `76.6` | `54.29%` | `17.55 / 278.7` | `1.35` |
-
-*Extended `RTX 4090 24 GB` run (`6.11 h`, `19.21 GiB`): `99.98%` Uni / `94.72%` Strict / `8.43 mm` L / `56.4 mm` Drift / `61.91%` LAFAN Strict / `1.14 ms` CPU. See [`TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md) for host RAM and preset clock details.*
-
-### 3. Fast 10–15 Minute Presets (`1× H200` & `1× RTX 4090 24 GB`, Opt-In)
-
-Four opt-in presets pair compact deduplicated FP16 replay, Z2 reflection-equivariant `paired_1x` actors and critics (with action-only first-layer critic backward), batched actor-only Muon (on H200 10m/15m and RTX 4090 15m), asymmetric critic `time_left` (on H200 10m/15m, keeping the `1749D` actor & ONNX ABI unchanged), wall-clock schedules, and an aerial-inversion curriculum (all off by default in standard presets):
-
-| Preset | HW · Wall | `n` | VRAM | Uni (%) | Strict (%) | L | Drift | LAFAN Str. | Flips | Sim2Sim |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `H200 · 15 m` | 3 | `133.4G` | `99.95` | `94.45` | `9.03` | `65.7` | `62.10%` | `50.7/58` | `8/8` (`<1.8e-6`) |
-| [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) | `H200 · 10 m` | 3 | `132.5G` | `99.94` | `93.79` | `9.40` | `71.0` | `60.09%` | `50.3/58` | `8/8` (`<2.2e-6`) |
-| [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml) | `4090 · 15 m` | 3 | `19.5G` | `99.90` | `91.42` | `10.53` | `83.7` | `50.93%` | `49.7/58` | `8/8` (`<1.8e-6`) |
-| [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml) | `4090 · 10 m` | 3 | `19.3G` | `99.82` | `89.53` | `11.47` | `97.0` | `45.51%` | `49.0/58` | `8/8` (`<1.0e-6`) |
-
-*All four fast presets are 3-seed EMA verified with `3/3` ONNX Gate 1 (`< 1e-5` on exact `[1, 1749] -> [1, 29]` ABI) and `8/8` raw CPU MuJoCo Sim2Sim; both 15-minute presets hit `28/28` backflips on all 3 seeds, and `g1_rtx4090_10m.yaml` reaches `26.7/28` backflips while staying under `20 GiB` VRAM. Swap `--config` below to run `g1_rtx4090_15m.yaml`, `g1_h200_10m.yaml`, or `g1_h200_15m.yaml`.*
-
-```bash
-uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
-  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
-  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
-  --core-index "$FLASHMIMIC_CORE_INDEX" \
-  --clip-blacklist configs/data/g1_flat_blacklist.json \
-  --output-dir runs/g1_rtx4090_10m
-```
+</details>
 
 ### 4. Terrain, Multi-Robot & Real-World Unitree G1
 
@@ -133,67 +238,17 @@ uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
 
 ---
 
-## Quickstart (4 Commands)
+## Sim2Sim & Real-Robot Deployment
 
 ```bash
-# 1. Install from official PyPI (see docs/INSTALLATION.md for requirements)
-git clone https://github.com/caozx1110/FlashMimic.git && cd FlashMimic
-uv sync --extra mjwarp
-
-# 2. Prepare 50 Hz motion data (custom trajectories or full BONES-SEED)
-uv run flashmimic-prepare-data from-joints --robot g1 --input /path/to/trajectories --output data/my_g1
-
-# 3. Train on a single GPU (<=5,000 clips load .npz directly; omitting --core-index uses Sampling)
-uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
-
-# 4. Evaluate or export static ONNX + CPU MuJoCo Sim2Sim
-uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1/manifest.json --output-dir evals/my_g1
-uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundles/my_g1
-```
-
-> **Large Corpora**: For full `129k`-clip corpora (BONES-SEED / T800), build an `mmap` sidecar and optional 4,096-prototype `core_index.json` via `flashmimic-prepare-data core-index`, then pass `--mmap-sidecar`, `--core-index`, and `--clip-blacklist configs/data/g1_flat_blacklist.json` to `flashmimic-train`.
-
-### Data Preparation Pipeline
-
-| Pipeline | Subcommand | Output |
-| :--- | :--- | :--- |
-| **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap` (`g1_flat_blacklist.json`) |
-| **Custom G1 / T800** | `from-joints` | 50 Hz `.npz` via mesh-free MuJoCo FK |
-| **4,096 Prototypes** | `core-index` | Deterministic `core_index.json` |
-| **LAFAN1 Eval & Pack** | `lafan1 --mode both` | `full-40` & `windows-862` eval stores |
-| **EngineAI T800 EMR** | `retarget-t800` | 25-DoF store via upstream `EMR` |
-| **Synthetic Terrain** | `terrain-demo` | Verified `<=12-box` `TerrainPack` `.npz` |
-
-See [`DATA_PREPARATION.md`](docs/DATA_PREPARATION.md) for copy-paste commands covering BONES-SEED, LAFAN1, T800 EMR retargeting, and terrain packs.
-
-### Available Presets
-
-All G1 presets inherit from [`g1_default.yaml`](configs/g1_default.yaml) (full settings in [`TRAINING_AND_EVAL.md`](docs/TRAINING_AND_EVAL.md)):
-
-- [`g1_default.yaml`](configs/g1_default.yaml) — Default **Unitree G1 (29-DoF)** (`1× H200 · 1.5 h`)
-- [`g1_robust.yaml`](configs/g1_robust.yaml) — **`+Strong-DR`** disturbance-robust preset (`1× H200 · 1.5 h`)
-- [`g1_real.yaml`](configs/g1_real.yaml) — **`FlashMimic-Real`** hardware-deployment DR preset (`1× H200 · 3.0 h`)
-- [`g1_terrain.yaml`](configs/g1_terrain.yaml) — **`FlashMimic-Terrain`** (`1× H200 · 1.5 h`; auto-activates on `--terrain-pack`)
-- [`g1_rtx5090_32gb.yaml`](configs/g1_rtx5090_32gb.yaml) & [`g1_rtx4090_24gb.yaml`](configs/g1_rtx4090_24gb.yaml) — Consumer single-GPU presets (`cpu_pinned` UVA, `>= 64 GiB` RAM)
-- [`g1_rtx4090_10m.yaml`](configs/g1_rtx4090_10m.yaml), [`g1_rtx4090_15m.yaml`](configs/g1_rtx4090_15m.yaml), [`g1_h200_10m.yaml`](configs/g1_h200_10m.yaml) & [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) — Opt-in fast 10–15 min presets
-- [`g1_l40s_45gb.yaml`](configs/g1_l40s_45gb.yaml) & [`g1_rtx4090_48gb.yaml`](configs/g1_rtx4090_48gb.yaml) — Workstation presets (`cpu_pinned` UVA, `>= 96 GiB` RAM)
-- [`t800_default.yaml`](configs/t800_default.yaml) — **EngineAI T800 (25-DoF)** (`1× H200 · 1.5 h`)
-
-```bash
-# 0-GPU config validation
-uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_default --validate-only
-uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
-uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
-```
-
-### `FlashMimic-Real`: Export ONNX, CPU Sim2Sim & Viser Viewer
-
-```bash
+# Export static ONNX + deploy.yaml and pack evaluation motions
 uv run flashmimic-export --checkpoint runs/g1_default/actor_ema.pt --output-dir bundles/g1_default
 uv run python deploy/export_motion_pack.py \
   --source-manifest data/lafan1_g1/windows862/manifest.json \
   --run-config runs/g1_default/config.json \
   --output-dir bundles/g1_default/motions
+
+# Zero-trust CPU MuJoCo Sim2Sim verification
 uv run flashmimic-sim2sim \
   --policy-dir bundles/g1_default \
   --motion-dir bundles/g1_default/motions \
@@ -214,7 +269,16 @@ uv run python deploy/flashmimic_contract.py --verify-deploy-yaml bundles/g1_defa
 make cpp-test
 ```
 
-See [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) and [`INTEGRATION.md`](deploy/unitree_rl_lab/INTEGRATION.md) for C++17 deployment and preflight checks.
+See [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md) and [`INTEGRATION.md`](deploy/unitree_rl_lab/INTEGRATION.md) for C++17 `unitree_rl_lab` deployment and preflight checks.
+
+---
+
+## Key Design
+
+- **Off-Policy FlashSAC in Rigid-Body Physics**: Pairs a batch-independent `SimBaV2 ResRMS` equivariant residual actor (exact left-right symmetry on Unitree G1) with a multi-horizon 4-channel `Vector-C51` distributional critic, `UTD=2`, prioritized replay, `1.0 s` 10-frame multi-scale lookahead, prototype hard-tail sampling, and physics-feasible DR ([`g1_default.yaml`](configs/g1_default.yaml)).
+- **Single-GPU Consumer Scaling (`24–48 GB` VRAM)**: Host-pinned UVA motion streaming ([`pinned_motion_table.py`](src/flashmimic/tasks/pinned_motion_table.py)) trims motion-store VRAM from `42.49` to `0.082 GiB`, running all `129,430` clips unsharded on **RTX 4090 (24 GB)**, **RTX 5090 (32 GB)**, and **L40S (45 GB)**.
+- **UniLab `TorchEnv` Direct (`0.365%` Overhead)**: [`unilab_direct.py`](src/flashmimic/engine/unilab_direct.py) wraps `unisim`'s `MjwarpBackend` in static-shape CUDA Graphs with idempotent `unilab.tasks` registration (`FlashMimicDirectG1Tracking`, `FlashMimicDirectT800Tracking`).
+- **Deployment Parity & Interactive Viewer**: Static ONNX export, zero-trust CPU MuJoCo Sim2Sim verifier ([`sim2sim_mujoco.py`](deploy/sim2sim_mujoco.py), `1.32 ms` CPU, `< 2×10⁻⁶` parity), optional interactive Viser viewer ([`sim2sim_viser.py`](deploy/sim2sim_viser.py)), offline `deploy.yaml` checks, and a C++17 `unitree_rl_lab` FSM ([`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)).
 
 ---
 
@@ -239,12 +303,12 @@ FlashMimic/
 └── weights/                    # Pretrained weights registry (SHA-256 manifest)
 ```
 
----
-
-## UniLab Ecosystem
+### UniLab Ecosystem
 
 - **`main` (Default)**: Built on **UniLab `TorchEnv` (Direct mode)** with idempotent `unilab.tasks` registration (`FlashMimicDirectG1Tracking`, `FlashMimicDirectT800Tracking`). Pinned versions live in [`pyproject.toml`](pyproject.toml) and [`INSTALLATION.md`](docs/INSTALLATION.md).
 - **`mba` (Separate Branch)**: Standard **UniLab Manager-Based Architecture (`ManagerBasedRLEnv`)** reference implementation maintained on the standalone `mba` branch to keep `main` lean.
+
+---
 
 ## Documentation
 
