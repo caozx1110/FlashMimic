@@ -45,23 +45,23 @@ flashmimic-train \
   --motion-manifest data/my_custom_store/manifest.json \
   --output-dir runs/my_custom
 
-# Full BONES-SEED corpus on UniLab TorchEnv Direct with mmap + prototype core index
+# Full BONES-SEED corpus on UniLab TorchEnv Direct (built via docs/DATA_PREPARATION.md)
 flashmimic-train \
   --config configs/g1_default.yaml \
-  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
-  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
-  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --motion-manifest data/g1_bones_store/manifest.json \
+  --mmap-sidecar data/g1_bones_mmap \
+  --core-index data/g1_core_index.json \
   --clip-blacklist configs/data/g1_flat_blacklist.json \
   --progress-clock wall_clock \
   --seed 42 \
   --output-dir runs/g1_default
 
-# Fast 10–45 minute presets (swap config for g1_rtx4090_10m.yaml, g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)
+# Fast 10–45 minute presets (swap config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)
 flashmimic-train \
   --config configs/g1_rtx4090_10m.yaml \
-  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
-  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
-  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --motion-manifest data/g1_bones_store/manifest.json \
+  --mmap-sidecar data/g1_bones_mmap \
+  --core-index data/g1_core_index.json \
   --clip-blacklist configs/data/g1_flat_blacklist.json \
   --seed 42 \
   --output-dir runs/g1_rtx4090_10m
@@ -89,11 +89,11 @@ Key runtime CLI flags:
 from flashmimic.config import load_config
 from flashmimic.engine.runner import AssetSpec, run_training
 
-cfg = load_config("configs/g1_default.yaml", core_index="/path/to/core_index.json")
+cfg = load_config("configs/g1_default.yaml", core_index="data/g1_core_index.json")
 assets = AssetSpec(
     backend="direct",
-    motion_store_dir="/path/to/motion_store",
-    motion_manifest_path="/path/to/motion_store/manifest.json",
+    motion_store_dir="data/g1_bones_mmap",
+    motion_manifest_path="data/g1_bones_store/manifest.json",
 )
 # result = run_training(cfg, assets=assets, output_dir="runs/g1_default")
 ```
@@ -106,7 +106,7 @@ assets = AssetSpec(
 # Automatic device selection (cuda:0 on GPU hosts, native CPU MuJoCo on CPU-only hosts)
 flashmimic-eval \
   --checkpoint runs/g1_default/actor_ema.pt \
-  --manifest /path/to/eval_manifest.json \
+  --manifest data/lafan1_g1/windows862/manifest.json \
   --protocol supermimic \
   --output-dir evals/g1_default
 

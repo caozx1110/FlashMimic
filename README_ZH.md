@@ -54,7 +54,7 @@ python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_de
 python3 .agents/skills/flashmimic/scripts/check_contract.py mjcf src/flashmimic/assets/g1/scene_flashmimic.xml \
   --foot-bodies left_ankle_roll_link,right_ankle_roll_link \
   --support-bodies pelvis,left_ankle_roll_link,torso_link
-python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.json --require-pd-aligned
+python3 .agents/skills/flashmimic/scripts/check_eval.py evals/my_g1/eval_summary.json --require-pd-aligned
 ```
 
 </details>
@@ -97,8 +97,8 @@ uv run python deploy/sim2sim_viser.py \
 # 1. 从官方 PyPI 安装 MJWarp GPU 训练环境（环境要求见 docs/INSTALLATION.md）
 uv sync --extra mjwarp
 
-# 2. 准备 50 Hz 动作数据（自定义轨迹或完整 BONES-SEED）
-uv run flashmimic-prepare-data from-joints --robot g1 --input /path/to/trajectories --output data/my_g1
+# 2. 准备 50 Hz 动作数据（3 条示例包；自定义轨迹或完整 BONES-SEED 可使用 `from-joints` / `build`）
+uv run flashmimic-prepare-data demo --output data/my_g1
 
 # 3. 单卡训练（<=5,000 条直接读 .npz；不传 --core-index 时自动使用默认采样）
 uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
@@ -154,11 +154,11 @@ uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_de
 uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
-# 10–45 分钟快训预设启动（替换 --config 可运行 g1_rtx4090_15m.yaml、g1_h200_10m.yaml、g1_h200_15m.yaml 或 g1_h200_45m.yaml）
+# 10–45 分钟快训预设启动（按 `docs/DATA_PREPARATION.md` 构建 data/g1_bones_store、data/g1_bones_mmap 与 data/g1_core_index.json 后运行；替换 --config 可选 g1_rtx4090_15m.yaml、g1_h200_10m.yaml、g1_h200_15m.yaml 或 g1_h200_45m.yaml）
 uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
-  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
-  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
-  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --motion-manifest data/g1_bones_store/manifest.json \
+  --mmap-sidecar data/g1_bones_mmap \
+  --core-index data/g1_core_index.json \
   --clip-blacklist configs/data/g1_flat_blacklist.json \
   --output-dir runs/g1_rtx4090_10m
 ```
@@ -253,20 +253,18 @@ uv run python deploy/export_motion_pack.py \
   --run-config runs/g1_default/config.json \
   --output-dir bundles/g1_default/motions
 
-# 零信任 CPU MuJoCo Sim2Sim 验证
+# 零信任 CPU MuJoCo Sim2Sim 验证（默认支持无网格运行；传入 --mesh-dir <stl_dir> 可加载 STL 外观）
 uv run flashmimic-sim2sim \
   --policy-dir bundles/g1_default \
   --motion-dir bundles/g1_default/motions \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
   --output-dir bundles/g1_default/sim2sim_report
 
-# 可选纯 CPU 交互式 Viser 浏览器可视化（保留 MJWarp 安装）
+# 可选纯 CPU 交互式 Viser 浏览器可视化（保留 MJWarp 安装；默认支持无网格运行）
 uv sync --extra mjwarp --extra viewer
 uv run python deploy/sim2sim_viser.py \
   --onnx bundles/g1_default/exported/policy.onnx \
   --deploy-yaml bundles/g1_default/params/deploy.yaml \
   --motion bundles/g1_default/motions/manifest.json \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
   --host 127.0.0.1 --port 8080
 
 # 离线 deploy.yaml 安全检查与 C++17 单元测试

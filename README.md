@@ -54,7 +54,7 @@ python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_de
 python3 .agents/skills/flashmimic/scripts/check_contract.py mjcf src/flashmimic/assets/g1/scene_flashmimic.xml \
   --foot-bodies left_ankle_roll_link,right_ankle_roll_link \
   --support-bodies pelvis,left_ankle_roll_link,torso_link
-python3 .agents/skills/flashmimic/scripts/check_eval.py /path/to/eval_summary.json --require-pd-aligned
+python3 .agents/skills/flashmimic/scripts/check_eval.py evals/my_g1/eval_summary.json --require-pd-aligned
 ```
 
 </details>
@@ -97,8 +97,8 @@ uv run python deploy/sim2sim_viser.py \
 # 1. Install from official PyPI with MJWarp GPU support (see docs/INSTALLATION.md)
 uv sync --extra mjwarp
 
-# 2. Prepare 50 Hz motion data (custom trajectories or full BONES-SEED)
-uv run flashmimic-prepare-data from-joints --robot g1 --input /path/to/trajectories --output data/my_g1
+# 2. Prepare 50 Hz motion data (3-clip demo pack, or `from-joints` / `build` for custom/BONES-SEED corpora)
+uv run flashmimic-prepare-data demo --output data/my_g1
 
 # 3. Train on a single GPU (<=5,000 clips load .npz directly; omitting --core-index uses Sampling)
 uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
@@ -154,11 +154,11 @@ uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_de
 uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
-# Fast 10–45 min preset launch (swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)
+# Fast 10–45 min preset launch (after `docs/DATA_PREPARATION.md` builds data/g1_bones_store, data/g1_bones_mmap, data/g1_core_index.json; swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)
 uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
-  --motion-manifest "$FLASHMIMIC_MOTION_MANIFEST" \
-  --mmap-sidecar "$FLASHMIMIC_GLOBAL_MMAP_SIDECAR" \
-  --core-index "$FLASHMIMIC_CORE_INDEX" \
+  --motion-manifest data/g1_bones_store/manifest.json \
+  --mmap-sidecar data/g1_bones_mmap \
+  --core-index data/g1_core_index.json \
   --clip-blacklist configs/data/g1_flat_blacklist.json \
   --output-dir runs/g1_rtx4090_10m
 ```
@@ -253,20 +253,18 @@ uv run python deploy/export_motion_pack.py \
   --run-config runs/g1_default/config.json \
   --output-dir bundles/g1_default/motions
 
-# Zero-trust CPU MuJoCo Sim2Sim verification
+# Zero-trust CPU MuJoCo Sim2Sim verification (runs mesh-free by default; pass --mesh-dir <stl_dir> for STL visuals)
 uv run flashmimic-sim2sim \
   --policy-dir bundles/g1_default \
   --motion-dir bundles/g1_default/motions \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
   --output-dir bundles/g1_default/sim2sim_report
 
-# Optional pure-CPU interactive Viser browser viewer (keeps MJWarp installed)
+# Optional pure-CPU interactive Viser browser viewer (keeps MJWarp installed; runs mesh-free by default)
 uv sync --extra mjwarp --extra viewer
 uv run python deploy/sim2sim_viser.py \
   --onnx bundles/g1_default/exported/policy.onnx \
   --deploy-yaml bundles/g1_default/params/deploy.yaml \
   --motion bundles/g1_default/motions/manifest.json \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
   --host 127.0.0.1 --port 8080
 
 # Offline deploy.yaml safety check & C++17 unit tests

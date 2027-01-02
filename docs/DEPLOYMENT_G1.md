@@ -32,13 +32,12 @@ The verifier uses standard YAML loading, fails only on genuinely broken configs 
 
 ## 2. Zero-Trust CPU MuJoCo Sim2Sim Verification & Interactive Viser Viewer (Gates 3 & 4)
 
-`flashmimic-sim2sim` (wrapping [`deploy/sim2sim_mujoco.py`](../deploy/sim2sim_mujoco.py)) and the optional interactive browser viewer [`deploy/sim2sim_viser.py`](../deploy/sim2sim_viser.py) (`uv sync --extra mjwarp --extra viewer`, or `uv sync --extra viewer` on CPU-only installs) share [`deploy/sim2sim_core.py`](../deploy/sim2sim_core.py) and enforce a strict zero-trust import boundary: they **never** import `torch`, `unilab`, `unisim`, or `mjwarp`. They execute ONLY native CPU `mujoco` + `onnxruntime` + `numpy`, honoring the exact `deploy.yaml` decoder and safety settings loaded by `State_FlashMimic.cpp`. Note that CPU Sim2Sim **requires** `--mesh-dir` or `FLASHMIMIC_G1_MESH_DIR` pointing directly to the Unitree G1 `*.STL` mesh directory (omitting both exits with code `2`).
+`flashmimic-sim2sim` (wrapping [`deploy/sim2sim_mujoco.py`](../deploy/sim2sim_mujoco.py)) and the optional interactive browser viewer [`deploy/sim2sim_viser.py`](../deploy/sim2sim_viser.py) (`uv sync --extra mjwarp --extra viewer`, or `uv sync --extra viewer` on CPU-only installs) share [`deploy/sim2sim_core.py`](../deploy/sim2sim_core.py) and enforce a strict zero-trust import boundary: they **never** import `torch`, `unilab`, `unisim`, or `mjwarp`. They execute ONLY native CPU `mujoco` + `onnxruntime` + `numpy`, honoring the exact `deploy.yaml` decoder and safety settings loaded by `State_FlashMimic.cpp`. Both run **mesh-free by default** using MJCF collision primitives with identical rigid-body physics (optionally pass `--mesh-dir` or set `FLASHMIMIC_G1_MESH_DIR` for full Unitree G1 `*.STL` visuals).
 
 ```bash
 flashmimic-sim2sim \
   --policy-dir bundles/g1_default \
   --motion-dir bundles/motions \
-  --mesh-dir "$FLASHMIMIC_G1_MESH_DIR" \
   --output-dir bundles/g1_default/sim2sim_report
 ```
 
