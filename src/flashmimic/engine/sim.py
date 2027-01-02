@@ -1576,7 +1576,12 @@ class TrainingEngine(Engine):
             failed = self.flags[:, 0].bool()
             self.timeout.copy_(self.flags[:, 2].bool() & ~failed)
             self.done.copy_(failed | self.timeout)
-            self.sampler.observe(self.old_frame, failed)
+            if self.hardware_dr is not None and self.hardware_dr.settle_clip_start is not None:
+                self.sampler.observe(
+                    self.old_frame, failed, mask=self.clip < self.hardware_dr.settle_clip_start
+                )
+            else:
+                self.sampler.observe(self.old_frame, failed)
             if refresh:
                 self.sampler.refresh()
             self._fast_critic(1)
@@ -1658,7 +1663,12 @@ class TrainingEngine(Engine):
         failed = self.flags[:, 0].bool()
         self.timeout.copy_(self.flags[:, 2].bool() & ~failed)
         self.done.copy_(failed | self.timeout)
-        self.sampler.observe(old_frame, failed)
+        if self.hardware_dr is not None and self.hardware_dr.settle_clip_start is not None:
+            self.sampler.observe(
+                old_frame, failed, mask=self.clip < self.hardware_dr.settle_clip_start
+            )
+        else:
+            self.sampler.observe(old_frame, failed)
         if refresh:
             self.sampler.refresh()
         self.terminal_obs.copy_(self.obs)

@@ -11,6 +11,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,7 +31,12 @@ from flashmimic.engine.hardware_dr import (
     extra_model_batch_fields,
     parse_hardware_dr_config,
 )
-from flashmimic.engine.motion import Sampling
+from flashmimic.engine.motion import (
+    FlatTerrainMixedSampling,
+    PrototypeCriticalSampling,
+    Sampling,
+    SourceBalancedCriticalSampling,
+)
 from flashmimic.engine.runner import (
     AssetSpec,
     _apply_runtime_settle_window,
@@ -446,3 +452,100 @@ def test_g1_real_export_produces_uniform_1x_pd_and_no_clamp(tmp_path: Path) -> N
     assert safety["enable_torque_guard"] is False
     assert safety["use_hw_88nm_hip_pitch_limit"] is True
     assert safety["bad_orientation_limit_rad"] == pytest.approx(1.0)
+
+
+def test_excluded_settle_clips_masked_from_critical_replay(tmp_path: Path) -> None:
+    """Failed frames on excluded/settle clips must never enter or replay from critical replay."""
+    torch.manual_seed(7)
+    orig_n = 12
+    settle_n = 8
+    total_n = orig_n + settle_n
+    clip_len = 60
+    num_envs = 32
+
+    ends = torch.arange(clip_len, (total_n + 1) * clip_len, clip_len, dtype=torch.int32)
+    ref = torch.zeros((total_n * clip_len, G1.ref_width), dtype=torch.float32)
+    ref[:, 2] = 0.78
+
+    core_path = tmp_path / "core_index.json"
+    core_path.write_text(
+        json.dumps({"eligible": list(range(orig_n)), "core": [0, 1, 2, 3]}),
+        encoding="utf-8",
+    )
+    excluded_tail = set(range(orig_n, total_n))
+    sampler = PrototypeCriticalSampling(
+        ref,
+        ends,
+        core_path,
+        num_envs,
+        schedule_mode="hard_tail",
+        excluded_clips=excluded_tail,
+    )
+    sampler.p_core.fill_(0.0)
+    sampler.p_crit.fill_(1.0)
+
+    # Settle-tail frames: even if observed without an explicit mask, critical & bin stats stay clean.
+    settle_clips = torch.arange(orig_n, total_n, dtype=torch.int32).repeat(num_envs // settle_n)
+    settle_frames = settle_clips * clip_len + 25
+    all_failed = torch.ones((num_envs,), dtype=torch.bool)
+    fail_before = sampler.fail.clone()
+    visit_before = sampler.visit.clone()
+
+    sampler.observe(settle_frames, all_failed)
+    assert bool((sampler.critical == -1).all().item())
+    torch.testing.assert_close(sampler.fail, fail_before)
+    torch.testing.assert_close(sampler.visit, visit_before)
+
+    # Explicit sim.py-style settle mask (clip < settle_clip_start) also excludes settle failures
+    # while allowing active-clip failures to record and replay normally.
+    mixed_clips = torch.cat(
+        (
+            torch.arange(0, 16, dtype=torch.int32) % orig_n,
+            torch.arange(orig_n, total_n, dtype=torch.int32).repeat(2),
+        )
+    )
+    mixed_frames = mixed_clips * clip_len + 30
+    sampler.observe(mixed_frames, all_failed, mask=mixed_clips < orig_n)
+    assert bool((sampler.critical[:16] == mixed_frames[:16]).all().item())
+    assert bool((sampler.critical[16:] == -1).all().item())
+
+    sampled_c, _ = sampler.sample(4096)
+    assert int(sampled_c.max().item()) < orig_n
+
+    # Defense-in-depth: even if critical buffer were forcibly polluted with a settle frame,
+    # sample() refuses to replay any excluded clip.
+    sampler.critical.fill_(int(orig_n * clip_len + 25))
+    sampled_c2, _ = sampler.sample(4096)
+    assert int(sampled_c2.max().item()) < orig_n
+
+    # Verify HardwareDRState.settle_clip_start parity (None when off, orig_n when active).
+    m_host = _load_g1_model()
+    m_dev = _make_mock_device_model(m_host, num_envs)
+    hdr_off = parse_hardware_dr_config({"enabled": True, "obs_noise_dr": {"gyro_std": 0.25}})
+    assert hdr_off is not None
+    state_off = HardwareDRState(hdr_off, m_host, m_dev, num_envs, G1.dof, torch.device("cpu"), torch.zeros((num_envs, G1.dof)))
+    assert state_off.settle_clip_start is None
+
+    hdr_on = parse_hardware_dr_config(
+        {"enabled": True, "settle_window_dr": {"prob": 0.12, "clip_start": orig_n, "clip_count": settle_n}}
+    )
+    assert hdr_on is not None
+    state_on = HardwareDRState(hdr_on, m_host, m_dev, num_envs, G1.dof, torch.device("cpu"), torch.zeros((num_envs, G1.dof)))
+    assert state_on.settle_clip_start == orig_n
+
+    # FlatTerrainMixedSampling.observe accepts optional mask and protects flat_sampler.critical.
+    terr_ends = torch.tensor([60, 120], dtype=torch.int32)
+    terr_ref = torch.zeros((120, G1.ref_width), dtype=torch.float32)
+    terr_ref[:, 2] = 0.78
+    terr_sampler = SourceBalancedCriticalSampling(terr_ref, terr_ends, num_envs)
+    sampler.reset()
+    mixed = FlatTerrainMixedSampling(
+        sampler,
+        terr_sampler,
+        flat_clip_count=total_n,
+        flat_total_frames=int(ends[-1].item()),
+        terrain_prob_start=0.5,
+    )
+    mixed.observe(mixed_frames, all_failed, mask=mixed_clips < state_on.settle_clip_start)
+    assert bool((sampler.critical[:16] == mixed_frames[:16]).all().item())
+    assert bool((sampler.critical[16:] == -1).all().item())

@@ -97,14 +97,15 @@ uv run python deploy/sim2sim_viser.py \
 # 1. 从官方 PyPI 安装 MJWarp GPU 训练环境（环境要求见 docs/INSTALLATION.md）
 uv sync --extra mjwarp
 
-# 2. 准备 50 Hz 动作数据（3 条示例包；自定义轨迹或完整 BONES-SEED 可使用 `from-joints` / `build`）
-uv run flashmimic-prepare-data demo --output data/my_g1
+# 2. 将自定义轨迹（放入 data/raw_g1_trajectories 的 .npz / .csv）转换为 50 Hz 训练动作库
+#    （完整 129k BONES-SEED 或 LAFAN1 评测库请使用 docs/DATA_PREPARATION.md 中的 `build` / `lafan1`）
+uv run flashmimic-prepare-data from-joints --robot g1 --input data/raw_g1_trajectories --output data/my_g1_store
 
 # 3. 单卡训练（<=5,000 条直接读 .npz；不传 --core-index 时自动使用默认采样）
-uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
+uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1_store/manifest.json --output-dir runs/my_g1
 
 # 4. 评测或导出静态 ONNX + CPU MuJoCo Sim2Sim
-uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1/manifest.json --output-dir evals/my_g1
+uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1_store/manifest.json --output-dir evals/my_g1
 uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundles/my_g1
 ```
 
@@ -112,7 +113,7 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 
 | 数据管线 | `flashmimic-prepare-data` 子命令 | 输出 |
 | :--- | :--- | :--- |
-| **1 分钟 G1 示例包** | `demo` | 3 条 50 Hz LAFAN1 FBM1 `.bin`/`.npz` + `manifest.json` |
+| **1 分钟 G1 示例包** | `demo` | 3 条 50 Hz LAFAN1 Sim2Sim/Viser 回放动作包（`.bin`/`.npz` + `manifest.json`） |
 | **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap`（配合 `g1_flat_blacklist.json`） |
 | **自定义 G1 / T800** | `from-joints` | 无需 3D 网格的 MuJoCo FK 转换（50 Hz `.npz`） |
 | **4,096 原型索引** | `core-index` | 确定性 `core_index.json` |
@@ -149,9 +150,9 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 <summary>0-GPU 配置校验与极速预设启动命令</summary>
 
 ```bash
-# 0-GPU 配置校验
+# 0-GPU 配置校验（请先用 `flashmimic-prepare-data terrain-demo --output data/demo_terrain_pack.npz` 生成示例地形包）
 uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_default --validate-only
-uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
+uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain_pack.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
 # 10–45 分钟快训预设启动（按 `docs/DATA_PREPARATION.md` 构建 data/g1_bones_store、data/g1_bones_mmap 与 data/g1_core_index.json 后运行；替换 --config 可选 g1_rtx4090_15m.yaml、g1_h200_10m.yaml、g1_h200_15m.yaml 或 g1_h200_45m.yaml）

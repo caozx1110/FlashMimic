@@ -1554,6 +1554,12 @@ class HardwareDRState:
                 engine.ends[sw.clip_start : sw.clip_start + sw.clip_count] - self._settle_starts
             ).clamp_min(2)
 
+    @property
+    def settle_clip_start(self) -> int | None:
+        if not self.has_settle_window or self.cfg.settle_window_dr is None:
+            return None
+        return int(self.cfg.settle_window_dr.clip_start)
+
     def maybe_sample_settle(
         self, clip: torch.Tensor, frame: torch.Tensor, mask: torch.Tensor | None = None
     ) -> None:

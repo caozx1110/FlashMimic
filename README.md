@@ -97,14 +97,15 @@ uv run python deploy/sim2sim_viser.py \
 # 1. Install from official PyPI with MJWarp GPU support (see docs/INSTALLATION.md)
 uv sync --extra mjwarp
 
-# 2. Prepare 50 Hz motion data (3-clip demo pack, or `from-joints` / `build` for custom/BONES-SEED corpora)
-uv run flashmimic-prepare-data demo --output data/my_g1
+# 2. Convert custom trajectories (.npz / .csv placed in data/raw_g1_trajectories) into a 50 Hz training store
+#    (for full 129k BONES-SEED or LAFAN1 stores, use `build` / `lafan1` in docs/DATA_PREPARATION.md)
+uv run flashmimic-prepare-data from-joints --robot g1 --input data/raw_g1_trajectories --output data/my_g1_store
 
 # 3. Train on a single GPU (<=5,000 clips load .npz directly; omitting --core-index uses Sampling)
-uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1/manifest.json --output-dir runs/my_g1
+uv run flashmimic-train --config configs/g1_default.yaml --motion-manifest data/my_g1_store/manifest.json --output-dir runs/my_g1
 
 # 4. Evaluate or export static ONNX + CPU MuJoCo Sim2Sim
-uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1/manifest.json --output-dir evals/my_g1
+uv run flashmimic-eval --checkpoint runs/my_g1/actor_ema.pt --manifest data/my_g1_store/manifest.json --output-dir evals/my_g1
 uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundles/my_g1
 ```
 
@@ -112,7 +113,7 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 
 | Data Pipeline | `flashmimic-prepare-data` Subcommand | Output |
 | :--- | :--- | :--- |
-| **1-Min G1 Demo Pack** | `demo` | 3-clip 50 Hz LAFAN1 FBM1 `.bin`/`.npz` + `manifest.json` |
+| **1-Min G1 Demo Pack** | `demo` | 3-clip 50 Hz LAFAN1 Sim2Sim/Viser playback pack (`.bin`/`.npz` + `manifest.json`) |
 | **G1 BONES-SEED** | `build` | 50 Hz `.npz` + `mmap` (`g1_flat_blacklist.json`) |
 | **Custom G1 / T800** | `from-joints` | 50 Hz `.npz` via mesh-free MuJoCo FK |
 | **4,096 Prototypes** | `core-index` | Deterministic `core_index.json` |
@@ -149,9 +150,9 @@ All Unitree G1 presets inherit from [`g1_default.yaml`](configs/g1_default.yaml)
 <summary>0-GPU config validation & fast-preset launch commands</summary>
 
 ```bash
-# 0-GPU config validation
+# 0-GPU config validation (generate data/demo_terrain_pack.npz first via `flashmimic-prepare-data terrain-demo --output data/demo_terrain_pack.npz`)
 uv run flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_default --validate-only
-uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
+uv run flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain_pack.npz --output-dir runs/g1_terrain --validate-only
 uv run flashmimic-train --config configs/t800_default.yaml --output-dir runs/t800_default --validate-only
 
 # Fast 10–45 min preset launch (after `docs/DATA_PREPARATION.md` builds data/g1_bones_store, data/g1_bones_mmap, data/g1_core_index.json; swap --config for g1_rtx4090_15m.yaml, g1_h200_10m.yaml, g1_h200_15m.yaml, or g1_h200_45m.yaml)

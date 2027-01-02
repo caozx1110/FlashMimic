@@ -676,6 +676,7 @@ class Sampling:
         self.num_excluded_clips = 0
         self.num_active_clips = len(ends)
         self._last_valid_bin: int | None = None
+        self._clip_excluded = None
         if excluded_clips is not None:
             excl_set: set[int] = set()
             for c in excluded_clips:
@@ -688,6 +689,11 @@ class Sampling:
                 self.excluded_clip_set = frozenset(excl_set)
                 self.num_excluded_clips = len(excl_set)
                 self.num_active_clips = len(ends) - len(excl_set)
+                clip_excl = np.zeros(len(ends), dtype=bool)
+                clip_excl[list(excl_set)] = True
+                self._clip_excluded = torch.as_tensor(
+                    clip_excl, dtype=torch.bool, device=self.device
+                )
                 excl_mask = torch.as_tensor(
                     np.isin(ids, list(excl_set)), dtype=torch.bool, device=self.device
                 )
@@ -770,15 +776,27 @@ class Sampling:
         c = torch.searchsorted(self.base, frame.long(), right=True) - 1
         return self.offset[c] + (frame - self.base[c]) // 50
 
+    def _observe_mask(self, frame, mask=None):
+        if self._clip_excluded is None:
+            return mask
+        import torch
+
+        c = (torch.searchsorted(self.base, frame.long(), right=True) - 1).clamp(
+            0, len(self.base) - 1
+        )
+        active = ~self._clip_excluded[c]
+        return active if mask is None else (mask & active)
+
     def observe(self, frame, failed, mask=None):
+        eff_mask = self._observe_mask(frame, mask)
         b = self.bin(frame)
-        if mask is None:
+        if eff_mask is None:
             self.visit.scatter_add_(0, b, 1.0 / self.sizes[b])
             self.fail.scatter_add_(0, b, failed.float())
         else:
-            m = mask.float()
+            m = eff_mask.float()
             self.visit.scatter_add_(0, b, m / self.sizes[b])
-            self.fail.scatter_add_(0, b, (failed & mask).float())
+            self.fail.scatter_add_(0, b, (failed & eff_mask).float())
 
     def refresh(self):
         import torch
@@ -916,8 +934,17 @@ class PrototypeCriticalSampling(Sampling):
     def observe(self, frame, failed, mask=None):
         import torch
 
-        super().observe(frame, failed, mask=mask)
-        hit = failed if mask is None else (failed & mask)
+        eff_mask = self._observe_mask(frame, mask)
+        b = self.bin(frame)
+        if eff_mask is None:
+            self.visit.scatter_add_(0, b, 1.0 / self.sizes[b])
+            self.fail.scatter_add_(0, b, failed.float())
+            hit = failed
+        else:
+            m = eff_mask.float()
+            self.visit.scatter_add_(0, b, m / self.sizes[b])
+            hit = failed & eff_mask
+            self.fail.scatter_add_(0, b, hit.float())
         self.critical.copy_(torch.where(hit, frame.int(), self.critical))
 
     def sample(self, n):
@@ -936,13 +963,16 @@ class PrototypeCriticalSampling(Sampling):
         c_crit = (torch.searchsorted(self.base, safe_last, right=True) - 1).clamp(
             0, len(self.base) - 1
         )
+        crit_ok = (
+            has_crit if self._clip_excluded is None else (has_crit & ~self._clip_excluded[c_crit])
+        )
         rewind = torch.randint(self.rewind_min, self.rewind_max + 1, (n,), device=self.device)
         f_crit = torch.maximum(safe_last - rewind, self.base[c_crit])
 
         use_core = torch.rand(n, device=self.device) < self.p_core
         c_mix = torch.where(use_core, c_core, c_base.long())
         f_mix = torch.where(use_core, f_core, f_base.long())
-        use_crit = (~use_core) & has_crit & (torch.rand(n, device=self.device) < self.p_crit)
+        use_crit = (~use_core) & crit_ok & (torch.rand(n, device=self.device) < self.p_crit)
         c_out = torch.where(use_crit, c_crit, c_mix)
         f_out = torch.where(use_crit, f_crit, f_mix)
         return c_out.int(), f_out.int()
@@ -998,8 +1028,17 @@ class SourceBalancedCriticalSampling(Sampling):
     def observe(self, frame, failed, mask=None):
         import torch
 
-        super().observe(frame, failed, mask=mask)
-        hit = failed if mask is None else (failed & mask)
+        eff_mask = self._observe_mask(frame, mask)
+        b = self.bin(frame)
+        if eff_mask is None:
+            self.visit.scatter_add_(0, b, 1.0 / self.sizes[b])
+            self.fail.scatter_add_(0, b, failed.float())
+            hit = failed
+        else:
+            m = eff_mask.float()
+            self.visit.scatter_add_(0, b, m / self.sizes[b])
+            hit = failed & eff_mask
+            self.fail.scatter_add_(0, b, hit.float())
         self.critical.copy_(torch.where(hit, frame.int(), self.critical))
 
     def sample(self, n):
@@ -1013,9 +1052,12 @@ class SourceBalancedCriticalSampling(Sampling):
         c_crit = (torch.searchsorted(self.base, safe_last, right=True) - 1).clamp(
             0, len(self.base) - 1
         )
+        crit_ok = (
+            has_crit if self._clip_excluded is None else (has_crit & ~self._clip_excluded[c_crit])
+        )
         rewind = torch.randint(self.rewind_min, self.rewind_max + 1, (n,), device=self.device)
         f_crit = torch.maximum(safe_last - rewind, self.base[c_crit])
-        use_crit = has_crit & (torch.rand(n, device=self.device) < self.p_crit)
+        use_crit = crit_ok & (torch.rand(n, device=self.device) < self.p_crit)
         return (
             torch.where(use_crit, c_crit, c_base.long()).int(),
             torch.where(use_crit, f_crit, f_base.long()).int(),
@@ -1136,12 +1178,14 @@ class FlatTerrainMixedSampling:
             self.flat_sampler.set_schedule(f)
         self.p_terrain.fill_(self.eval_terrain_prob(f))
 
-    def observe(self, frame, failed):
+    def observe(self, frame, failed, mask=None):
         is_terr = frame >= self.flat_total_frames
         flat_frame = frame.clamp_max(self.flat_total_frames - 1)
         terr_frame = (frame - self.flat_total_frames).clamp_min(0)
-        self.flat_sampler.observe(flat_frame, failed, mask=~is_terr)
-        self.terrain_sampler.observe(terr_frame, failed, mask=is_terr)
+        flat_mask = ~is_terr if mask is None else (~is_terr & mask)
+        terr_mask = is_terr if mask is None else (is_terr & mask)
+        self.flat_sampler.observe(flat_frame, failed, mask=flat_mask)
+        self.terrain_sampler.observe(terr_frame, failed, mask=terr_mask)
 
     def refresh(self):
         self.flat_sampler.refresh()

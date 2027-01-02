@@ -29,8 +29,8 @@ FlashMimic trains whole-body humanoid motion tracking policies on **UniLab `Torc
 # Validate merged runnable config, RobotSpec, and curriculum schedule (no GPU needed)
 flashmimic-train --config configs/g1_default.yaml --output-dir runs/g1_default --validate-only
 
-# Validate terrain co-training (passing --terrain-pack automatically activates 12-box terrain wiring)
-flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain.npz --output-dir runs/g1_terrain --validate-only
+# Validate terrain co-training (build data/demo_terrain_pack.npz via `flashmimic-prepare-data terrain-demo --output data/demo_terrain_pack.npz`; passing --terrain-pack automatically activates 12-box terrain wiring)
+flashmimic-train --config configs/g1_terrain.yaml --terrain-pack data/demo_terrain_pack.npz --output-dir runs/g1_terrain --validate-only
 
 # Optional standalone contract check via the bundled Agent Skill
 python3 .agents/skills/flashmimic/scripts/check_contract.py config configs/g1_default.yaml --require-runnable
