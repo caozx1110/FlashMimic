@@ -436,6 +436,8 @@ def load_npz_manifest_tensor(
     device="cpu",
     max_clips: int = DIRECT_NPZ_MAX_CLIPS,
     exclude_clip_ids: Sequence[int] | None = None,
+    tail_ref: np.ndarray | None = None,
+    tail_lengths: Sequence[int] | None = None,
 ):
     """Load small custom ``.npz`` motion stores directly from ``manifest.json`` without building an mmap sidecar."""
     import torch
@@ -471,6 +473,15 @@ def load_npz_manifest_tensor(
             packed = pack({k: np.asarray(raw[k], dtype=np.float32) for k in _STORE_KEYS}, spec=spec)
         chunks.append(np.ascontiguousarray(packed, dtype=np.float32))
         lengths.append(int(packed.shape[0]))
+    if (tail_ref is None) != (tail_lengths is None):
+        raise ValueError("tail_ref and tail_lengths must both be provided or both be None")
+    if tail_ref is not None and tail_lengths is not None:
+        t_arr = np.ascontiguousarray(tail_ref, dtype=np.float32)
+        t_lens = [int(x) for x in tail_lengths]
+        if t_arr.ndim != 2 or t_arr.shape[1] != spec.ref_width or sum(t_lens) != int(t_arr.shape[0]):
+            raise ValueError("tail_ref shape does not match spec.ref_width / tail_lengths")
+        chunks.append(t_arr)
+        lengths.extend(t_lens)
     ends = np.cumsum(lengths, dtype=np.int64)
     out = torch.from_numpy(np.ascontiguousarray(np.concatenate(chunks, axis=0), dtype=np.float32)).to(device=device)
     return out, ends
@@ -486,9 +497,23 @@ def load_store_tensor(
     receipt_path: Path | str | None = None,
     exclude_clip_ids: Sequence[int] | None = None,
     verify_sha: bool = False,
+    tail_ref: np.ndarray | None = None,
+    tail_lengths: Sequence[int] | None = None,
 ):
     """Stream a RobotSpec mmap store directly into a contiguous float32 tensor without writing an extra .npy copy."""
     import torch
+
+    if (tail_ref is None) != (tail_lengths is None):
+        raise ValueError("tail_ref and tail_lengths must both be provided or both be None")
+    tail_arr: np.ndarray | None = None
+    tail_lens_arr: np.ndarray | None = None
+    n_tail = 0
+    if tail_ref is not None and tail_lengths is not None:
+        tail_arr = np.ascontiguousarray(tail_ref, dtype=np.float32)
+        tail_lens_arr = np.asarray([int(x) for x in tail_lengths], dtype=np.int64)
+        n_tail = int(tail_arr.shape[0])
+        if tail_arr.ndim != 2 or tail_arr.shape[1] != spec.ref_width or int(tail_lens_arr.sum()) != n_tail:
+            raise ValueError("tail_ref shape does not match spec.ref_width / tail_lengths")
 
     store, manifest = Path(store_dir), Path(manifest_path)
     ends, arrays = _validate_store_manifest_binding(
@@ -508,7 +533,7 @@ def load_store_tensor(
         ends = np.cumsum(lengths[keep], dtype=np.int64)
         shifts = (lengths.cumsum()[keep] - ends).astype(np.int64)
         total = int(ends[-1])
-        out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
+        out = torch.empty((total + n_tail, spec.ref_width), dtype=torch.float32, device=device)
         start = 0
         for i in np.r_[np.flatnonzero(np.diff(shifts)), len(ends) - 1]:
             shift = int(shifts[i])
@@ -520,13 +545,19 @@ def load_store_tensor(
                 )
                 out[a:b].copy_(torch.from_numpy(np.ascontiguousarray(chunk)), non_blocking=False)
             start = end_i
+        if tail_arr is not None and tail_lens_arr is not None:
+            out[total:].copy_(torch.from_numpy(tail_arr), non_blocking=False)
+            ends = np.concatenate((ends, total + np.cumsum(tail_lens_arr, dtype=np.int64)))
         return out, ends
     total = int(ends[-1])
-    out = torch.empty((total, spec.ref_width), dtype=torch.float32, device=device)
+    out = torch.empty((total + n_tail, spec.ref_width), dtype=torch.float32, device=device)
     for a in range(0, total, int(chunk_frames)):
         b = min(a + int(chunk_frames), total)
         chunk = pack({k: v[a:b] for k, v in arrays.items()}, spec=spec).astype(np.float32, copy=False)
         out[a:b].copy_(torch.from_numpy(np.ascontiguousarray(chunk)), non_blocking=False)
+    if tail_arr is not None and tail_lens_arr is not None:
+        out[total:].copy_(torch.from_numpy(tail_arr), non_blocking=False)
+        ends = np.concatenate((ends, total + np.cumsum(tail_lens_arr, dtype=np.int64)))
     return out, ends
 
 

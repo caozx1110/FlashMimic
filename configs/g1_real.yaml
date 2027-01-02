@@ -1,7 +1,12 @@
-# FlashMimic-Real — Unitree G1 29-DoF Hardware-Deployment DR Preset (3.00 h on 1xH200)
-# Inherits configs/g1_default.yaml and adds the full hardware sim-to-real domain randomization stack
-# (substep delay, solref contact compliance, per-joint PD & force-range DR, torso payload, sensor noise,
-# smoothness regularization, and settle-window DR) over a 180-min / 461,700-update schedule.
+# FlashMimic-Real — Unitree G1 29-DoF Single-Stage 5-Pillar Hardware-DR Preset (3.00 h on 1xH200)
+# Inherits configs/g1_default.yaml and adds the five physically verified sim-to-real pillars:
+#   1. Parallel ankle series-elastic compliance (SEA) DR + single-layer torso_link mass & CoM-X DR
+#   2. Substep control-delay DR (5-20 ms) + compliant floor contact (geom_solref_dr, foot_condim=4)
+#   3. Honest per-joint PD DR (parallel roll kd [0.45, 1.20]) + hardware torque-limit DR (88 / 50 Nm)
+#   4. Unified smoothness regularization (knee, hip-roll, and waist-roll hotspots) + static settle DR
+#   5. Two-tier joint-velocity and IMU-gyro observation noise DR + tight action decoder (2.0/3.2/0.032)
+# Deploy with uniform 1.0x PD across all 29 actuators (kd_scale_parallel_roll=1.0),
+# enable_joint_limit_clamp=false, enable_torque_guard=false, and use_hw_88nm_hip_pitch_limit=true.
 
 base_config: g1_default.yaml
 
@@ -11,7 +16,7 @@ flashmimic:
   schedule_steps: 461700
   friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
   control_delay_prob: 0.7
-  control_delay_prob_start: 0.2
+  control_delay_prob_start: 0.15
   control_delay_ramp: [0.1, 0.45]
   wrist_load_dr: [0.25, 0.9]
   hardware_dr:
@@ -20,7 +25,7 @@ flashmimic:
       enabled: true
       max_substeps: 4
       target_cov: 0.7
-      start_cov: 0.2
+      start_cov: 0.15
       ramp: [0.1, 0.45]
       nonzero_weights: [1.0, 2.5, 2.5, 1.0]
     geom_solref_dr:
@@ -37,10 +42,15 @@ flashmimic:
       groups:
         - joints: [left_ankle_roll_joint, right_ankle_roll_joint, waist_roll_joint]
           kp_range: [0.85, 1.15]
-          kd_range: [0.45, 1.15]
+          kd_range: [0.45, 1.2]
         - joints: [left_ankle_pitch_joint, right_ankle_pitch_joint, waist_pitch_joint]
           kp_range: [0.85, 1.15]
           kd_range: [0.85, 2.0]
+    actuator_sea_dr:
+      enabled: true
+      joints: [left_ankle_pitch_joint, right_ankle_pitch_joint]
+      prob: 0.6
+      k_series_range: [200.0, 450.0]
     actuator_forcerange_dr:
       enabled: true
       overrides:
@@ -50,68 +60,76 @@ flashmimic:
         right_ankle_pitch_joint: 50.0
         left_ankle_roll_joint: 50.0
         right_ankle_roll_joint: 50.0
+        waist_roll_joint: 50.0
+        waist_pitch_joint: 50.0
       scale_range: [0.85, 1.0]
     torso_load_dr:
       enabled: true
       body: torso_link
       prob: 1.0
-      min_kg: 0.0
-      max_kg: 4.0
+      min_kg: -0.5
+      max_kg: 2.5
+      replace_base_mass_scale: true
+      com_x_range: [-0.015, 0.040]
+      replace_base_com_x: true
     obs_noise_dr:
       enabled: true
       gyro_std: 0.15
       dq_std_by_joint:
-        left_hip_pitch_joint: 0.42
-        right_hip_pitch_joint: 0.42
-        left_hip_roll_joint: 0.48
-        right_hip_roll_joint: 0.48
-        left_hip_yaw_joint: 0.58
-        right_hip_yaw_joint: 0.58
-        left_knee_joint: 0.58
-        right_knee_joint: 0.58
+        left_hip_pitch_joint: 0.55
+        left_hip_roll_joint: 0.55
+        left_hip_yaw_joint: 0.55
+        left_knee_joint: 0.55
         left_ankle_pitch_joint: 0.55
+        left_ankle_roll_joint: 0.55
+        right_hip_pitch_joint: 0.55
+        right_hip_roll_joint: 0.55
+        right_hip_yaw_joint: 0.55
+        right_knee_joint: 0.55
         right_ankle_pitch_joint: 0.55
-        left_ankle_roll_joint: 0.85
-        right_ankle_roll_joint: 0.85
-        waist_yaw_joint: 0.42
-        waist_roll_joint: 0.9
-        waist_pitch_joint: 0.42
+        right_ankle_roll_joint: 0.55
+        waist_yaw_joint: 0.55
+        waist_roll_joint: 0.55
+        waist_pitch_joint: 0.55
+        left_shoulder_pitch_joint: 0.30
+        left_shoulder_roll_joint: 0.30
+        left_shoulder_yaw_joint: 0.30
+        left_elbow_joint: 0.30
+        left_wrist_roll_joint: 0.30
+        left_wrist_pitch_joint: 0.30
+        left_wrist_yaw_joint: 0.30
+        right_shoulder_pitch_joint: 0.30
+        right_shoulder_roll_joint: 0.30
+        right_shoulder_yaw_joint: 0.30
+        right_elbow_joint: 0.30
+        right_wrist_roll_joint: 0.30
+        right_wrist_pitch_joint: 0.30
+        right_wrist_yaw_joint: 0.30
     smoothness_reward_dr:
       enabled: true
-      q_rate_weight: 0.03
-      q_acc_weight: 0.015
-      tau_rate_weight: 0.15
-      default_tau_rate_mult: 0.25
+      q_rate_weight: 0.035
+      q_acc_weight: 0.018
+      tau_rate_weight: 0.18
+      default_tau_rate_mult: 1.0
       joint_smooth_multipliers:
-        left_hip_roll_joint: 2.0
-        right_hip_roll_joint: 2.0
-        left_knee_joint: 2.0
-        right_knee_joint: 2.0
-        left_hip_yaw_joint: 2.0
-        right_hip_yaw_joint: 2.0
-        waist_roll_joint: 1.5
-        left_ankle_pitch_joint: 1.2
-        right_ankle_pitch_joint: 1.2
-        left_ankle_roll_joint: 1.2
-        right_ankle_roll_joint: 1.2
+        left_knee_joint: 2.5
+        right_knee_joint: 2.5
+        left_hip_roll_joint: 2.4
+        right_hip_roll_joint: 2.4
+        waist_roll_joint: 2.0
       joint_tau_rate_multipliers:
-        left_hip_roll_joint: 2.0
-        right_hip_roll_joint: 2.0
-        left_knee_joint: 2.0
-        right_knee_joint: 2.0
-        left_hip_pitch_joint: 1.0
-        right_hip_pitch_joint: 1.0
-        left_ankle_pitch_joint: 1.0
-        right_ankle_pitch_joint: 1.0
-      hy_whip_weight: 0.4
-      hy_whip_deadzone_rad: 0.34906585
-      hy_hr_fine_extra_weight: 2.0
-      stance_yaw_slip_weight: 0.15
-      stance_force_thresh_n: 20.0
+        left_knee_joint: 2.5
+        right_knee_joint: 2.5
+        left_hip_roll_joint: 2.4
+        right_hip_roll_joint: 2.4
+        waist_roll_joint: 2.0
+      hy_whip_weight: 0.0
+      hy_hr_fine_extra_weight: 0.0
+      stance_yaw_slip_weight: 0.0
       ref_scale_rad: 0.3507
     settle_window_dr:
       enabled: true
-      prob: 0.05
+      prob: 0.12
       clip_start: -1
       clip_count: 8
       frame_max_offset: 10
@@ -128,7 +146,7 @@ algo:
     temp_target_entropy_anneal:
       start: 138510
       end: 415530
-      final: -14.0
+      final: -16.5
     c51_per:
       alpha_anneal_steps: 161595
       beta_anneal_steps: 461700
@@ -146,7 +164,7 @@ action_overrides:
 env_overrides:
   env.friction_stratified: [16, 0.22, 0.56, 0.85, 1.45]
   env.control_delay_prob: 0.7
-  env.control_delay_prob_start: 0.2
+  env.control_delay_prob_start: 0.15
   env.control_delay_ramp: [0.1, 0.45]
   env.wrist_load_dr: [0.25, 0.9]
 

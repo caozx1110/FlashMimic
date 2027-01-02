@@ -133,7 +133,7 @@ uv run flashmimic-export --checkpoint runs/my_g1/actor_ema.pt --output-dir bundl
 | **旗舰与研究** | [`g1_default.yaml`](configs/g1_default.yaml) | G1 29-DoF 平地跟踪（`1× H200 · 1.5 h`） | `99.97%` Uni / `95.12%` Str / `8.34` / `56.0 mm` |
 | | [`g1_robust.yaml`](configs/g1_robust.yaml) | `+Strong-DR` 强扰动与延迟鲁棒（`1× H200 · 1.5 h`） | `99.98%` Uni / `94.65%` Str / `519.0`（`C6`）/ `305.5`（`C7`） |
 | | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | `FlashMimic-Terrain` 12 盒地形（`11×11` 扫描；`--terrain-pack`） | `97.5%` GRAIL-20 / `95.8%` 未见 / `94.79%` 平地 |
-| | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` 真机硬件 DR（`1× H200 · 3.0 h`） | `40/40` 实测（`0` 摔倒），`2.65 ms`，`4.10°`（[指南](docs/DEPLOYMENT_G1.md)） |
+| | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` 五支柱硬件 DR（`1× H200 · 3.0 h`） | 踝关节 SEA + 单层躯干质量/CoM-X DR，统一 `1.0×` PD 部署（[指南](docs/DEPLOYMENT_G1.md)） |
 | | [`t800_default.yaml`](configs/t800_default.yaml) | EngineAI T800 25-DoF 声明式 `RobotSpec`（`1× H200 · 1.5 h`） | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
 | **10–45 分钟快训** *（可选）* | [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `1× H200 · 45 min`（全宽 Dense Critic、Actor-Muon `0.011`、`time_left`） | `99.98%` Uni / `95.36%` Str / `65.24%` LAFAN / `28/28` 后空翻 |
 | | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min`（Z2 Critic、Actor-Muon、`time_left`） | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` 后空翻 |
@@ -239,7 +239,7 @@ uv run flashmimic-train --config configs/g1_rtx4090_10m.yaml \
 
 - **复杂地形（`FlashMimic-Terrain`，`11×11` 高程扫描 + 退火，`n=2`）**：GRAIL-20 达 `19.50±0.50/20`（`97.5%`）、未见地形 `11.50±0.50/12`（`95.8%`）、平台 `10/10`、平地 `8/8`（总计 `37.50±0.50/38`；置零扫描跌至 `21.00±2.00/38`），同时保持 `99.94%` 平地存活率 / `94.79%` 平地严格通过率（较 `95.12%` 仅 `−0.33 pp`）。传入 `--terrain-pack <path.npz>` 自动开启。
 - **多机型（`EngineAI T800`，25-DoF，`1× H200 · 1.50 h`，`n=2`，`129,778` 条）**：`99.68%` 存活率 / `91.38%` 严格通过率 / `11.34 mm` 局部误差 / `87.9 mm` 全局漂移 / `3.43°` 姿态误差（`LAFAN1` `779.0` pass / `444.5` strict）。
-- **零样本真机部署（`FlashMimic-Real`，Unitree G1 29-DoF，纯板载本体感知）**：跨 `10` 个动作完成 `40/40` 次零摔倒实测（总计 `490 s`，`50 Hz` 下板载 CPU 推理均值 `2.65 ms`，`4.10°` 关节 RMSE / `1.18°` IMU 倾角 RMSE）。[`g1_real.yaml`](configs/g1_real.yaml) 基于同一套硬件 DR 与部署协议升级至最新版训练栈（已通过 Sim2Sim 验证，详见 [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)）。
+- **零样本真机部署（`FlashMimic-Real`，Unitree G1 29-DoF，纯板载本体感知）**：跨 `10` 个动作完成 `40/40` 次零摔倒实测（总计 `490 s`，`50 Hz` 下板载 CPU 推理均值 `2.65 ms`，`4.10°` 关节 RMSE / `1.18°` IMU 倾角 RMSE）。[`g1_real.yaml`](configs/g1_real.yaml) 集成单阶段五支柱硬件 DR 配方（并联踝关节 SEA 柔顺 DR、单层躯干质量与 `CoM-X` DR、诚实滚转阻尼 DR、统一平滑与站立收敛 DR），面向全关节统一 `1.0×` PD 与无额外钳位补丁部署（详见 [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)）。
 
 ---
 

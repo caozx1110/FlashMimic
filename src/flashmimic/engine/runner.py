@@ -1791,8 +1791,38 @@ def _resolve_manifest_blacklist_context(
     return names, src_ids, eligible_subset
 
 
+def _prepare_auto_settle_clips(
+    resolved: ResolvedConfig,
+    assets: AssetSpec,
+) -> tuple[np.ndarray, list[int]] | None:
+    """Build exact-FK static standing settle clips when ``settle_window_dr`` requests auto-append (``clip_start < 0``)."""
+    if resolved.terrain_enabled:
+        return None
+    hdr_raw = resolved.raw_config.get("env", {}).get("hardware_dr")
+    if not isinstance(hdr_raw, Mapping) or hdr_raw.get("enabled") is False:
+        return None
+    sw_raw = hdr_raw.get("settle_window_dr")
+    if not isinstance(sw_raw, Mapping) or sw_raw.get("enabled") is False:
+        return None
+    if float(sw_raw.get("prob", 0.0)) <= 0.0:
+        return None
+    if int(sw_raw.get("clip_start", -1)) >= 0 or int(sw_raw.get("clip_count", 0)) <= 0:
+        return None
+
+    from flashmimic.data.kinematics import load_kinematics_model
+    from .hardware_dr import build_static_settle_clips
+
+    m_host = load_kinematics_model(resolved.robot_spec)
+    return build_static_settle_clips(m_host, resolved.robot_spec, num_frames=200)
+
+
 def _resolve_assets_motion(
-    resolved: ResolvedConfig, assets: AssetSpec, device: str
+    resolved: ResolvedConfig,
+    assets: AssetSpec,
+    device: str,
+    *,
+    tail_ref: np.ndarray | None = None,
+    tail_lengths: Sequence[int] | None = None,
 ) -> tuple[Any, np.ndarray, Sequence[int] | None]:
     import torch
 
@@ -1809,6 +1839,10 @@ def _resolve_assets_motion(
         else:
             ref = raw_ref.to(device=load_device, dtype=torch.float32).contiguous()
         ends = np.asarray(assets.motion_ends, dtype=np.int64)
+        if tail_ref is not None and tail_lengths is not None:
+            tail_t = torch.from_numpy(np.ascontiguousarray(tail_ref, dtype=np.float32)).to(device=load_device)
+            ref = torch.cat((ref, tail_t), dim=0).contiguous()
+            ends = np.concatenate((ends, int(ends[-1]) + np.cumsum([int(x) for x in tail_lengths], dtype=np.int64)))
     elif assets.motion_manifest_path is not None:
         drop_ids, eligible_subset = _resolve_core_eligible_drop_ids(resolved, assets.motion_manifest_path)
         has_mmap_sidecar = (
@@ -1824,6 +1858,8 @@ def _resolve_assets_motion(
                 spec=resolved.robot_spec,
                 device=load_device,
                 exclude_clip_ids=drop_ids,
+                tail_ref=tail_ref,
+                tail_lengths=tail_lengths,
             )
         else:
             ref, ends = load_npz_manifest_tensor(
@@ -1831,6 +1867,8 @@ def _resolve_assets_motion(
                 spec=resolved.robot_spec,
                 device=load_device,
                 exclude_clip_ids=drop_ids,
+                tail_ref=tail_ref,
+                tail_lengths=tail_lengths,
             )
     else:
         raise ValueError(
@@ -2008,8 +2046,13 @@ def _verify_sampler_instance(resolved: ResolvedConfig, sampler: Any, *, core_met
             if [int(x) for x in core_t.detach().cpu().tolist()] != expected_core:
                 raise RuntimeError(f"{label} core_clips tensor disagrees with verified core positions {expected_core!r}")
         lengths_arr = getattr(proto_s, "_lengths_arr", None)
-        if lengths_arr is not None and len(lengths_arr) != int(meta_src["eligible_count"]):
-            raise RuntimeError(f"{label} corpus clip count ({len(lengths_arr)}) != verified eligible count ({meta_src['eligible_count']})")
+        if lengths_arr is not None:
+            elig_n = int(meta_src["eligible_count"])
+            tail_ok = len(lengths_arr) >= elig_n and all(c in excl for c in range(elig_n, len(lengths_arr)))
+            if not tail_ok:
+                raise RuntimeError(
+                    f"{label} corpus clip count ({len(lengths_arr)}) != verified eligible count ({elig_n})"
+                )
 
     if resolved.effective_sampler == "PrototypeCriticalSampling":
         _check_proto(sampler, "PrototypeCriticalSampling")
@@ -2039,8 +2082,16 @@ def _build_verified_sampler(
     *,
     corpus_clip_ids: Sequence[int] | None = None,
     device: str | None = None,
+    tail_excluded_clips: Sequence[int] | set[int] | None = None,
 ) -> tuple[Any, dict[str, Any] | None]:
     from .motion import FlatTerrainMixedSampling, PrototypeCriticalSampling, Sampling
+
+    tail_excl = {int(c) for c in (tail_excluded_clips or ())}
+    base_num_clips = len(ends) - len(tail_excl)
+    if tail_excl and tail_excl != set(range(base_num_clips, len(ends))):
+        raise ValueError(
+            f"tail_excluded_clips must be contiguous tail [{base_num_clips}, {len(ends)}), got {sorted(tail_excl)}"
+        )
 
     expected_active = (resolved.raw_config.get("flashmimic") or {}).get("expected_active_clips")
     if expected_active is not None and (isinstance(expected_active, bool) or not isinstance(expected_active, int) or expected_active <= 0):
@@ -2055,7 +2106,7 @@ def _build_verified_sampler(
         terrain_enabled=resolved.terrain_enabled,
         sampler_fallback=resolved.sampler_fallback,
     )
-    if eligible_subset is not None and len(eligible_subset) != len(ends):
+    if eligible_subset is not None and len(eligible_subset) != base_num_clips:
         manifest_names = _extract_manifest_clip_names(assets.motion_manifest_path)
         eligible_subset = None
     manifest_sha256: str | None = None
@@ -2147,15 +2198,16 @@ def _build_verified_sampler(
         corpus_clip_ids=corpus_clip_ids,
         manifest_clip_names=manifest_names,
         eligible_source_ids=eligible_subset,
-        num_clips=len(ends),
+        num_clips=base_num_clips,
     )
+    excl_set = excl_set | tail_excl
     excl_arg = excl_set or None
     if resolved.effective_sampler == "PrototypeCriticalSampling":
         assert resolved.source_core_index is not None
         meta = validate_core_index_file(
             resolved.source_core_index,
             expected_sha256=resolved.source_core_sha256,
-            expected_num_clips=len(ends),
+            expected_num_clips=base_num_clips,
             expected_clip_ids=corpus_clip_ids,
             expected_clip_names=manifest_names,
             expected_manifest_sha256=manifest_sha256,
@@ -2256,6 +2308,56 @@ def _resolve_terrain_pack_asset(
     )
 
 
+def _verify_hardware_dr_invariants(world: Any) -> None:
+    """Fail-closed live device verification of active hardware_dr invariants."""
+    hdr = getattr(world, "hardware_dr", None)
+    if hdr is None:
+        return
+    import torch
+
+    if hdr.kp_scale is not None or hdr.has_sea:
+        gp = hdr._to_torch(world.m.actuator_gainprm)[:, :, 0]
+        bp = -hdr._to_torch(world.m.actuator_biasprm)[:, :, 1]
+        if not bool(torch.allclose(gp, bp, atol=1e-4)):
+            raise RuntimeError("hardware_dr invariant violated: actuator_gainprm[:, :, 0] != -actuator_biasprm[:, :, 1]")
+    tl_cfg = hdr.cfg.torso_load_dr
+    if tl_cfg is not None and tl_cfg.replace_base_mass_scale and hdr.torso_load_body_id is not None:
+        bm_live = hdr._to_torch(world.m.body_mass)[:, hdr.torso_load_body_id]
+        nom_m = float(hdr._m_host.body_mass[hdr.torso_load_body_id])
+        live_lo, live_hi = float(bm_live.min().item()), float(bm_live.max().item())
+        if live_lo < nom_m + float(tl_cfg.min_kg) - 0.05 or live_hi > nom_m + float(tl_cfg.max_kg) + 0.05:
+            raise RuntimeError(
+                f"Single-layer torso mass invariant violated: live=[{live_lo:.3f}, {live_hi:.3f}] kg vs "
+                f"expected [{nom_m + tl_cfg.min_kg:.3f}, {nom_m + tl_cfg.max_kg:.3f}] kg"
+            )
+    if (
+        tl_cfg is not None
+        and tl_cfg.replace_base_com_x
+        and tl_cfg.com_x_range is not None
+        and hdr.torso_load_body_id is not None
+    ):
+        ip_live = hdr._to_torch(world.m.body_ipos)[:, hdr.torso_load_body_id, 0]
+        nom_x = float(hdr._m_host.body_ipos[hdr.torso_load_body_id, 0])
+        dx_lo = float(ip_live.min().item()) - nom_x
+        dx_hi = float(ip_live.max().item()) - nom_x
+        if dx_lo < float(tl_cfg.com_x_range[0]) - 5e-4 or dx_hi > float(tl_cfg.com_x_range[1]) + 5e-4:
+            raise RuntimeError(
+                f"Single-layer torso CoM-X invariant violated: dx=[{dx_lo:.5f}, {dx_hi:.5f}] m vs "
+                f"expected [{tl_cfg.com_x_range[0]:.5f}, {tl_cfg.com_x_range[1]:.5f}] m"
+            )
+
+
+def _apply_runtime_settle_window(
+    run_cfg: dict[str, Any], orig_n_clips: int, settle_count: int
+) -> dict[str, Any]:
+    out = deepcopy(run_cfg)
+    sw = out.get("env", {}).get("hardware_dr", {}).get("settle_window_dr")
+    if isinstance(sw, dict):
+        sw["clip_start"] = int(orig_n_clips)
+        sw["clip_count"] = int(settle_count)
+    return out
+
+
 def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], tuple[Any, Any, Callable[[], None] | None]]:
     """Default factory assembling native ``motion`` + ``sim.model`` + ``TrainingEngine`` + ``capture()``."""
 
@@ -2264,14 +2366,25 @@ def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
 
         _validate_assets_before_world(resolved, assets)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        settle_bundle = _prepare_auto_settle_clips(resolved, assets)
+        tail_ref = settle_bundle[0] if settle_bundle is not None else None
+        tail_lens = settle_bundle[1] if settle_bundle is not None else None
         t_load0 = time.perf_counter()
-        ref, ends, clip_ids = _resolve_assets_motion(resolved, assets, device)
+        ref, ends, clip_ids = _resolve_assets_motion(
+            resolved, assets, device, tail_ref=tail_ref, tail_lengths=tail_lens
+        )
         motion_load_s = time.perf_counter() - t_load0
         integrity_mode = "in_memory" if (assets.motion_ref is not None and assets.motion_ends is not None) else "header_only"
         eff_assets = _resolve_terrain_pack_asset(resolved, assets, ref, ends, device)
         _validate_terrain_assets(resolved, eff_assets, ref, ends)
+        tail_excl: set[int] = set()
+        runtime_cfg = resolved.raw_config
+        if tail_lens is not None:
+            orig_n = len(ends) - len(tail_lens)
+            tail_excl = set(range(orig_n, len(ends)))
+            runtime_cfg = _apply_runtime_settle_window(runtime_cfg, orig_n, len(tail_lens))
         sampler, core_meta = _build_verified_sampler(
-            resolved, ref, ends, eff_assets, corpus_clip_ids=clip_ids, device=device
+            resolved, ref, ends, eff_assets, corpus_clip_ids=clip_ids, device=device, tail_excluded_clips=tail_excl
         )
 
         from .sim import TrainingEngine, model
@@ -2281,8 +2394,8 @@ def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
             from flashmimic.assets.scene import materialize_scene
 
             xml = materialize_scene(robot=resolved.robot_spec.name, terrain_box_slots=0)
-        act_cfg = resolved.raw_config["env"]["actions"]["joint_pos"]
-        fm_cfg = resolved.raw_config.get("flashmimic") or {}
+        act_cfg = runtime_cfg["env"]["actions"]["joint_pos"]
+        fm_cfg = runtime_cfg.get("flashmimic") or {}
         m, drive = model(
             xml, act_cfg, trim=eff_assets.trim, noslip=eff_assets.noslip,
             terrain_box_slots=resolved.terrain_box_slots, spec=resolved.robot_spec,
@@ -2290,7 +2403,7 @@ def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
             prune_self_collision=bool(fm_cfg.get("prune_self_collision", False)),
         )
         world = TrainingEngine(
-            m, drive, ref, ends, resolved.raw_config,
+            m, drive, ref, ends, runtime_cfg,
             fast_env=resolved.fast_env, terrain_pack=eff_assets.terrain_pack, sampler=sampler,
             spec=resolved.robot_spec, device=device,
         )
@@ -2298,6 +2411,7 @@ def build_native_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
         world._flashmimic_integrity_mode = integrity_mode
         try:
             _verify_world_delay_before_capture(resolved, world)
+            _verify_hardware_dr_invariants(world)
             _verify_sampler_instance(resolved, getattr(world, "sampler", None), core_meta=core_meta)
             graph = world.capture() if eff_assets.use_cuda_graph else _EagerStepProxy(world)
         except Exception:
@@ -2316,14 +2430,25 @@ def build_direct_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
 
         _validate_assets_before_world(resolved, assets)
         device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        settle_bundle = _prepare_auto_settle_clips(resolved, assets)
+        tail_ref = settle_bundle[0] if settle_bundle is not None else None
+        tail_lens = settle_bundle[1] if settle_bundle is not None else None
         t_load0 = time.perf_counter()
-        ref, ends, clip_ids = _resolve_assets_motion(resolved, assets, device)
+        ref, ends, clip_ids = _resolve_assets_motion(
+            resolved, assets, device, tail_ref=tail_ref, tail_lengths=tail_lens
+        )
         motion_load_s = time.perf_counter() - t_load0
         integrity_mode = "in_memory" if (assets.motion_ref is not None and assets.motion_ends is not None) else "header_only"
         eff_assets = _resolve_terrain_pack_asset(resolved, assets, ref, ends, device)
         _validate_terrain_assets(resolved, eff_assets, ref, ends)
+        tail_excl: set[int] = set()
+        runtime_cfg = resolved.raw_config
+        if tail_lens is not None:
+            orig_n = len(ends) - len(tail_lens)
+            tail_excl = set(range(orig_n, len(ends)))
+            runtime_cfg = _apply_runtime_settle_window(runtime_cfg, orig_n, len(tail_lens))
         sampler, core_meta = _build_verified_sampler(
-            resolved, ref, ends, eff_assets, corpus_clip_ids=clip_ids, device=device
+            resolved, ref, ends, eff_assets, corpus_clip_ids=clip_ids, device=device, tail_excluded_clips=tail_excl
         )
 
         from . import unilab_direct as ud
@@ -2334,13 +2459,14 @@ def build_direct_world_factory(assets: AssetSpec) -> Callable[[ResolvedConfig], 
 
         def _pre_capture(world: Any) -> None:
             _verify_world_delay_before_capture(resolved, world)
+            _verify_hardware_dr_invariants(world)
             _verify_sampler_instance(resolved, getattr(world, "sampler", None), core_meta=core_meta)
 
         # Split create vs capture: make_direct_env runs with use_cuda_graph=False so world buffers &
         # sampler are ALWAYS verified before CUDA graph capture runs.
-        fm_cfg = resolved.raw_config.get("flashmimic") or {}
+        fm_cfg = runtime_cfg.get("flashmimic") or {}
         cfg_kwargs: dict[str, Any] = dict(
-            scene=scene_obj, robot=resolved.robot_spec.name, run_config=resolved.raw_config,
+            scene=scene_obj, robot=resolved.robot_spec.name, run_config=runtime_cfg,
             motion_ref=ref, motion_ends=ends,
             motion_store_dir=None if eff_assets.motion_store_dir is None else str(eff_assets.motion_store_dir),
             motion_manifest_path=None if eff_assets.motion_manifest_path is None else str(eff_assets.motion_manifest_path),
@@ -2626,6 +2752,15 @@ class TrainingRunner:
             excluded_clips = getattr(fs, "num_excluded_clips", None)
             total_clips = getattr(fs, "num_total_clips", None)
         if self._on_start is not None:
+            hdr_obj = getattr(world, "hardware_dr", None)
+            hdr_audit = hdr_obj.summary_audit() if (hdr_obj is not None and hasattr(hdr_obj, "summary_audit")) else None
+            act_cfg_live = self.resolved.raw_config.get("env", {}).get("actions", {}).get("joint_pos", {})
+            decoder_contract = {
+                "normalized_action_gain": act_cfg_live.get("normalized_action_gain"),
+                "normalized_action_gain_max": act_cfg_live.get("normalized_action_gain_max"),
+                "reference_velocity_feedforward": act_cfg_live.get("reference_velocity_feedforward"),
+                "foot_condim": act_cfg_live.get("foot_condim"),
+            }
             self._on_start(
                 {
                     "sampler": None if sampler_obj is None else type(sampler_obj).__name__,
@@ -2641,6 +2776,8 @@ class TrainingRunner:
                     "gpu_ref_cache_frames": self.resolved.gpu_ref_cache_frames,
                     "motion_load_s": getattr(world, "_flashmimic_motion_load_s", None),
                     "integrity_mode": getattr(world, "_flashmimic_integrity_mode", "header_only"),
+                    "decoder_contract": decoder_contract,
+                    "hardware_dr_audit": hdr_audit,
                 }
             )
 

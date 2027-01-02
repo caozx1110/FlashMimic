@@ -272,6 +272,18 @@ def _make_cli_progress_callbacks(
             f"horizon_s={horizon_s} motion_load={load_str} integrity_mode={integrity_mode} vram={vram_str}",
             flush=True,
         )
+        if info.get("hardware_dr_audit") is not None:
+            print(
+                "[flashmimic-train] HARDWARE_DR_AUDIT="
+                + json.dumps(
+                    {
+                        "decoder_contract": info.get("decoder_contract"),
+                        **info["hardware_dr_audit"],
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
 
     def _on_log(row: dict[str, Any]) -> None:
         vram_gib, vram_peak_gib = _cuda_vram_gib()

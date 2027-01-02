@@ -133,7 +133,7 @@ All Unitree G1 presets inherit from [`g1_default.yaml`](configs/g1_default.yaml)
 | **Flagship & Research** | [`g1_default.yaml`](configs/g1_default.yaml) | G1 29-DoF flat tracking (`1× H200 · 1.5 h`) | `99.97%` Uni / `95.12%` Str / `8.34` / `56.0 mm` |
 | | [`g1_robust.yaml`](configs/g1_robust.yaml) | `+Strong-DR` disturbance & latency robust (`1× H200 · 1.5 h`) | `99.98%` Uni / `94.65%` Str / `519.0` (`C6`) / `305.5` (`C7`) |
 | | [`g1_terrain.yaml`](configs/g1_terrain.yaml) | `FlashMimic-Terrain` 12-box (`11×11` scan; `--terrain-pack`) | `97.5%` GRAIL-20 / `95.8%` unseen / `94.79%` flat |
-| | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` hardware DR (`1× H200 · 3.0 h`) | `40/40` trials (`0` falls), `2.65 ms`, `4.10°` ([guide](docs/DEPLOYMENT_G1.md)) |
+| | [`g1_real.yaml`](configs/g1_real.yaml) | `FlashMimic-Real` 5-pillar hardware DR (`1× H200 · 3.0 h`) | Ankle SEA + single-layer torso/CoM-X DR, uniform `1.0×` PD ([guide](docs/DEPLOYMENT_G1.md)) |
 | | [`t800_default.yaml`](configs/t800_default.yaml) | EngineAI T800 25-DoF declarative `RobotSpec` (`1× H200 · 1.5 h`) | `99.68%` Uni / `91.38%` Str / `11.34 mm` / `3.43°` |
 | **Fast 10–45 Min** *(opt-in)* | [`g1_h200_45m.yaml`](configs/g1_h200_45m.yaml) | `1× H200 · 45 min` (Dense critic, Actor-Muon `0.011`, `time_left`) | `99.98%` Uni / `95.36%` Str / `65.24%` LAFAN / `28/28` backflips |
 | | [`g1_h200_15m.yaml`](configs/g1_h200_15m.yaml) | `1× H200 · 15 min` (Z2 critic, Actor-Muon, `time_left`) | `99.95%` Uni / `94.45%` Str / `62.10%` LAFAN / `28/28` backflips |
@@ -239,7 +239,7 @@ Five opt-in fast presets pair compact deduplicated FP16 replay, `paired_1x` Z2-e
 
 - **`FlashMimic-Terrain` (`11×11` scan + annealing, `n=2`)**: `19.50±0.50/20` GRAIL-20 (`97.5%`), `11.50±0.50/12` unseen terrain (`95.8%`), `10/10` platforms, `8/8` flat (`37.50±0.50/38` total vs. `21.00±2.00/38` with scan zeroed), retaining `99.94%` survival / `94.79%` flat strict (`−0.33 pp` vs. `95.12%`). Activates automatically via `--terrain-pack <path.npz>`.
 - **`EngineAI T800` (25-DoF, `1× H200 · 1.50 h`, `n=2`, `129,778` clips)**: `99.68%` survival / `91.38%` strict / `11.34 mm` L / `87.9 mm` drift / `3.43°` orientation error (`779.0` LAFAN1 pass / `444.5` strict).
-- **`FlashMimic-Real` (Unitree G1 29-DoF, onboard proprioception)**: `40/40` fall-free hardware trials across `10` motions (`490 s`, `2.65 ms` mean onboard CPU at `50 Hz`, `4.10°` joint RMSE / `1.18°` IMU tilt RMSE). [`g1_real.yaml`](configs/g1_real.yaml) pairs the same hardware-DR contract with the updated training stack (Sim2Sim-verified; see [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)).
+- **`FlashMimic-Real` (Unitree G1 29-DoF, onboard proprioception)**: `40/40` fall-free hardware trials across `10` motions (`490 s`, `2.65 ms` mean onboard CPU at `50 Hz`, `4.10°` joint RMSE / `1.18°` IMU tilt RMSE). [`g1_real.yaml`](configs/g1_real.yaml) packages the single-stage 5-pillar hardware-DR recipe (parallel ankle SEA DR + single-layer torso mass & `CoM-X` DR, honest roll PD DR, unified smoothness & settle DR) for uniform `1.0×` PD deployment without clamping patches (see [`DEPLOYMENT_G1.md`](docs/DEPLOYMENT_G1.md)).
 
 ---
 

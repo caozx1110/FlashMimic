@@ -474,6 +474,14 @@ class Engine:
                 factor = zeros(len(parts)).uniform_(0.8, 2.5)
                 if self.spec is not G1:
                     factor[:, 0].uniform_(*self.spec.torso_scale)
+                if (
+                    hdr_cfg is not None
+                    and hdr_cfg.torso_load_dr is not None
+                    and hdr_cfg.torso_load_dr.replace_base_mass_scale
+                ):
+                    # Opt-in single-layer torso mass DR: keep torso_link at exact nominal
+                    # XML mass here so hardware_dr.torso_load_dr applies the sole calibrated delta.
+                    factor[:, 0] = 1.0
                 wp.to_torch(self.m.body_mass)[:, parts] *= factor
                 wp.to_torch(self.m.body_inertia)[:, parts] *= factor[:, :, None]
                 if wrist_load_dr is not None:
@@ -489,9 +497,16 @@ class Engine:
                         mass[:, wrists] = old_m + extra
                         inertia[:, wrists] *= ratio[:, :, None]
                         self.wrist_load_extra = extra
-                wp.to_torch(self.m.body_ipos)[:, parts[0]] += zeros(3).uniform_(-1, 1) * tensor(
-                    [0.025, 0.05, 0.05]
-                )
+                ipos_scale = tensor([0.025, 0.05, 0.05])
+                if (
+                    hdr_cfg is not None
+                    and hdr_cfg.torso_load_dr is not None
+                    and hdr_cfg.torso_load_dr.replace_base_com_x
+                ):
+                    # Opt-in single-layer torso CoM-X DR: leave X at exact nominal XML body_ipos[0]
+                    # (preserving Y/Z +/-0.05 m DR) so hardware_dr applies the sole calibrated X delta.
+                    ipos_scale = tensor([0.0, 0.05, 0.05])
+                wp.to_torch(self.m.body_ipos)[:, parts[0]] += zeros(3).uniform_(-1, 1) * ipos_scale
                 self.default.add_(zeros(dof).uniform_(-0.01, 0.01))
                 friction = wp.to_torch(self.m.geom_friction)
                 if friction_stratified is not None:

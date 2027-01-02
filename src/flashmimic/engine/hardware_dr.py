@@ -7,14 +7,18 @@ All hooks are strictly opt-in (default OFF -> bit-for-bit identical to nominal f
      plus optional torsional friction scaling on ``geom_friction[:, :, 1]``.
   3. ``actuator_pd_dr``: robot-agnostic joint-group kp/kd scaling on ``actuator_gainprm[:, :, 0]``,
      ``actuator_biasprm[:, :, 1]`` (exact kp parity), and ``actuator_biasprm[:, :, 2]`` (kd).
-  4. ``actuator_forcerange_dr``: robot-agnostic per-joint hardware torque wall overrides +
+  4. ``actuator_sea_dr``: robot-agnostic series-elastic compliance DR on selected actuators
+     (effective series stiffness ``kp_eff = kp * K / (kp + K)`` + motor-encoder windup
+     ``q_meas = q_phys + tau / K`` injected into the latest actor observation slot).
+  5. ``actuator_forcerange_dr``: robot-agnostic per-joint hardware torque wall overrides +
      optional safety-margin scaling on ``actuator_forcerange``.
-  5. ``torso_load_dr``: per-env additive payload mass on a named body (e.g. ``torso_link``)
-     with consistent mass-proportional inertia scaling.
-  6. ``obs_noise_dr``: per-joint velocity and IMU gyro additive Gaussian observation noise.
-  7. ``smoothness_reward_dr``: radian residual rate/acceleration, torque-rate, hip-yaw
-     deadzone, fine hip tracking, and stance-foot yaw-slip regularization.
-  8. ``settle_window_dr``: optional standing-settle clip sampling window.
+  6. ``torso_load_dr``: per-env payload mass (additive or single-layer replacing base scaling)
+     and optional sagittal CoM-X shift on a named body (e.g. ``torso_link``) with consistent
+     mass-proportional inertia scaling.
+  7. ``obs_noise_dr``: per-joint velocity and IMU gyro additive Gaussian observation noise.
+  8. ``smoothness_reward_dr``: radian residual rate/acceleration, torque-rate, and optional
+     auxiliary regularization.
+  9. ``settle_window_dr``: optional standing-settle clip sampling window.
 """
 
 from __future__ import annotations
@@ -36,6 +40,7 @@ _ALLOWED_TOP_KEYS = frozenset({
     "substep_delay_dr",
     "geom_solref_dr",
     "actuator_pd_dr",
+    "actuator_sea_dr",
     "actuator_forcerange_dr",
     "torso_load_dr",
     "obs_noise_dr",
@@ -196,6 +201,13 @@ class ActuatorPDDRConfig:
 
 
 @dataclass(frozen=True)
+class ActuatorSEADRConfig:
+    joints: tuple[str, ...] = ()
+    prob: float = 0.60
+    k_series_range: tuple[float, float] = (200.0, 450.0)
+
+
+@dataclass(frozen=True)
 class ActuatorForceRangeDRConfig:
     overrides: tuple[tuple[str, float], ...] = ()
     scale_range: tuple[float, float] = (0.85, 1.00)
@@ -207,6 +219,9 @@ class TorsoLoadDRConfig:
     prob: float = 1.0
     min_kg: float = 0.0
     max_kg: float = 4.0
+    replace_base_mass_scale: bool = False
+    com_x_range: tuple[float, float] | None = None
+    replace_base_com_x: bool = False
 
 
 @dataclass(frozen=True)
@@ -244,6 +259,7 @@ class HardwareDRConfig:
     substep_delay_dr: SubstepDelayDRConfig | None = None
     geom_solref_dr: GeomSolrefDRConfig | None = None
     actuator_pd_dr: ActuatorPDDRConfig | None = None
+    actuator_sea_dr: ActuatorSEADRConfig | None = None
     actuator_forcerange_dr: ActuatorForceRangeDRConfig | None = None
     torso_load_dr: TorsoLoadDRConfig | None = None
     obs_noise_dr: ObsNoiseDRConfig | None = None
@@ -257,6 +273,7 @@ class HardwareDRConfig:
                 self.substep_delay_dr,
                 self.geom_solref_dr,
                 self.actuator_pd_dr,
+                self.actuator_sea_dr,
                 self.actuator_forcerange_dr,
                 self.torso_load_dr,
                 self.obs_noise_dr,
@@ -414,6 +431,37 @@ def _parse_actuator_pd(raw: Any) -> ActuatorPDDRConfig | None:
     )
 
 
+def _parse_actuator_sea(raw: Any) -> ActuatorSEADRConfig | None:
+    if raw is None or raw is False:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"actuator_sea_dr must be a mapping, got {raw!r}")
+    _check_unknown(
+        "actuator_sea_dr",
+        raw,
+        frozenset({"enabled", "joints", "prob", "k_series_range"}),
+    )
+    if raw.get("enabled") is False:
+        return None
+    j_raw = raw.get("joints")
+    if (
+        not isinstance(j_raw, (list, tuple))
+        or not j_raw
+        or not all(isinstance(j, str) and j for j in j_raw)
+    ):
+        raise ValueError(f"actuator_sea_dr.joints must be a non-empty list of joint names, got {j_raw!r}")
+    if len(set(j_raw)) != len(j_raw):
+        raise ValueError(f"Duplicate joint in actuator_sea_dr.joints: {j_raw!r}")
+    prob = _req_prob("actuator_sea_dr.prob", raw.get("prob", 0.60))
+    k_range = _req_range(
+        "actuator_sea_dr.k_series_range",
+        raw.get("k_series_range", (200.0, 450.0)),
+        lo_min=20.0,
+        hi_max=50000.0,
+    )
+    return ActuatorSEADRConfig(joints=tuple(j_raw), prob=prob, k_series_range=k_range)
+
+
 def _parse_actuator_forcerange(raw: Any) -> ActuatorForceRangeDRConfig | None:
     if raw is None or raw is False:
         return None
@@ -455,20 +503,58 @@ def _parse_torso_load(raw: Any) -> TorsoLoadDRConfig | None:
         return TorsoLoadDRConfig(body="torso_link", prob=prob, min_kg=0.0, max_kg=max_kg)
     if not isinstance(raw, Mapping):
         raise ValueError(f"torso_load_dr must be a mapping or [prob, max_kg], got {raw!r}")
-    _check_unknown("torso_load_dr", raw, frozenset({"enabled", "body", "prob", "min_kg", "max_kg"}))
+    _check_unknown(
+        "torso_load_dr",
+        raw,
+        frozenset({
+            "enabled",
+            "body",
+            "prob",
+            "min_kg",
+            "max_kg",
+            "replace_base_mass_scale",
+            "com_x_range",
+            "replace_base_com_x",
+        }),
+    )
     if raw.get("enabled") is False:
         return None
     body = raw.get("body", "torso_link")
     if not isinstance(body, str) or not body:
         raise ValueError(f"torso_load_dr.body must be a non-empty str, got {body!r}")
     prob = _req_prob("torso_load_dr.prob", raw.get("prob", 1.0))
+    replace_base = raw.get("replace_base_mass_scale", False)
+    if not isinstance(replace_base, bool):
+        raise ValueError(
+            f"torso_load_dr.replace_base_mass_scale must be bool, got {replace_base!r}"
+        )
+    replace_com_x = raw.get("replace_base_com_x", False)
+    if not isinstance(replace_com_x, bool):
+        raise ValueError(
+            f"torso_load_dr.replace_base_com_x must be bool, got {replace_com_x!r}"
+        )
+    com_x_raw = raw.get("com_x_range")
+    com_x_range = (
+        _req_range("torso_load_dr.com_x_range", com_x_raw, lo_min=-0.10, hi_max=0.10)
+        if com_x_raw is not None
+        else None
+    )
     min_kg = _req_finite("torso_load_dr.min_kg", raw.get("min_kg", 0.0))
     max_kg = _req_finite("torso_load_dr.max_kg", raw.get("max_kg", 4.0))
-    if not (0.0 <= min_kg <= max_kg <= 15.0):
+    lo_bound = -3.0 if replace_base else 0.0
+    if not (lo_bound <= min_kg <= max_kg <= 15.0):
         raise ValueError(
-            f"torso_load_dr mass range must satisfy 0 <= min_kg <= max_kg <= 15, got {(min_kg, max_kg)!r}"
+            f"torso_load_dr mass range must satisfy {lo_bound:g} <= min_kg <= max_kg <= 15, got {(min_kg, max_kg)!r}"
         )
-    return TorsoLoadDRConfig(body=body, prob=prob, min_kg=min_kg, max_kg=max_kg)
+    return TorsoLoadDRConfig(
+        body=body,
+        prob=prob,
+        min_kg=min_kg,
+        max_kg=max_kg,
+        replace_base_mass_scale=replace_base,
+        com_x_range=com_x_range,
+        replace_base_com_x=replace_com_x,
+    )
 
 
 def _parse_obs_noise(raw: Any) -> ObsNoiseDRConfig | None:
@@ -587,6 +673,7 @@ def parse_hardware_dr_config(raw: Any) -> HardwareDRConfig | None:
         substep_delay_dr=_parse_substep_delay(raw.get("substep_delay_dr")),
         geom_solref_dr=_parse_geom_solref(raw.get("geom_solref_dr")),
         actuator_pd_dr=_parse_actuator_pd(raw.get("actuator_pd_dr")),
+        actuator_sea_dr=_parse_actuator_sea(raw.get("actuator_sea_dr")),
         actuator_forcerange_dr=_parse_actuator_forcerange(raw.get("actuator_forcerange_dr")),
         torso_load_dr=_parse_torso_load(raw.get("torso_load_dr")),
         obs_noise_dr=_parse_obs_noise(raw.get("obs_noise_dr")),
@@ -603,10 +690,12 @@ def extra_model_batch_fields(cfg: HardwareDRConfig | None) -> tuple[str, ...]:
     out: list[str] = []
     if cfg.geom_solref_dr is not None:
         out.append("geom_solref")
-    if cfg.actuator_pd_dr is not None:
+    if cfg.actuator_pd_dr is not None or cfg.actuator_sea_dr is not None:
         out.extend(("actuator_gainprm", "actuator_biasprm"))
     if cfg.actuator_forcerange_dr is not None:
         out.append("actuator_forcerange")
+    if cfg.torso_load_dr is not None and cfg.torso_load_dr.com_x_range is not None:
+        out.append("body_ipos")
     return tuple(out)
 
 
@@ -642,6 +731,22 @@ if wp is not None:
         ctrl_out[i, j] = ring[i, d, j]
 
     @wp.kernel
+    def _inject_sea_q_meas_kernel(
+        obs: wp.array2d(dtype=wp.float32),
+        actuator_force: wp.array2d(dtype=wp.float32),
+        sea_inv_k_pol: wp.array2d(dtype=wp.float32),
+        order: wp.array(dtype=wp.int32),
+        dof: int,
+    ):
+        """Inject motor-encoder SEA spring windup (q_meas = q_phys + tau / K_series) into latest actor obs joint_pos."""
+        i, lane = wp.tid()
+        inv_k = sea_inv_k_pol[i, lane]
+        if inv_k > 0.0:
+            b = order[lane]
+            tau = actuator_force[i, b]
+            obs[i, 30 + 9 * dof + lane] = obs[i, 30 + 9 * dof + lane] + tau * inv_k
+
+    @wp.kernel
     def _inject_sensor_obs_noise_kernel(
         obs: wp.array2d(dtype=wp.float32),
         obs_rng: wp.array(dtype=wp.int32),
@@ -656,7 +761,7 @@ if wp is not None:
         i, lane = wp.tid()
         if initial == 2 and done_u8[i] == wp.uint8(0):
             return
-        state = wp.rand_init(seed ^ 0x633075, obs_rng[i] * 64 + lane)
+        state = wp.rand_init(seed ^ 0x5E2075, obs_rng[i] * 64 + lane)
         if lane < 3 and gyro_extra_std > 0.0:
             n_g = gyro_extra_std * wp.randn(state)
             if initial == 0:
@@ -799,9 +904,29 @@ class HardwareDRState:
         self.dof = int(dof)
         self.device = device
         self.torso_load_extra: torch.Tensor | None = None
+        self.torso_load_body_id: int | None = None
+        self.torso_base_mass: torch.Tensor | None = None
+        self.torso_base_inertia: torch.Tensor | None = None
+        self.torso_loaded_mass: torch.Tensor | None = None
+        self.torso_loaded_inertia: torch.Tensor | None = None
+        self.torso_base_ipos_x: float | None = None
+        self.torso_com_x_delta: torch.Tensor | None = None
+        self.torso_loaded_ipos_x: torch.Tensor | None = None
         self.geom_solref_sampled: torch.Tensor | None = None
         self.kp_scale: torch.Tensor | None = None
         self.kd_scale: torch.Tensor | None = None
+        self.has_sea = cfg.actuator_sea_dr is not None
+        self.sea_active_env: torch.Tensor | None = None
+        self.sea_k_series_env: torch.Tensor | None = None
+        self.sea_inv_k_sdk: torch.Tensor | None = None
+        self.sea_joint_names: tuple[str, ...] = ()
+        self._sea_joint_idxs: tuple[int, ...] = ()
+        self._sea_inv_k_pol: torch.Tensor | None = None
+        self._sea_order_pol: torch.Tensor | None = None
+        self._actuator_force: torch.Tensor | None = None
+        self._wp_sea_inv_k_pol = None
+        self._wp_sea_order_pol = None
+        self._wp_actuator_force = None
         self.forcerange_limits: torch.Tensor | None = None
         self._m_host = m_host
         self._name_to_idx: dict[str, int] = {}
@@ -818,6 +943,8 @@ class HardwareDRState:
             self._apply_geom_solref(cfg.geom_solref_dr, m_device)
         if cfg.actuator_pd_dr is not None:
             self._apply_actuator_pd(cfg.actuator_pd_dr, name_to_idx, m_device)
+        if cfg.actuator_sea_dr is not None:
+            self._apply_actuator_sea(cfg.actuator_sea_dr, name_to_idx, m_device)
         if cfg.actuator_forcerange_dr is not None:
             self._apply_actuator_forcerange(cfg.actuator_forcerange_dr, name_to_idx, m_host, m_device)
         if cfg.torso_load_dr is not None:
@@ -960,6 +1087,41 @@ class HardwareDRState:
         self.kp_scale = kp_scale
         self.kd_scale = kd_scale
 
+    def _apply_actuator_sea(
+        self, cfg: ActuatorSEADRConfig, name_to_idx: Mapping[str, int], m_device: Any
+    ) -> None:
+        joint_idxs: list[int] = []
+        for jn in cfg.joints:
+            if jn not in name_to_idx:
+                raise ValueError(
+                    f"Unknown joint {jn!r} in actuator_sea_dr.joints (available: {sorted(name_to_idx)})"
+                )
+            joint_idxs.append(int(name_to_idx[jn]))
+        gainprm = self._to_torch(m_device.actuator_gainprm)
+        biasprm = self._to_torch(m_device.actuator_biasprm)
+        if int(gainprm.shape[0]) != self.n or int(biasprm.shape[0]) != self.n:
+            raise ValueError(
+                f"actuator_gainprm/biasprm must be batched with leading dim {self.n}, "
+                f"got {tuple(gainprm.shape)} / {tuple(biasprm.shape)}"
+            )
+        active = torch.rand((self.n,), device=self.device) < cfg.prob
+        k_val = torch.empty((self.n,), dtype=torch.float32, device=self.device).uniform_(
+            *cfg.k_series_range
+        )
+        inv_k = torch.where(active, 1.0 / k_val, torch.zeros_like(k_val))
+        inv_k_sdk = torch.zeros((self.n, self.dof), dtype=torch.float32, device=self.device)
+        for idx in joint_idxs:
+            kp_cur = gainprm[:, idx, 0]
+            sea_fac = torch.where(active, k_val / (kp_cur + k_val), torch.ones_like(kp_cur))
+            gainprm[:, idx, 0].mul_(sea_fac)
+            biasprm[:, idx, 1].mul_(sea_fac)
+            inv_k_sdk[:, idx].copy_(inv_k)
+        self.sea_active_env = active
+        self.sea_k_series_env = torch.where(active, k_val, torch.full_like(k_val, float("inf")))
+        self.sea_inv_k_sdk = inv_k_sdk
+        self.sea_joint_names = tuple(cfg.joints)
+        self._sea_joint_idxs = tuple(joint_idxs)
+
     def _apply_actuator_forcerange(
         self,
         cfg: ActuatorForceRangeDRConfig,
@@ -998,9 +1160,7 @@ class HardwareDRState:
             body_id = int(m_host.body(cfg.body).id)
         except Exception as exc:
             raise ValueError(f"Unknown body {cfg.body!r} in torso_load_dr") from exc
-        if cfg.prob <= 0.0 or cfg.max_kg <= 0.0:
-            self.torso_load_extra = torch.zeros((self.n,), dtype=torch.float32, device=self.device)
-            return
+        self.torso_load_body_id = body_id
         mass = self._to_torch(m_device.body_mass)
         inertia = self._to_torch(m_device.body_inertia)
         if int(mass.shape[0]) != self.n or int(inertia.shape[0]) != self.n:
@@ -1008,15 +1168,187 @@ class HardwareDRState:
                 f"body_mass/body_inertia must be batched with leading dim {self.n}, "
                 f"got {tuple(mass.shape)} / {tuple(inertia.shape)}"
             )
+        old_m = mass[:, body_id].clone()
+        old_i = inertia[:, body_id, :].clone()
+        self.torso_base_mass = old_m
+        self.torso_base_inertia = old_i
+        if cfg.prob <= 0.0 or (cfg.min_kg == 0.0 and cfg.max_kg == 0.0):
+            self.torso_load_extra = torch.zeros((self.n,), dtype=torch.float32, device=self.device)
+            self.torso_loaded_mass = old_m.clone()
+            self.torso_loaded_inertia = old_i.clone()
+            self._apply_torso_com_x(cfg, body_id, m_host, m_device)
+            return
+        min_resulting = float((old_m + cfg.min_kg).min().item())
+        if min_resulting < 1.0:
+            raise ValueError(
+                f"torso_load_dr would produce unsafe mass {min_resulting:.3f} kg < 1.0 kg "
+                f"(base_min={float(old_m.min().item()):.3f}, min_kg={cfg.min_kg})"
+            )
         has_load = (torch.rand((self.n,), device=self.device) < cfg.prob).float()
         extra = has_load * torch.empty((self.n,), dtype=torch.float32, device=self.device).uniform_(
             cfg.min_kg, cfg.max_kg
         )
-        old_m = mass[:, body_id].clone()
         ratio = (old_m + extra) / old_m
         mass[:, body_id] = old_m + extra
         inertia[:, body_id, :] *= ratio[:, None]
         self.torso_load_extra = extra
+        self.torso_loaded_mass = mass[:, body_id].clone()
+        self.torso_loaded_inertia = inertia[:, body_id, :].clone()
+        self._apply_torso_com_x(cfg, body_id, m_host, m_device)
+
+    def _apply_torso_com_x(
+        self, cfg: TorsoLoadDRConfig, body_id: int, m_host: Any, m_device: Any
+    ) -> None:
+        if cfg.com_x_range is None:
+            return
+        ipos = self._to_torch(m_device.body_ipos)
+        if int(ipos.shape[0]) != self.n:
+            raise ValueError(
+                f"body_ipos must be batched with leading dim {self.n}, got {tuple(ipos.shape)}"
+            )
+        base_x = float(m_host.body_ipos[body_id, 0])
+        dx = torch.empty((self.n,), dtype=torch.float32, device=self.device).uniform_(*cfg.com_x_range)
+        if cfg.replace_base_com_x:
+            pre_diff = float((ipos[:, body_id, 0] - base_x).abs().max().item())
+            if pre_diff > 1e-4:
+                raise RuntimeError(
+                    f"Single-layer torso CoM-X DR detected prior X stacking (max_diff={pre_diff:.6f} m)"
+                )
+            ipos[:, body_id, 0].copy_(base_x + dx)
+        else:
+            ipos[:, body_id, 0].add_(dx)
+        self.torso_base_ipos_x = base_x
+        self.torso_com_x_delta = dx
+        self.torso_loaded_ipos_x = ipos[:, body_id, 0].clone()
+
+    def sea_comx_audit(self) -> dict[str, Any]:
+        sea_cfg = self.cfg.actuator_sea_dr
+        if sea_cfg is not None and self.sea_active_env is not None and self.sea_k_series_env is not None:
+            active = self.sea_active_env
+            n_act = int(active.sum().item())
+            if n_act > 0:
+                k_act = self.sea_k_series_env[active]
+                k_min = round(float(k_act.min().item()), 3)
+                k_mean = round(float(k_act.mean().item()), 3)
+                k_max = round(float(k_act.max().item()), 3)
+            else:
+                k_min = k_mean = k_max = None
+            sea_block: dict[str, Any] = {
+                "enabled": True,
+                "joints": list(self.sea_joint_names),
+                "prob_configured": float(sea_cfg.prob),
+                "active_envs": n_act,
+                "active_frac": round(float(n_act) / float(max(self.n, 1)), 4),
+                "k_series_range": [float(sea_cfg.k_series_range[0]), float(sea_cfg.k_series_range[1])],
+                "k_min": k_min,
+                "k_mean": k_mean,
+                "k_max": k_max,
+            }
+        else:
+            sea_block = {"enabled": False}
+
+        tl_cfg = self.cfg.torso_load_dr
+        if (
+            tl_cfg is not None
+            and tl_cfg.com_x_range is not None
+            and self.torso_com_x_delta is not None
+            and self.torso_loaded_ipos_x is not None
+        ):
+            dx = self.torso_com_x_delta
+            com_block: dict[str, Any] = {
+                "enabled": True,
+                "body": tl_cfg.body,
+                "body_id": int(self.torso_load_body_id) if self.torso_load_body_id is not None else -1,
+                "replace_base_com_x": bool(tl_cfg.replace_base_com_x),
+                "com_x_range_m": [float(tl_cfg.com_x_range[0]), float(tl_cfg.com_x_range[1])],
+                "base_ipos_x_m": round(float(self.torso_base_ipos_x or 0.0), 6),
+                "delta_min_m": round(float(dx.min().item()), 6),
+                "delta_mean_m": round(float(dx.mean().item()), 6),
+                "delta_max_m": round(float(dx.max().item()), 6),
+                "loaded_min_m": round(float(self.torso_loaded_ipos_x.min().item()), 6),
+                "loaded_max_m": round(float(self.torso_loaded_ipos_x.max().item()), 6),
+            }
+        else:
+            com_block = {"enabled": False}
+        return {"sea": sea_block, "torso_com_x": com_block}
+
+    def torso_mass_audit(self) -> dict[str, Any]:
+        cfg = self.cfg.torso_load_dr
+        if cfg is None or self.torso_loaded_mass is None or self.torso_base_mass is None:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            "body": cfg.body,
+            "body_id": int(self.torso_load_body_id) if self.torso_load_body_id is not None else -1,
+            "replace_base_mass_scale": bool(cfg.replace_base_mass_scale),
+            "prob": float(cfg.prob),
+            "delta_range_kg": [float(cfg.min_kg), float(cfg.max_kg)],
+            "base_min_kg": round(float(self.torso_base_mass.min().item()), 4),
+            "base_max_kg": round(float(self.torso_base_mass.max().item()), 4),
+            "min_kg": round(float(self.torso_loaded_mass.min().item()), 4),
+            "mean_kg": round(float(self.torso_loaded_mass.mean().item()), 4),
+            "max_kg": round(float(self.torso_loaded_mass.max().item()), 4),
+        }
+
+    def summary_audit(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "torso_mass": self.torso_mass_audit(),
+            "sea_comx": self.sea_comx_audit(),
+        }
+        if self.kd_scale is not None and self.cfg.actuator_pd_dr is not None:
+            groups_out = []
+            for grp in self.cfg.actuator_pd_dr.groups:
+                idxs = [self._name_to_idx[jn] for jn in grp.joints]
+                kd_g = self.kd_scale[:, idxs]
+                kp_g = self.kp_scale[:, idxs] if self.kp_scale is not None else None
+                groups_out.append({
+                    "joints": list(grp.joints),
+                    "kp_range_configured": [float(grp.kp_range[0]), float(grp.kp_range[1])],
+                    "kd_range_configured": [float(grp.kd_range[0]), float(grp.kd_range[1])],
+                    "kp_min": round(float(kp_g.min().item()), 4) if kp_g is not None else None,
+                    "kp_max": round(float(kp_g.max().item()), 4) if kp_g is not None else None,
+                    "kd_min": round(float(kd_g.min().item()), 4),
+                    "kd_max": round(float(kd_g.max().item()), 4),
+                })
+            out["actuator_pd"] = {
+                "enabled": True,
+                "default_kp_range": list(self.cfg.actuator_pd_dr.default_kp_range),
+                "default_kd_range": list(self.cfg.actuator_pd_dr.default_kd_range),
+                "groups": groups_out,
+            }
+        if self.forcerange_limits is not None and self.cfg.actuator_forcerange_dr is not None:
+            ov_live = {}
+            for jn, lim in self.cfg.actuator_forcerange_dr.overrides:
+                col = self.forcerange_limits[:, self._name_to_idx[jn]]
+                ov_live[jn] = {
+                    "override_nm": float(lim),
+                    "min_nm": round(float(col.min().item()), 3),
+                    "max_nm": round(float(col.max().item()), 3),
+                }
+            out["actuator_forcerange"] = {
+                "enabled": True,
+                "scale_range": list(self.cfg.actuator_forcerange_dr.scale_range),
+                "overrides": ov_live,
+            }
+        if self.has_substep_delay and self.cfg.substep_delay_dr is not None:
+            sc = self.cfg.substep_delay_dr
+            out["substep_delay"] = {
+                "enabled": True,
+                "max_substeps": int(sc.max_substeps),
+                "start_cov": float(sc.start_cov),
+                "target_cov": float(sc.target_cov),
+                "ramp": list(sc.ramp) if sc.ramp is not None else None,
+            }
+        if self.cfg.settle_window_dr is not None:
+            sw = self.cfg.settle_window_dr
+            out["settle_window"] = {
+                "enabled": bool(self.has_settle_window),
+                "prob": float(sw.prob),
+                "clip_start": int(sw.clip_start),
+                "clip_count": int(sw.clip_count),
+                "frame_max_offset": int(sw.frame_max_offset),
+            }
+        return out
 
     def set_delay_prob(self, p: float) -> None:
         if self.delay_cov_t is not None:
@@ -1105,6 +1437,27 @@ class HardwareDRState:
                 self._wp_obs = wp.from_torch(engine.obs)
                 self._wp_obs_rng = wp.from_torch(engine.obs_rng)
                 self._wp_done_u8 = wp.from_torch(engine.done.view(torch.uint8))
+
+        if self.has_sea and self.sea_inv_k_sdk is not None:
+            p2j = list(engine.spec.policy_to_joint)
+            self._sea_inv_k_pol = self.sea_inv_k_sdk[:, p2j].contiguous()
+            self._sea_order_pol = torch.tensor(p2j, dtype=torch.int32, device=self.device)
+            d_obj = getattr(engine, "d", None)
+            if d_obj is not None and hasattr(d_obj, "actuator_force"):
+                af = d_obj.actuator_force
+                self._actuator_force = af if isinstance(af, torch.Tensor) else self._to_torch(af)
+            elif hasattr(engine, "actuator_force") and isinstance(engine.actuator_force, torch.Tensor):
+                self._actuator_force = engine.actuator_force
+            else:
+                self._actuator_force = None
+            if self.device.type == "cuda" and wp is not None:
+                if self._wp_obs is None:
+                    self._wp_obs = wp.from_torch(engine.obs)
+                self._wp_sea_inv_k_pol = wp.from_torch(self._sea_inv_k_pol)
+                self._wp_sea_order_pol = wp.from_torch(self._sea_order_pol)
+                if self._actuator_force is None:
+                    raise RuntimeError("actuator_sea_dr on CUDA requires engine.d.actuator_force")
+                self._wp_actuator_force = wp.from_torch(self._actuator_force)
 
         if self.cfg.smoothness_reward_dr is not None:
             sc = self.cfg.smoothness_reward_dr
@@ -1222,9 +1575,37 @@ class HardwareDRState:
     def on_after_obs(self, initial: int, done: torch.Tensor | None = None) -> None:
         if initial != 0:
             self.reset_reward_state(None if initial == 1 else done)
-        if not self.has_obs_noise or self._engine is None:
+        if self._engine is None:
             return
         eng = self._engine
+
+        if self.has_sea and initial == 0 and self._sea_inv_k_pol is not None and self._sea_order_pol is not None:
+            if (
+                self.device.type == "cuda"
+                and wp is not None
+                and self._wp_sea_inv_k_pol is not None
+                and self._wp_actuator_force is not None
+            ):
+                wp.launch(
+                    _inject_sea_q_meas_kernel,
+                    (self.n, self.dof),
+                    inputs=[
+                        self._wp_obs if self._wp_obs is not None else wp.from_torch(eng.obs),
+                        self._wp_actuator_force,
+                        self._wp_sea_inv_k_pol,
+                        self._wp_sea_order_pol,
+                        self.dof,
+                    ],
+                )
+            else:
+                if self._actuator_force is None:
+                    raise RuntimeError("actuator_sea_dr requires actuator_force tensor bound to engine")
+                tau_pol = self._actuator_force.index_select(1, self._sea_order_pol.long())
+                base_q = 30 + 9 * self.dof
+                eng.obs[:, base_q : base_q + self.dof].add_(tau_pol * self._sea_inv_k_pol)
+
+        if not self.has_obs_noise:
+            return
         assert self._dq_extra_std_pol is not None
         if self.device.type == "cuda" and self._wp_dq_extra_std_pol is not None and wp is not None:
             wp_done = (
